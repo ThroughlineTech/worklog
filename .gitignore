@@ -11,3 +11,7 @@ Thumbs.db
 .vs/
 .idea/
 *.swp
+
+# Worklog secrets (live copy is on the hub at /etc/worklog/.env)
+.env
+*.env
