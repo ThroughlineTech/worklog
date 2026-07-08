@@ -330,12 +330,13 @@ dev-windows-2 (a subset clone-set) must NOT increase the total (only survey-smok
 - [x] Create the Proxmox LXC `hub` (Debian/Ubuntu), install python3, git, sqlite3, uvicorn.
       DONE: pve VMID 100, unprivileged Debian 13, `diskImages:20G`, DHCP 192.168.1.10. python3 3.13.5,
       git 2.47.3, sqlite3 3.46.1, uvicorn 0.51.0 (venv `/opt/worklog/venv`). See `hub/provision-hub.sh`.
-- [ ] Generate an SSH key on the hub; authorize it on dev-windows (once OpenSSH server is up), dev-windows-2, dev-mac.
-      PARTIAL: key `/root/.ssh/worklog_ed25519` generated; authorized + verified on dev-mac and dev-windows-2.
-      dev-windows PENDING (needs Dan, elevated: place key + LAN-scoped firewall rule; hub connects as `winadmin@...`).
-- [ ] Confirm `ssh <each> 'git --version'` from the hub. Record machines in the registry.
-      PARTIAL: hub->dev-mac and hub->dev-windows-2 verified non-interactively; registry (worklog.toml) seeded
-      with all 4 rows. hub->dev-windows verify pending dev-windows SSH access.
+- [x] Generate an SSH key on the hub; authorize it on dev-windows (once OpenSSH server is up), dev-windows-2, dev-mac.
+      DONE: `/root/.ssh/worklog_ed25519` authorized + verified on all three. dev-windows/dev-windows-2 via
+      `administrators_authorized_keys` (admin users); hub connects as `winadmin@...` on dev-windows (no devuser account).
+- [x] Confirm `ssh <each> 'git --version'` from the hub. Record machines in the registry.
+      DONE: hub->dev-windows (Tailscale 100.101.102.40), hub->dev-mac (Tailscale 100.101.102.20), hub->dev-windows-2
+      (LAN 192.168.1.30) all verified non-interactively. Registry `worklog.toml` seeded, Tailscale identity.
+      dev-windows needed `tailscale set --shields-up=false` (shields-up blocks incoming but answers ping).
 - [x] Put secrets in `/etc/worklog/.env`; put machines/orgs/mappings in `worklog.toml`.
       DONE: `/etc/worklog/.env` (0600) has WORKLOG_SSH_KEY / PLANE_BASE_URL / PLANE_API_TOKEN / LOCAL_TZ;
       GITHUB_TOKEN is a placeholder (needs Dan's repo:read PAT, used in Phase 2). worklog.toml carries
