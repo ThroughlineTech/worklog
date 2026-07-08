@@ -1,0 +1,366 @@
+# Worklog (working name: "Throughline Chronicle") - Build Spec / WORKFLOW
+
+**Status:** Phase 0 (not yet built). This document is a cold-start handoff for a fresh agent.
+**Owner:** Dan Richardson (Throughline Technical Services).
+**One-line goal:** A self-hosted service on a Proxmox LXC that harvests git history (from GitHub + all dev
+machines over SSH), Plane tickets, and GitHub PRs/issues into one SQLite dataset, and answers arbitrary
+timeline/project questions through a web UI and a CLI - with no dependency on the dev machines beyond SSH.
+
+> ASCII only in everything this project emits (plain hyphens, straight quotes). Windows + Git Bash + curl mangle
+> non-ASCII on round-trip. This is a hard rule across the whole Throughline toolchain.
+
+---
+
+## 0. What you are building and why
+
+Dan works across multiple machines and captures a lot of intent in Plane. Today, "what have I been working on?"
+can only be answered by hand (we did it once - see the reconciliation section below). This project automates that
+into a queryable dataset and a web UI so he can ask, at any time:
+
+1. **One project over time** - a summary of all work on project X by day / week / month / arbitrary span.
+2. **Simultaneity** - what things were worked on at the same time (which projects shared a given day/week/month/span).
+3. **Recent focus** - "what have I been working on for the last two weeks?" (or any window), ranked and summarized.
+
+The hard part is already solved conceptually: **dedup by commit SHA.** The same repos are cloned on several
+machines; a commit SHA is identical across clones, so a machine is *provenance*, not a multiplier. Union by SHA and
+the machines collapse into one honest picture. Repo identity = remote URL (root-commit fallback).
+
+### Locked decisions (from the planning session)
+- **v1 includes both** a web UI and a CLI (built on one shared query core).
+- **Sources:** git (GitHub mirrors + SSH-scan of dev machines) + Plane + GitHub PRs/issues.
+- **Answers:** data-first (exact SQL output) with an **optional** LLM narration layer (via the existing api-router).
+- **Deployment:** a Proxmox LXC "hub." Dev machines need only `sshd` + `git`. Hub holds all deps and secrets.
+
+### Design refinements to honor (decided in planning)
+- **GitHub mirrors are the primary git source.** The hub keeps bare mirror clones (`git clone --mirror`, then
+  `git fetch` on a timer) of every GitHub repo. This gives complete pushed history with the dev machines powered off.
+- **SSH-scan is the supplement**, for (a) unpushed/local-only branches and repos never pushed to GitHub, and
+  (b) provenance (which machine has a given SHA).
+- **CLI and web share one query core.** Do not implement queries twice.
+
+---
+
+## 1. Architecture
+
+```
+  Proxmox LXC "hub"  (always on)
+  ------------------------------------------------------------------
+   harvesters (python, scheduled via systemd timer)
+     - git_mirror : git fetch bare mirrors of every GitHub repo      (primary, no dev machine needed)
+     - git_ssh    : ssh into each dev machine, scan ~/src for local-only commits + provenance
+     - github     : gh/REST -> PRs, issues, repo list, merge times
+     - plane      : Plane REST -> tickets, state transitions, comments
+                         |
+                         v
+                    worklog.db  (SQLite - the single portable artifact)
+                         |
+                 query core (python)  <- ONE implementation
+                    /            \
+              CLI (worklog)     web API (FastAPI/uvicorn) + static SPA frontend
+                                     (served over Tailscale / Cloudflare Tunnel)
+```
+
+- **Language/stack:** Python 3 (stdlib + a few pinned deps) for harvesters, store, query core, and web API.
+  SQLite for the store. Frontend: a build-free single-page app (vanilla JS + a vendored charting lib; follow the
+  `dataviz` skill for all charts). Rationale: python3 + sqlite3 + git + bash are confirmed on every machine; the hub
+  can carry richer deps freely; SQL is exactly right for arbitrary timeline queries. (Node/React with a build step is
+  an acceptable alternative for the frontend only if the building agent prefers it - keep the harvester in Python.)
+- **Secrets** live only on the hub in a `.env` (never committed): SSH private key, Plane base URL + API token,
+  GitHub PAT. See Section 6.
+- **Access:** expose the web UI over the existing Tailscale tailnet (preferred) or a Cloudflare Tunnel, consistent
+  with how Plane and claude-intercom are already published.
+
+---
+
+## 2. Data model (SQLite)
+
+Normalize author timestamps to UTC and to a configured local tz (America/Los_Angeles) so day-buckets are meaningful.
+
+```sql
+-- identity of a logical repo (dedup key = remote_url; root_commit fallback for local-only)
+repos(
+  repo_id TEXT PRIMARY KEY,        -- normalized remote (org/name lowercased) or 'local:<root_commit>'
+  remote_url TEXT, root_commit TEXT, github_full_name TEXT,
+  canonical_name TEXT, project_slug TEXT, family TEXT,
+  primary_language TEXT, is_fork INTEGER DEFAULT 0
+)
+
+commits(
+  sha TEXT PRIMARY KEY,
+  repo_id TEXT REFERENCES repos(repo_id),
+  author_email TEXT, author_name TEXT,
+  authored_utc TEXT, authored_local TEXT, authored_date_local TEXT,   -- YYYY-MM-DD in local tz
+  committed_utc TEXT, subject TEXT,
+  insertions INTEGER, deletions INTEGER, files_changed INTEGER,
+  is_merge INTEGER DEFAULT 0
+)
+
+commit_machines(sha TEXT, machine TEXT, PRIMARY KEY(sha, machine))   -- provenance, many-to-many
+commit_files(sha TEXT, path TEXT, insertions INTEGER, deletions INTEGER, lang TEXT)  -- optional (lang/area breakdown)
+
+authors(email TEXT PRIMARY KEY, canonical_name TEXT, is_primary INTEGER)  -- Dan vs collaborators
+
+projects(project_slug TEXT PRIMARY KEY, display_name TEXT, family TEXT, description TEXT, status TEXT)
+
+github_prs(id TEXT PRIMARY KEY, repo_id TEXT, number INTEGER, title TEXT, author TEXT,
+           state TEXT, created_utc TEXT, merged_utc TEXT, closed_utc TEXT, url TEXT)
+github_issues(id TEXT PRIMARY KEY, repo_id TEXT, number INTEGER, title TEXT, author TEXT,
+              state TEXT, created_utc TEXT, closed_utc TEXT, url TEXT)
+
+plane_tickets(id TEXT PRIMARY KEY, project TEXT, identifier TEXT, title TEXT, state TEXT,
+              priority TEXT, assignee TEXT, estimate REAL,
+              created_utc TEXT, updated_utc TEXT, completed_utc TEXT, url TEXT, project_slug TEXT)
+plane_events(ticket_id TEXT, at_utc TEXT, type TEXT, from_state TEXT, to_state TEXT, actor TEXT)
+
+machines(name TEXT PRIMARY KEY, ssh_target TEXT, src_root TEXT, os TEXT,
+         last_harvest_utc TEXT, online_last_utc TEXT)
+harvest_runs(run_id TEXT PRIMARY KEY, started_utc TEXT, finished_utc TEXT,
+             sources TEXT, commits_added INTEGER, notes TEXT)
+```
+
+**Derived views** (create as SQL views):
+- `v_daily_project` : (authored_date_local, project_slug) -> commits, insertions+deletions, distinct repos.
+- `v_project_active_days` : project_slug -> distinct active dates.
+- `v_cooccurrence` : project_a, project_b, shared_active_days (for the simultaneity heatmap).
+- `v_hours` : the hours model (Section 5) as a view, configurable factors in a `config` table or a params file.
+
+---
+
+## 3. Harvesters (idempotent, incremental)
+
+Each harvester writes to `worklog.db` and is safe to re-run. Track per-(repo, source) high-water marks so
+re-runs only pull new data. Provide `--full` to force a rescan.
+
+### 3.1 git_mirror (primary)
+- Maintain bare mirrors under `/var/lib/worklog/mirrors/<org>/<repo>.git`.
+- Discover repos from the GitHub account(s): `danrichardson`, `ThroughlineTech`, `collaborator-gh` (collaborator org).
+- First run: `git clone --mirror <url>`; subsequent: `git -C <mirror> fetch --all --prune`.
+- Extract commits with a stable format (author email/name, ISO author date, subject) + `--numstat` for churn.
+  Suggested: `git -C <mirror> log --all --no-merges --pretty=<fmt> --numstat --since=... --until=...` plus a
+  separate pass counting merges if needed.
+- Upsert into `commits` (INSERT OR IGNORE on sha), set `repo_id` from remote, mark source.
+
+### 3.2 git_ssh (supplement + provenance)
+- For each machine in the registry (Section 4), `ssh <target> 'bash -s' < scan.sh`.
+- `scan.sh` (POSIX; runs in Git Bash on the Windows targets): recursively find `.git` dirs under `$SRC_ROOT`
+  (a few levels deep), and for each emit `sha|author_email|authored_iso|remote|root|subject` for the window.
+  Keep it to stdout as pipe-delimited or NDJSON; the hub parses.
+- Purpose: capture commits NOT in the GitHub mirrors (unpushed branches, local-only repos), and record
+  `commit_machines(sha, machine)` for every sha seen. Do not double-insert (INSERT OR IGNORE by sha).
+- Only intrinsic requirement on the target: `git` (present) + `sshd`. Missing/offline machines are skipped and
+  caught next run (incremental).
+
+### 3.3 github
+- Via `gh api` or REST with the PAT: list repos (to catch repos not cloned anywhere), PRs, issues, merge/close times.
+- Populate `github_prs`, `github_issues`; enrich `repos.github_full_name`, `is_fork`, `primary_language`.
+
+### 3.4 plane
+- Plane is self-hosted at `https://plane.example.com`, workspace slug **`throughline`**, REST API,
+  auth = API token (x-api-key style).
+- **Do not hardcode the token.** It already lives in each repo's `.build/config.toml` (fields:
+  `plane_base_url`, `plane_workspace_slug`, `plane_project_id`, `plane_api_token`) and in
+  `dev-windows-2:~/src/plane-creds.txt`. The hub reads the token from its `.env`, not from source.
+- The harvester enumerates **all projects in the `throughline` workspace** (not just one) and pulls their
+  work items: identifier (RJG-123 etc.), title, state, priority, assignee, estimate, created/updated/completed
+  timestamps, url; plus state-change activity into `plane_events`. Map each Plane project to a `project_slug`
+  (Section 4) so tickets align with git activity.
+- Note: this build project's OWN tickets live in Plane project `00000000-0000-0000-0000-000000000000` (that is
+  the `.build/config.toml` in `_project-throughline/workflow/`); the `build` CLI reads/writes there. The harvester
+  ingests that project like any other.
+
+---
+
+## 4. Registries and mappings (seed data - do not re-derive)
+
+### 4.1 Machines
+| name | ssh_target | src_root | os / shell |
+|---|---|---|---|
+| dev-windows | `devuser@<dev-windows-ip>` (OpenSSH server being installed) | `/c/Users/winadmin/src` | Windows / Git Bash |
+| dev-windows-2 | `devuser@192.168.1.30` | `/c/Users/devuser/src` (`~/src`) | Windows / MinGW64 Git Bash |
+| dev-mac | `devuser@192.168.1.20` | `/Users/devuser/src` (`~/src`) | macOS / bash |
+| hub | localhost | n/a (mirrors) | Linux LXC |
+
+All three dev machines confirmed to have git + python3 + sqlite3 + bash over SSH. SSH is key-based (no password).
+The hub needs its public key in each machine's `authorized_keys`.
+
+### 4.2 Identity / dedup rules
+- **Dan (primary author) emails:** `dan@throughlinetech.net`, `dan@throughlinetech.net`, `dev@throughlinetech.net`,
+  `dan@freepdx.com`. Names: "Daniel Richardson", "Dan Richardson", "Throughline Technical Services".
+- **Collaborator (keep separate, do not credit to Dan):** Alex Collaborator - `collaborator@example.com`, `collaborator-gh`.
+- **Upstream-fork authors to exclude entirely** (their repos have ~0 Dan commits anyway): the `rtk-ai`, `dn00`,
+  `Siigari`, `SigNoz`, `MuhammadTalhaMT` authors, and `youtube-dl/ytdl` upstream.
+- **Dedup key:** commit SHA (globally unique). **Repo identity:** normalized remote URL; when absent, `local:<root>`.
+  Note the Loomwork-forked marketing sites SHARE one root commit `e2bd729f696b` - so never key repos by root alone;
+  remote URL wins.
+
+### 4.3 Repo -> project -> family map (from the existing cross-reference index)
+Seed the `projects` table and a `repo -> project_slug` resolver with this (families in parens). Full detail lives in
+the src root: `~/src/PORTFOLIO_AND_TIMELINE_2026-H1.md` (Section 7) and `~/src/RECONCILE-MANIFEST-*.json`.
+
+- **rejog (Rejog / Bear Witness):** rejog-ios, rejog-ios-shared (rejog-ios); rejog, rejog-backend, mawb-public,
+  rejog-public-web, rejog-email-worker, rejog-android, rejog-docs, rejog-specs, rejog-prototype (rejog-core);
+  rejog-lending-ios, rejog-lending-web (rejog-lending); rejog-safety, safety-backend, blast-backend, rejog-blast
+  (bear-witness-safety-blast).
+- **lattice / agent-infra:** latticeflow; claude-config, compare-harness, claude-config-public (claude-config-tooling);
+  claude-intercom (claude-intercom); api-router (api-router-proxy); plane-ce, plane (plane-selfhost).
+- **throughline:** throughlinetech (throughlinetech-site); throughline-interview, throughline-interview-v2, and any
+  interview-creation-test* (throughline-interview); theimagedepot, codenoscopy, openbaseline (imagedepot-codenoscopy);
+  sidefire, sidefire2, sidefire-ios (sidefire); app-generator-demo*, appgen8, sample*, sample-app*, pottery
+  (app-generator-demo-sample); agent-sandbox, travelagent, fork-the-vote, operation-orchestrate, agent-analysis (throughline-misc).
+- **solar:** solarseed, solardocs, solarseed-tou-metering, solarseed-peak-shaver, homeassistant_stuff (solarseed).
+- **tradetrack2 (collaborative w/ Alex):** TradeTrack2, headlights.
+- **standalone:** securish-bike-parking (hackathon-bikeparking); sqzarr/pdarr, boopadoop, promo-boopadoop
+  (sqzarr-boopadoop); loomwork (loomwork); mac-remote-deploy, theprocess, Tools/* (zoom-page-tl, typora-throughline,
+  autohotkey, autokeep), routescout/scot (infra-tooling); recast, blanchet-house, personal-notes (prototypes-and-personal).
+- **exclude (forks/vendored/trivial):** rtk, clarp, claude-heartbeat, ntfy, signoz, youtube-dl, mcp-intercom-client,
+  and all `smoketests/*` / `stmac` / `survey-smoketest7` scratch fixtures.
+
+### 4.4 Time window
+Default harvest window is 2026-01-01 onward (open-ended). The reconciliation oracle below uses 2026-01-01..2026-06-19.
+
+---
+
+## 5. Hours model (reproduce exactly)
+
+Port the model from `~/src/PORTFOLIO_AND_TIMELINE_2026-H1.md` Sections 3 + 9 (+ Section 10 for cross-machine):
+1. **Monthly total hours** = (distinct Dan active days that month) x intensity factor. Factors (configurable):
+   Feb 7.0, Mar 8.5, Apr 9.0, May 8.5, Jun 8.0 hrs/active-day.
+2. **Allocation to projects** = within-month blend of 60% commit-share + 40% active-day-share, normalized so
+   per-project hours reconcile exactly to the monthly totals. This prevents heavy-but-few-commit work from being
+   undercounted and never double-counts a day across projects.
+3. Expose factors in a `config` table so the UI can re-run "what-if" intensities.
+
+---
+
+## 6. Config and secrets (hub-only)
+
+`/etc/worklog/worklog.toml` (non-secret) + `/etc/worklog/.env` (secret, 0600, never committed):
+```
+# .env
+WORKLOG_SSH_KEY=/root/.ssh/worklog_ed25519
+PLANE_BASE_URL=https://plane.example.com
+PLANE_API_TOKEN=...            # from plane-creds.txt / .build/config.toml
+GITHUB_TOKEN=...               # PAT with repo:read
+APIROUTER_URL=...              # optional, for narration (Anthropic-shaped)
+LOCAL_TZ=America/Los_Angeles
+```
+Machines, GitHub orgs, author-identity lists, and the repo->project map live in the non-secret toml so they are
+reviewable and versioned.
+
+### 6.1 SSH key management (hub reaches all machines, including dev-windows) - REQUIRED, documented per request
+
+The harvest depends on the hub being able to SSH into every dev machine non-interactively with a **stored key**.
+The hub is the only machine with outbound SSH; dev machines only run `sshd` and never reach out.
+
+Provisioning (one-time per machine):
+1. On the hub, generate one dedicated keypair:
+   `ssh-keygen -t ed25519 -f /root/.ssh/worklog_ed25519 -C hub -N ""`.
+   Reference the private key in `.env` as `WORKLOG_SSH_KEY`; keep it a single dedicated key so revocation is one line.
+2. Install the PUBLIC key on each machine for user `devuser`:
+   - dev-mac / linux: append to `~/.ssh/authorized_keys` (file 600, dir 700).
+   - Windows (dev-windows, dev-windows-2) via OpenSSH Server: append to `C:\Users\devuser\.ssh\authorized_keys`.
+     **Gotcha:** if the account is a Windows Administrator, OpenSSH ignores that file and reads
+     `C:\ProgramData\ssh\administrators_authorized_keys` instead, which must be owned by Administrators/SYSTEM.
+     Ensure `PubkeyAuthentication yes` in `sshd_config` and restart the `sshd` service after edits.
+3. Pin host keys: first connect with `-o StrictHostKeyChecking=accept-new`; thereafter the hub `known_hosts` pins them.
+4. Verify: `ssh -i "$WORKLOG_SSH_KEY" -o BatchMode=yes devuser@<host> 'git --version'` returns with no prompt.
+
+Harvester usage:
+- Every SSH call uses `-i "$WORKLOG_SSH_KEY" -o BatchMode=yes -o ConnectTimeout=15` so an offline/unreachable machine
+  fails fast and is skipped (caught on the next incremental run), never hanging the harvest.
+- Record each successful contact in `machines.online_last_utc`; surface "last seen" per machine in the UI so gaps show.
+- Rotation: replace the keypair on the hub, re-run step 2. Treat the hub as sensitive - one key opens every dev
+  machine. Scope stays read-only in practice (harvester only runs `git log` / read commands); never give it write access on targets.
+- dev-windows note: this closes the loop once dev-windows's OpenSSH server is up - the hub harvests dev-windows the same way it
+  harvests dev-windows-2 and the mac, so the machine you are reading this on is just another SSH target.
+
+---
+
+## 7. Query surface (CLI == web API, one core)
+
+Query core functions (each returns structured rows; the CLI prints tables/JSON, the web serves JSON):
+- `recent(days=14, author='dan')` -> active projects ranked by active-days/commits/churn + top subjects + open tickets.
+- `project(slug, by='week', since=None, until=None)` -> per-bucket activity, churn, hours, tickets, stack.
+- `simultaneous(by='week', since, until)` -> per-bucket list of active projects + shares; and the co-occurrence matrix.
+- `hours(by='month', project=None)` -> the hours model output.
+- `timeline(since, until)` -> rows for the Gantt (project, bucket, intensity).
+- `search(text)` -> commits + tickets matching.
+- `narrate(result)` -> optional prose summary via api-router (behind `--narrate` / a UI toggle; off by default).
+
+CLI: `worklog recent --days 14`, `worklog project rejog-ios --by week`, `worklog simultaneous --by month`,
+`worklog hours --by month`, `worklog harvest [--full] [--sources git,plane,github] [--machines ...]`.
+
+Web endpoints mirror these: `GET /api/recent?days=`, `/api/project/{slug}?by=`, `/api/simultaneous?by=`,
+`/api/hours?by=`, `/api/timeline?since=&until=`, `/api/search?q=`, `POST /api/harvest`.
+
+### Web UI pages (use the `dataviz` skill for every chart; theme-aware light/dark)
+1. **Dashboard** - "last N days": active-project cards, hours, sparklines, top commits + open tickets.
+2. **Timeline / Gantt** - projects as rows, time on x, activity intensity as bars; zoom day/week/month; click -> spotlight.
+3. **Project spotlight** - one project's full history, per-bucket activity + churn + hours, its Plane tickets, stack, machines-seen.
+4. **Simultaneity** - project x project co-occurrence heatmap for a chosen span ("what overlapped").
+5. **Query bar** - free text + date range across commits and tickets.
+
+---
+
+## 8. Acceptance oracle (regression test - the build is correct when it reproduces this)
+
+Harvesting dev-windows + Mac for window 2026-01-01..2026-06-19, Dan-authored, deduped by SHA, must reproduce:
+- **Union unique Dan commits: 6,941**; distinct active days: **118**.
+- dev-windows and Mac share **4,881** commits; Windows-only **1,586**; Mac-only **474**.
+- Reconciled total focused hours: **~982** (Feb 126 / Mar 264 / Apr 252 / May 196 / Jun 144).
+- Per-project hours (top): rejog-ios ~174, latticeflow ~108, claude-config-tooling ~72, tradetrack2 ~70,
+  throughline-interview ~69, infra-tooling ~62, hackathon-bikeparking ~54, solarseed ~51, rejog-core ~49,
+  rejog-lending ~34, ... claude-intercom ~5. (Full table in Section 10 of the portfolio report.)
+- Fork exclusion verified: rtk / clarp / claude-heartbeat / signoz / ytdl / mcp-intercom-client contribute 0 Dan commits.
+
+Build a test that runs the harvest against these two machines and asserts the union counts within tolerance. Adding
+dev-windows-2 (a subset clone-set) must NOT increase the total (only survey-smoketest7 is dev-windows-2-local, and it is excluded).
+
+---
+
+## 9. Phases (checklist - keep this WORKFLOW.md as the living source of truth)
+
+### Phase 0 - Hub + access
+- [ ] Create the Proxmox LXC `hub` (Debian/Ubuntu), install python3, git, sqlite3, uvicorn.
+- [ ] Generate an SSH key on the hub; authorize it on dev-windows (once OpenSSH server is up), dev-windows-2, dev-mac.
+- [ ] Confirm `ssh <each> 'git --version'` from the hub. Record machines in the registry.
+- [ ] Put secrets in `/etc/worklog/.env`; put machines/orgs/mappings in `worklog.toml`.
+- [ ] Decide: product name; schedule cadence (suggest hourly mirror-fetch, nightly full SSH+Plane+GitHub);
+      access method (Tailscale vs Cloudflare Tunnel).
+
+### Phase 1 - Git core + dedup (the heart)
+- [ ] Schema + migrations. Seed `authors`, `projects`, repo->project resolver, fork-exclusion list.
+- [ ] git_mirror harvester (clone --mirror + fetch; parse log+numstat; upsert commits by SHA).
+- [ ] git_ssh harvester (scan.sh over SSH; local-only commits + `commit_machines` provenance).
+- [ ] Dedup + repo-identity (remote-first, root fallback; Loomwork shared-root handled).
+- [ ] **Gate:** reproduce the Section 8 oracle (union 6,941 / 118 days / ~982h).
+
+### Phase 2 - Plane + GitHub
+- [ ] plane harvester (tickets + state events; map to project_slug).
+- [ ] github harvester (PRs, issues, repo list, languages).
+
+### Phase 3 - Query core + CLI
+- [ ] Implement the Section 7 query functions + hours view.
+- [ ] `worklog` CLI over the core. Golden-output tests for recent/project/simultaneous/hours.
+
+### Phase 4 - Web API + UI
+- [ ] FastAPI app exposing the query endpoints (+ POST /api/harvest).
+- [ ] Static SPA: dashboard, timeline/Gantt, spotlight, simultaneity, query bar (dataviz skill; light/dark).
+- [ ] Serve over Tailscale/Cloudflare Tunnel.
+
+### Phase 5 - Ops + narration
+- [ ] systemd: `worklog-harvest.timer` (+ .service) and `worklog-web.service`.
+- [ ] Optional narration via api-router behind a toggle (data-first default).
+- [ ] Backups of `worklog.db`; simple retention/log rotation.
+
+---
+
+## 10. Cold-start pointers for the fresh agent
+- The manual version of this analysis (algorithm, invariants, per-project detail, hours model) lives in the src
+  root `~/src/` : `PORTFOLIO_AND_TIMELINE_2026-H1.md` (esp. Sections 3, 7, 8, 9, 10), `MAC-ADDENDUM.md`,
+  `RECONCILE-MANIFEST-windows.json`, `RECONCILE-MANIFEST-mac.json`. Read those first - they are the spec-by-example.
+- Ticketing: this project uses the **`build` CLI** (`.build/config.toml` is already set: backend Plane, workspace
+  `throughline`, project `00000000-0000-0000-0000-000000000000`, `workflow_tool = "build"`). Read
+  `~/src/AGENTS-build-cli-instructions.md`. Never use `/ticket-*` slash commands, Plane MCP, or raw curl.
+- Do NOT re-derive the repo->project map or the identity/dedup rules - they are in Section 4 here and in the manifests.
+- Start every session by reading this WORKFLOW.md, report which phase/checklist item is next, and get a "go" before writing code.
