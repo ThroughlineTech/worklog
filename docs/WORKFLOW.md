@@ -321,12 +321,30 @@ dev-windows-2 (a subset clone-set) must NOT increase the total (only survey-smok
 ## 9. Phases (checklist - keep this WORKFLOW.md as the living source of truth)
 
 ### Phase 0 - Hub + access
-- [ ] Create the Proxmox LXC `hub` (Debian/Ubuntu), install python3, git, sqlite3, uvicorn.
+- [x] Create the Proxmox LXC `hub` (Debian/Ubuntu), install python3, git, sqlite3, uvicorn.
+      DONE: pve VMID 100, unprivileged Debian 13, `diskImages:20G`, DHCP 192.168.1.10. python3 3.13.5,
+      git 2.47.3, sqlite3 3.46.1, uvicorn 0.51.0 (venv `/opt/worklog/venv`). See `hub/provision-hub.sh`.
 - [ ] Generate an SSH key on the hub; authorize it on dev-windows (once OpenSSH server is up), dev-windows-2, dev-mac.
+      PARTIAL: key `/root/.ssh/worklog_ed25519` generated; authorized + verified on dev-mac and dev-windows-2.
+      dev-windows PENDING (needs Dan, elevated: place key + LAN-scoped firewall rule; hub connects as `winadmin@...`).
 - [ ] Confirm `ssh <each> 'git --version'` from the hub. Record machines in the registry.
-- [ ] Put secrets in `/etc/worklog/.env`; put machines/orgs/mappings in `worklog.toml`.
+      PARTIAL: hub->dev-mac and hub->dev-windows-2 verified non-interactively; registry (worklog.toml) seeded
+      with all 4 rows. hub->dev-windows verify pending dev-windows SSH access.
+- [x] Put secrets in `/etc/worklog/.env`; put machines/orgs/mappings in `worklog.toml`.
+      DONE: `/etc/worklog/.env` (0600) has WORKLOG_SSH_KEY / PLANE_BASE_URL / PLANE_API_TOKEN / LOCAL_TZ;
+      GITHUB_TOKEN is a placeholder (needs Dan's repo:read PAT, used in Phase 2). worklog.toml carries
+      machines + github accounts + author identities + dedup + repo->project map. No secret committed.
 - [ ] Decide: product name; schedule cadence (suggest hourly mirror-fetch, nightly full SSH+Plane+GitHub);
       access method (Tailscale vs Cloudflare Tunnel).
+
+### Phase 0 decisions (recorded 2026-07-08)
+- **Schedule cadence** - ADOPTED the spec default: hourly `git_mirror` fetch; nightly full
+  SSH + Plane + GitHub harvest (implemented as systemd timers in Phase 5).
+- **Access method** - RECOMMEND **Tailscale**, consistent with how api-router / plane / claude-intercom are
+  already published (api-router runs a `tailscale0` interface). The hub is NOT yet on the tailnet - joining it
+  needs a Tailscale auth key from Dan. Cloudflare Tunnel is the fallback. (PENDING Dan's confirmation.)
+- **Product name** - working name is **Worklog** (tool/CLI) with display name **Throughline Chronicle**.
+  RECOMMEND keeping that split. (PENDING Dan's confirmation before it is treated as final.)
 
 ### Phase 1 - Git core + dedup (the heart)
 - [ ] Schema + migrations. Seed `authors`, `projects`, repo->project resolver, fork-exclusion list.
