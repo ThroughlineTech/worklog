@@ -67,8 +67,10 @@ the machines collapse into one honest picture. Repo identity = remote URL (root-
   an acceptable alternative for the frontend only if the building agent prefers it - keep the harvester in Python.)
 - **Secrets** live only on the hub in a `.env` (never committed): SSH private key, Plane base URL + API token,
   GitHub PAT. See Section 6.
-- **Access:** expose the web UI over the existing Tailscale tailnet (preferred) or a Cloudflare Tunnel, consistent
-  with how Plane and claude-intercom are already published.
+- **Access (decided 2026-07-08):** the hub reaches/identifies the dev machines over **Tailscale**; the web UI
+  is published to the internet via a **Cloudflare Tunnel** at **`worklog.example.com`**. Because the UI
+  is internet-facing it requires a login + a minimal admin panel to change the password (default `w0rkl0gpassw0rd`
+  until changed). See Section 7 and the Phase 0 decisions block in Section 9.
 
 ---
 
@@ -299,6 +301,10 @@ Web endpoints mirror these: `GET /api/recent?days=`, `/api/project/{slug}?by=`, 
 3. **Project spotlight** - one project's full history, per-bucket activity + churn + hours, its Plane tickets, stack, machines-seen.
 4. **Simultaneity** - project x project co-occurrence heatmap for a chosen span ("what overlapped").
 5. **Query bar** - free text + date range across commits and tickets.
+6. **Login + Admin** (added 2026-07-08) - the UI is internet-facing (Cloudflare Tunnel at
+   `worklog.example.com`), so it sits behind a login; a minimal admin panel changes the password
+   (default `w0rkl0gpassw0rd` until changed). Keep auth simple (single admin credential + session cookie); the
+   harvest-trigger endpoints (`POST /api/harvest`) live behind it too.
 
 ---
 
@@ -337,14 +343,20 @@ dev-windows-2 (a subset clone-set) must NOT increase the total (only survey-smok
 - [ ] Decide: product name; schedule cadence (suggest hourly mirror-fetch, nightly full SSH+Plane+GitHub);
       access method (Tailscale vs Cloudflare Tunnel).
 
-### Phase 0 decisions (recorded 2026-07-08)
-- **Schedule cadence** - ADOPTED the spec default: hourly `git_mirror` fetch; nightly full
-  SSH + Plane + GitHub harvest (implemented as systemd timers in Phase 5).
-- **Access method** - RECOMMEND **Tailscale**, consistent with how api-router / plane / claude-intercom are
-  already published (api-router runs a `tailscale0` interface). The hub is NOT yet on the tailnet - joining it
-  needs a Tailscale auth key from Dan. Cloudflare Tunnel is the fallback. (PENDING Dan's confirmation.)
-- **Product name** - working name is **Worklog** (tool/CLI) with display name **Throughline Chronicle**.
-  RECOMMEND keeping that split. (PENDING Dan's confirmation before it is treated as final.)
+### Phase 0 decisions (confirmed 2026-07-08)
+- **Product name** - **Worklog** (tool/CLI), display name **Throughline Worklog**. CONFIRMED.
+- **Schedule cadence** - hourly `git_mirror` fetch; nightly full SSH + Plane + GitHub harvest
+  (systemd timers in Phase 5). CONFIRMED (spec default).
+- **Access method** - two layers, CONFIRMED:
+  - **Tailscale** identifies + reaches the dev machines (stable across DHCP / Wi-Fi). The hub joins the
+    tailnet and the harvester's `ssh_target`s move to Tailscale identity. dev-windows is ONLY reachable this way -
+    its LAN Wi-Fi (`192.168.1.40`, Public profile) is AP-isolated from the wired hub; its Tailscale IP is
+    `100.101.102.40` and its sshd already allows the Tailscale (Private) interface.
+  - **Cloudflare Tunnel** publishes the web UI at **`worklog.example.com`** for remote access from
+    anywhere, consistent with how Plane / claude-intercom are published. Cadence: `cloudflared` on the hub.
+- **Web auth (new requirement, 2026-07-08)** - because the UI is internet-facing, it needs a login plus a
+  minimal admin panel to change the password. Default password **`w0rkl0gpassw0rd`** until changed. This adds scope
+  to Phase 4 (tracked as a new ticket under the Phase 4 epic). See Section 7.
 
 ### Phase 1 - Git core + dedup (the heart)
 - [ ] Schema + migrations. Seed `authors`, `projects`, repo->project resolver, fork-exclusion list.
