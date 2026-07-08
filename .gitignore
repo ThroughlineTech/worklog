@@ -1,0 +1,13 @@
+# Throughline Build (managed by 'build setup')
+.build/config.toml
+.build/*.md
+.build/events/
+.build/sessions/
+.worktrees/
+secrets/
+.tmp/
+.DS_Store
+Thumbs.db
+.vs/
+.idea/
+*.swp
