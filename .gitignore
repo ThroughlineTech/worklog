@@ -15,3 +15,11 @@ Thumbs.db
 # Worklog secrets (live copy is on the hub at /etc/worklog/.env)
 .env
 *.env
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.db
+*.db-wal
+*.db-shm

@@ -1,0 +1,3 @@
+# Worklog runtime deps (stdlib-first; only a few pins). The harvesters/store/query core
+# run on the hub (Python 3.13). Web API deps (fastapi/uvicorn) are added in Phase 4.
+tzdata==2025.1   # IANA tz database for zoneinfo on platforms without a system copy (Windows)

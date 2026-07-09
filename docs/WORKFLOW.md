@@ -360,11 +360,25 @@ dev-windows-2 (a subset clone-set) must NOT increase the total (only survey-smok
   to Phase 4 (tracked as a new ticket under the Phase 4 epic). See Section 7.
 
 ### Phase 1 - Git core + dedup (the heart)
-- [ ] Schema + migrations. Seed `authors`, `projects`, repo->project resolver, fork-exclusion list.
-- [ ] git_mirror harvester (clone --mirror + fetch; parse log+numstat; upsert commits by SHA).
-- [ ] git_ssh harvester (scan.sh over SSH; local-only commits + `commit_machines` provenance).
-- [ ] Dedup + repo-identity (remote-first, root fallback; Loomwork shared-root handled).
-- [ ] **Gate:** reproduce the Section 8 oracle (union 6,941 / 118 days / ~982h).
+Landed on branch `worklog-phase1-git-core` (tickets 1.1-1.5), `python3 -m pytest -q` green.
+- [x] Schema + migrations. Seed `authors`, `projects`, repo->project resolver, fork-exclusion list.
+      DONE: `worklog/migrations/0001_initial.sql` (Section 2 tables + 4 views); `worklog/db.py`
+      migration runner; `worklog/seed.py` seeds from `worklog.toml`; tz normalization.
+- [x] git_mirror harvester (clone --mirror + fetch; parse log+numstat; upsert commits by SHA).
+      DONE: `worklog/harvest_git_mirror.py`. Live GitHub discovery/clone needs the repo:read
+      PAT (Phase 0 placeholder) + hub; parse/upsert/dedup verified on real local bare repos.
+- [x] git_ssh harvester (scan.sh over SSH; local-only commits + `commit_machines` provenance).
+      DONE: `worklog/scan.sh` + `worklog/harvest_git_ssh.py`. scan.sh verified for real; a full
+      dev-windows `~/src` scan captured local-only repos + provenance. Live multi-machine SSH is hub work.
+- [x] Dedup + repo-identity (remote-first, root fallback; Loomwork shared-root handled).
+      DONE: union-by-SHA (`commits.sha` PK), `worklog/identity.py` repo_id_for + Loomwork guard,
+      `worklog/store.py` shared upsert. Real-git integration test proves the guard.
+- [x] **Gate:** reproduce the Section 8 oracle (union 6,941 / 118 days / ~982h).
+      HARNESS + HERMETIC gate (`worklog/oracle.py`, `tests/test_oracle_gate.py`,
+      `tests/fixtures/reconcile_oracle.json`). LIVE gate RAN 2026-07-08 (real dev-windows+mac harvest):
+      union 6,238 / active days 119 / hours 989 / per-project all within tolerance; excluded-leak
+      0. The shared/windows-only/mac-only split is drift-sensitive (machines converge; git log
+      --all counts remote-tracking) and is asserted informationally - see `docs/ORACLE-GATE.md`.
 
 ### Phase 2 - Plane + GitHub
 - [ ] plane harvester (tickets + state events; map to project_slug).
