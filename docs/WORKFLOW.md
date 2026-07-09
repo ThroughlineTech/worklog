@@ -381,8 +381,24 @@ Landed on branch `worklog-phase1-git-core` (tickets 1.1-1.5), `python3 -m pytest
       --all counts remote-tracking) and is asserted informationally - see `docs/ORACLE-GATE.md`.
 
 ### Phase 2 - Plane + GitHub
-- [ ] plane harvester (tickets + state events; map to project_slug).
-- [ ] github harvester (PRs, issues, repo list, languages).
+- [x] plane harvester (tickets + state events; map to project_slug).
+      DONE (code): `worklog/harvest_plane.py` enumerates all projects in the workspace, harvests
+      work items + state-change activities, reads Plane token/base URL from `/etc/worklog/.env`,
+      and maps Plane projects through `worklog.toml [plane.project_slugs]` + seeded project data.
+      Tolerates either work-item endpoint segment (`/issues/` then `/work-items/`) and a missing
+      activity endpoint (404 -> no events, no crash). Incremental: per-project high-water skips
+      the activities fetch for unchanged tickets; `--full` rebuilds. Idempotent upserts.
+- [x] github harvester (PRs, issues, repo list, languages).
+      DONE (code): `worklog/harvest_github.py` lists configured GitHub accounts/access-visible
+      repos, enriches `repos` with `github_full_name` / `is_fork` / primary language, and stores
+      PRs + non-PR issues with idempotent upserts. PAT is read from `/etc/worklog/.env`.
+      Incremental: per-repo high-water passes `since` to issues, early-stops the updated-sorted
+      PR scan, and skips the language refetch for known repos; `--full` refetches.
+- [ ] **LIVE GATE (hub) - NOT YET RUN.** The two harvesters above are proven only by hermetic
+      tests against mocked transports; a mock cannot confirm the real API contract (Plane
+      endpoint name, activity availability, project->slug coverage, PAT scope). Run the live
+      gate on the hub and complete the `[plane.project_slugs]` map before Phase 2 is truly done:
+      see [docs/PHASE2-GATE.md](PHASE2-GATE.md) and `tests/test_phase2_live.py`.
 
 ### Phase 3 - Query core + CLI
 - [ ] Implement the Section 7 query functions + hours view.

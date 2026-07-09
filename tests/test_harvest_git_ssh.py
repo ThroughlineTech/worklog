@@ -11,6 +11,8 @@ from worklog import harvest_git_mirror as gm
 from worklog import seed as seedmod
 
 DAN = ("dan@freepdx.com", "Dan Richardson")
+GIT_BASH = Path("C:/Program Files/Git/bin/bash.exe")
+BASH = str(GIT_BASH) if GIT_BASH.exists() else "bash"
 
 
 def _db(tmp_path):
@@ -55,7 +57,7 @@ def _local_runner(src_root, since="2026-01-01"):
     """A runner that runs scan.sh for real against src_root (stands in for the SSH transport)."""
     def runner(target, key, remote_cmd, stdin_data, **kw):
         proc = subprocess.run(
-            ["bash", str(gs.SCAN_SH), str(src_root), since],
+            [BASH, str(gs.SCAN_SH), str(src_root), since],
             stdin=subprocess.DEVNULL, capture_output=True, text=True,
             encoding="utf-8", errors="replace")
         return proc.returncode, proc.stdout, proc.stderr
