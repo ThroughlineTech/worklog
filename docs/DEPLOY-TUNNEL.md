@@ -105,9 +105,21 @@ curl -I http://127.0.0.1:8000/
 
 # From ANY machine (does not need to be on the tailnet or LAN - that's the point of the tunnel):
 curl -I https://worklog.example.com
-# Expect a 200 (or a 401/redirect if you set up Cloudflare Access per option (b) above) within
-# a few minutes of the DNS route being created - Cloudflare DNS/edge propagation is usually fast
-# but not instant.
+# Now that ticket 27's login gate has landed, expect a 302 to /login.html (any unauthenticated
+# GET of a non-API path is redirected there - see worklog/web.py's AuthMiddleware), or a 401 for
+# a GET of an /api/* path. NOT a bare 200 - an anonymous 200 here would mean the auth gate is
+# not actually in front of the tunnel. This should arrive within a few minutes of the DNS route
+# being created - Cloudflare DNS/edge propagation is usually fast but not instant.
+
+# Confirm the session cookie is actually marked Secure once traffic comes in over HTTPS (the
+# cookie's Secure flag is derived from request.url.scheme - see worklog/web.py's "Cookie flags"
+# judgment call - which depends on uvicorn honoring cloudflared's X-Forwarded-Proto header):
+curl -i -X POST https://worklog.example.com/api/login \
+  -H 'content-type: application/json' -d '{"password":"<the current admin password>"}' \
+  | grep -i 'set-cookie:.*worklog_session'
+# Expect "Secure" in that Set-Cookie line. If it's missing, uvicorn is not seeing/trusting
+# X-Forwarded-Proto - re-check its proxy_headers/forwarded_allow_ips settings before relying on
+# this over the public tunnel.
 ```
 
 If `curl -I https://worklog.example.com` times out or returns a Cloudflare error page
