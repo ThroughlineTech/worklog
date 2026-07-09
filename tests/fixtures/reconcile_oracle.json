@@ -1,0 +1,2163 @@
+{
+ "_source": "Distilled from ~/src/RECONCILE-MANIFEST-{windows,mac}.json (the manual Section 8 reconciliation). Non-secret. Used by the hermetic oracle gate.",
+ "window": [
+  "2026-01-01",
+  "2026-06-19"
+ ],
+ "oracle": {
+  "union_dan_commits": 6941,
+  "active_days": 118,
+  "shared": 4881,
+  "windows_only": 1586,
+  "mac_only": 474,
+  "monthly_hours": {
+   "2026-02": 126,
+   "2026-03": 264,
+   "2026-04": 252,
+   "2026-05": 196,
+   "2026-06": 144
+  },
+  "total_hours": 982,
+  "project_hours": {
+   "rejog-ios": 174,
+   "latticeflow": 108,
+   "claude-config-tooling": 72,
+   "tradetrack2": 70,
+   "throughline-interview": 69,
+   "infra-tooling": 62,
+   "hackathon-bikeparking": 54,
+   "solarseed": 51,
+   "rejog-core": 49,
+   "rejog-lending": 34,
+   "claude-intercom": 5
+  }
+ },
+ "windows_repos": [
+  {
+   "canonical": "tools",
+   "remote": "https://github.com/danrichardson/tools.git",
+   "path": "./Tools",
+   "dan": 15,
+   "active_dates": [
+    "2026-04-06",
+    "2026-04-12",
+    "2026-04-13"
+   ]
+  },
+  {
+   "canonical": "autohotkey",
+   "remote": "NONE",
+   "path": "./Tools/autohotkey",
+   "dan": 1,
+   "active_dates": [
+    "2026-04-12"
+   ]
+  },
+  {
+   "canonical": "autokeep-throughline",
+   "remote": "NONE",
+   "path": "./Tools/autokeep-throughline",
+   "dan": 1,
+   "active_dates": [
+    "2026-04-12"
+   ]
+  },
+  {
+   "canonical": "typora-throughline",
+   "remote": "NONE",
+   "path": "./Tools/typora-throughline",
+   "dan": 11,
+   "active_dates": [
+    "2026-04-12",
+    "2026-04-13"
+   ]
+  },
+  {
+   "canonical": "zoom-page-tl",
+   "remote": "https://github.com/ThroughlineTech/zoom-page-tl.git",
+   "path": "./Tools/zoom-page-tl",
+   "dan": 24,
+   "active_dates": [
+    "2026-06-06"
+   ]
+  },
+  {
+   "canonical": "personal-notes",
+   "remote": "https://github.com/danrichardson/personal-notes.git",
+   "path": "./personal-notes",
+   "dan": 122,
+   "active_dates": [
+    "2026-02-23",
+    "2026-02-24",
+    "2026-02-25",
+    "2026-02-26",
+    "2026-02-28",
+    "2026-03-01",
+    "2026-03-02",
+    "2026-03-03",
+    "2026-03-04",
+    "2026-03-05",
+    "2026-03-30",
+    "2026-03-31",
+    "2026-04-01",
+    "2026-04-24"
+   ]
+  },
+  {
+   "canonical": "blast-backend",
+   "remote": "https://github.com/danrichardson/blast-backend.git",
+   "path": "./_project-blast/blast-backend",
+   "dan": 1,
+   "active_dates": [
+    "2026-04-19"
+   ]
+  },
+  {
+   "canonical": "rejog-blast",
+   "remote": "https://github.com/danrichardson/rejog-blast.git",
+   "path": "./_project-blast/rejog-blast",
+   "dan": 2,
+   "active_dates": [
+    "2026-04-08"
+   ]
+  },
+  {
+   "canonical": "boopadoop",
+   "remote": "https://github.com/danrichardson/boopadoop.git",
+   "path": "./_project-boopadoop/boopadoop",
+   "dan": 50,
+   "active_dates": [
+    "2026-03-02",
+    "2026-03-03",
+    "2026-03-06",
+    "2026-04-01"
+   ]
+  },
+  {
+   "canonical": "promo-boopadoop",
+   "remote": "https://github.com/danrichardson/promo-boopadoop.git",
+   "path": "./_project-boopadoop/promo-boopadoop",
+   "dan": 2,
+   "active_dates": [
+    "2026-03-06"
+   ]
+  },
+  {
+   "canonical": "securish-bike-parking",
+   "remote": "https://github.com/danrichardson/securish-bike-parking.git",
+   "path": "./_project-hackathon/securish-bike-parking-fork2",
+   "dan": 485,
+   "active_dates": [
+    "2026-05-15",
+    "2026-05-16",
+    "2026-05-17",
+    "2026-05-18",
+    "2026-05-19",
+    "2026-05-20",
+    "2026-05-21",
+    "2026-05-22",
+    "2026-05-23",
+    "2026-05-24",
+    "2026-05-25",
+    "2026-05-26"
+   ]
+  },
+  {
+   "canonical": "clarp",
+   "remote": "https://github.com/dn00/clarp.git",
+   "path": "./_project-lattice/clarp",
+   "dan": 0,
+   "active_dates": []
+  },
+  {
+   "canonical": "claude-config",
+   "remote": "https://github.com/danrichardson/claude-config.git",
+   "path": "./_project-lattice/claude-config",
+   "dan": 547,
+   "active_dates": [
+    "2026-04-07",
+    "2026-04-08",
+    "2026-04-09",
+    "2026-04-10",
+    "2026-04-13",
+    "2026-04-14",
+    "2026-04-15",
+    "2026-04-17",
+    "2026-04-18",
+    "2026-04-19",
+    "2026-04-20",
+    "2026-04-21",
+    "2026-04-22",
+    "2026-04-23",
+    "2026-04-24",
+    "2026-04-25",
+    "2026-04-27",
+    "2026-05-09",
+    "2026-05-11",
+    "2026-05-12",
+    "2026-05-13",
+    "2026-05-14",
+    "2026-05-15",
+    "2026-05-16",
+    "2026-05-17",
+    "2026-05-18",
+    "2026-05-19",
+    "2026-05-20",
+    "2026-05-21",
+    "2026-05-25",
+    "2026-06-10"
+   ]
+  },
+  {
+   "canonical": "claude-heartbeat",
+   "remote": "https://github.com/Siigari/claude-heartbeat.git",
+   "path": "./_project-lattice/claude-heartbeat",
+   "dan": 0,
+   "active_dates": []
+  },
+  {
+   "canonical": "compare-harness",
+   "remote": "NONE",
+   "path": "./_project-lattice/compare-harness",
+   "dan": 9,
+   "active_dates": [
+    "2026-05-25",
+    "2026-05-26"
+   ]
+  },
+  {
+   "canonical": "latticeflow",
+   "remote": "https://github.com/danrichardson/latticeflow.git",
+   "path": "./_project-lattice/latticeflow",
+   "dan": 910,
+   "active_dates": [
+    "2026-05-21",
+    "2026-05-22",
+    "2026-05-23",
+    "2026-05-24",
+    "2026-05-25",
+    "2026-05-26",
+    "2026-05-27",
+    "2026-05-28",
+    "2026-05-29",
+    "2026-05-30",
+    "2026-05-31",
+    "2026-06-01",
+    "2026-06-02",
+    "2026-06-03",
+    "2026-06-04",
+    "2026-06-05",
+    "2026-06-06",
+    "2026-06-07",
+    "2026-06-08",
+    "2026-06-09",
+    "2026-06-10",
+    "2026-06-11",
+    "2026-06-12",
+    "2026-06-13",
+    "2026-06-14",
+    "2026-06-15",
+    "2026-06-16",
+    "2026-06-17"
+   ]
+  },
+  {
+   "canonical": "project-lattice-ntfy",
+   "remote": "https://github.com/danrichardson/project-lattice-ntfy.git",
+   "path": "./_project-lattice/ntfy",
+   "dan": 1,
+   "active_dates": [
+    "2026-05-31"
+   ]
+  },
+  {
+   "canonical": "rtk",
+   "remote": "https://github.com/rtk-ai/rtk.git",
+   "path": "./_project-lattice/rtk",
+   "dan": 0,
+   "active_dates": []
+  },
+  {
+   "canonical": "minimum-op",
+   "remote": "NONE",
+   "path": "./_project-lattice/smoketests/minimum-op",
+   "dan": 4,
+   "active_dates": [
+    "2026-06-08"
+   ]
+  },
+  {
+   "canonical": "minimum-op2",
+   "remote": "NONE",
+   "path": "./_project-lattice/smoketests/minimum-op2",
+   "dan": 4,
+   "active_dates": [
+    "2026-06-08"
+   ]
+  },
+  {
+   "canonical": "noprinttest",
+   "remote": "NONE",
+   "path": "./_project-lattice/smoketests/noprinttest",
+   "dan": 1,
+   "active_dates": [
+    "2026-06-14"
+   ]
+  },
+  {
+   "canonical": "noprinttest2",
+   "remote": "NONE",
+   "path": "./_project-lattice/smoketests/noprinttest2",
+   "dan": 9,
+   "active_dates": [
+    "2026-06-14"
+   ]
+  },
+  {
+   "canonical": "npt3",
+   "remote": "NONE",
+   "path": "./_project-lattice/smoketests/npt3",
+   "dan": 1,
+   "active_dates": [
+    "2026-06-15"
+   ]
+  },
+  {
+   "canonical": "npt4",
+   "remote": "NONE",
+   "path": "./_project-lattice/smoketests/npt4",
+   "dan": 1,
+   "active_dates": [
+    "2026-06-15"
+   ]
+  },
+  {
+   "canonical": "npt5",
+   "remote": "NONE",
+   "path": "./_project-lattice/smoketests/npt5",
+   "dan": 10,
+   "active_dates": [
+    "2026-06-15"
+   ]
+  },
+  {
+   "canonical": "printtest",
+   "remote": "NONE",
+   "path": "./_project-lattice/smoketests/printtest",
+   "dan": 10,
+   "active_dates": [
+    "2026-06-14"
+   ]
+  },
+  {
+   "canonical": "pt-codex",
+   "remote": "NONE",
+   "path": "./_project-lattice/smoketests/pt-codex",
+   "dan": 11,
+   "active_dates": [
+    "2026-06-15"
+   ]
+  },
+  {
+   "canonical": "pt",
+   "remote": "NONE",
+   "path": "./_project-lattice/smoketests/pt",
+   "dan": 10,
+   "active_dates": [
+    "2026-06-15"
+   ]
+  },
+  {
+   "canonical": "loomwork",
+   "remote": "https://github.com/danrichardson/loomwork.git",
+   "path": "./_project-loomwork/loomwork",
+   "dan": 120,
+   "active_dates": [
+    "2026-02-12",
+    "2026-02-14",
+    "2026-02-17",
+    "2026-02-24",
+    "2026-02-25",
+    "2026-03-02",
+    "2026-03-03",
+    "2026-03-04",
+    "2026-04-01",
+    "2026-04-13",
+    "2026-04-20"
+   ]
+  },
+  {
+   "canonical": "plane-ce",
+   "remote": "https://github.com/danrichardson/plane-ce.git",
+   "path": "./_project-plane/plane-ce",
+   "dan": 36,
+   "active_dates": [
+    "2026-06-05",
+    "2026-06-06",
+    "2026-06-07",
+    "2026-06-15",
+    "2026-06-16"
+   ]
+  },
+  {
+   "canonical": "plane",
+   "remote": "NONE",
+   "path": "./_project-plane/plane",
+   "dan": 18,
+   "active_dates": [
+    "2026-04-17",
+    "2026-04-18",
+    "2026-06-05",
+    "2026-06-06"
+   ]
+  },
+  {
+   "canonical": "api-router",
+   "remote": "https://github.com/danrichardson/api-router.git",
+   "path": "./_project-proxy/api-router-old",
+   "dan": 3,
+   "active_dates": [
+    "2026-04-07",
+    "2026-04-08",
+    "2026-05-06"
+   ]
+  },
+  {
+   "canonical": "api-router",
+   "remote": "https://github.com/danrichardson/api-router.git",
+   "path": "./_project-proxy/api-router",
+   "dan": 229,
+   "active_dates": [
+    "2026-04-07",
+    "2026-04-08",
+    "2026-04-09",
+    "2026-04-10",
+    "2026-04-12",
+    "2026-04-13",
+    "2026-04-14",
+    "2026-04-15",
+    "2026-04-18",
+    "2026-04-19",
+    "2026-04-20",
+    "2026-04-22",
+    "2026-04-23",
+    "2026-04-24",
+    "2026-05-12"
+   ]
+  },
+  {
+   "canonical": "rejog-android",
+   "remote": "https://github.com/danrichardson/rejog-android.git",
+   "path": "./_project-rejog/archive/rejog-android",
+   "dan": 2,
+   "active_dates": [
+    "2026-02-25",
+    "2026-02-26"
+   ]
+  },
+  {
+   "canonical": "rejog-desktop",
+   "remote": "https://github.com/danrichardson/rejog-desktop.git",
+   "path": "./_project-rejog/archive/rejog-desktop",
+   "dan": 1,
+   "active_dates": [
+    "2026-02-25"
+   ]
+  },
+  {
+   "canonical": "rejog-ios",
+   "remote": "https://github.com/danrichardson/rejog-ios.git",
+   "path": "./_project-rejog/archive/rejog-ios",
+   "dan": 5,
+   "active_dates": [
+    "2026-02-25",
+    "2026-02-26"
+   ]
+  },
+  {
+   "canonical": "rejog-web",
+   "remote": "https://github.com/danrichardson/rejog-web.git",
+   "path": "./_project-rejog/archive/rejog-web",
+   "dan": 2,
+   "active_dates": [
+    "2026-02-25",
+    "2026-02-26"
+   ]
+  },
+  {
+   "canonical": "mawb-public",
+   "remote": "https://github.com/danrichardson/mawb-public.git",
+   "path": "./_project-rejog/maub-public",
+   "dan": 106,
+   "active_dates": [
+    "2026-02-12",
+    "2026-02-14",
+    "2026-02-17",
+    "2026-02-24",
+    "2026-02-25",
+    "2026-03-02",
+    "2026-03-03",
+    "2026-03-04",
+    "2026-03-19",
+    "2026-03-20",
+    "2026-03-28",
+    "2026-04-01"
+   ]
+  },
+  {
+   "canonical": "rejog-android",
+   "remote": "https://github.com/danrichardson/rejog-android.git",
+   "path": "./_project-rejog/rejog-android",
+   "dan": 2,
+   "active_dates": [
+    "2026-02-25",
+    "2026-03-19"
+   ]
+  },
+  {
+   "canonical": "rejog-backend",
+   "remote": "https://github.com/danrichardson/rejog-backend.git",
+   "path": "./_project-rejog/rejog-backend",
+   "dan": 82,
+   "active_dates": [
+    "2026-02-25",
+    "2026-02-26",
+    "2026-02-27",
+    "2026-03-07",
+    "2026-03-08",
+    "2026-03-09",
+    "2026-03-13",
+    "2026-03-14",
+    "2026-03-15",
+    "2026-03-16",
+    "2026-03-17",
+    "2026-03-19",
+    "2026-03-20",
+    "2026-03-23",
+    "2026-03-24",
+    "2026-04-01",
+    "2026-04-19"
+   ]
+  },
+  {
+   "canonical": "rejog-docs",
+   "remote": "https://github.com/danrichardson/rejog-docs.git",
+   "path": "./_project-rejog/rejog-docs",
+   "dan": 3,
+   "active_dates": [
+    "2026-02-25",
+    "2026-03-05",
+    "2026-04-03"
+   ]
+  },
+  {
+   "canonical": "rejog-email-worker",
+   "remote": "https://github.com/danrichardson/rejog-email-worker.git",
+   "path": "./_project-rejog/rejog-email-worker",
+   "dan": 2,
+   "active_dates": [
+    "2026-04-01"
+   ]
+  },
+  {
+   "canonical": "rejog-ios-shared",
+   "remote": "https://github.com/danrichardson/rejog-ios-shared.git",
+   "path": "./_project-rejog/rejog-ios-shared",
+   "dan": 41,
+   "active_dates": [
+    "2026-04-08",
+    "2026-04-09",
+    "2026-04-10",
+    "2026-04-11",
+    "2026-04-12",
+    "2026-04-13",
+    "2026-04-27"
+   ]
+  },
+  {
+   "canonical": "rejog-ios",
+   "remote": "https://github.com/danrichardson/rejog-ios.git",
+   "path": "./_project-rejog/rejog-ios",
+   "dan": 1218,
+   "active_dates": [
+    "2026-03-03",
+    "2026-03-04",
+    "2026-03-05",
+    "2026-03-06",
+    "2026-03-07",
+    "2026-03-08",
+    "2026-03-09",
+    "2026-03-10",
+    "2026-03-11",
+    "2026-03-12",
+    "2026-03-13",
+    "2026-03-14",
+    "2026-03-15",
+    "2026-03-16",
+    "2026-03-17",
+    "2026-03-18",
+    "2026-03-19",
+    "2026-03-20",
+    "2026-03-21",
+    "2026-03-22",
+    "2026-03-23",
+    "2026-03-24",
+    "2026-03-25",
+    "2026-03-26",
+    "2026-03-27",
+    "2026-03-28",
+    "2026-03-29",
+    "2026-03-30",
+    "2026-03-31",
+    "2026-04-01",
+    "2026-04-07",
+    "2026-04-08",
+    "2026-04-09",
+    "2026-04-10",
+    "2026-04-11",
+    "2026-04-12",
+    "2026-04-13",
+    "2026-04-18",
+    "2026-04-19",
+    "2026-04-27",
+    "2026-04-28"
+   ]
+  },
+  {
+   "canonical": "rejog-lending-ios",
+   "remote": "https://github.com/danrichardson/rejog-lending-ios.git",
+   "path": "./_project-rejog/rejog-lending/rejog-lending-ios",
+   "dan": 182,
+   "active_dates": [
+    "2026-06-08",
+    "2026-06-09",
+    "2026-06-10",
+    "2026-06-11",
+    "2026-06-13",
+    "2026-06-14",
+    "2026-06-15",
+    "2026-06-16"
+   ]
+  },
+  {
+   "canonical": "rejog-lending-web",
+   "remote": "https://github.com/danrichardson/rejog-lending-web.git",
+   "path": "./_project-rejog/rejog-lending/rejog-lending-web",
+   "dan": 29,
+   "active_dates": [
+    "2026-06-08",
+    "2026-06-10",
+    "2026-06-11",
+    "2026-06-14",
+    "2026-06-16",
+    "2026-06-17"
+   ]
+  },
+  {
+   "canonical": "rejog-prototype",
+   "remote": "https://github.com/danrichardson/rejog-prototype.git",
+   "path": "./_project-rejog/rejog-prototype",
+   "dan": 9,
+   "active_dates": [
+    "2026-02-26",
+    "2026-03-01"
+   ]
+  },
+  {
+   "canonical": "rejog-public-web",
+   "remote": "https://github.com/danrichardson/rejog-public-web.git",
+   "path": "./_project-rejog/rejog-public-web",
+   "dan": 6,
+   "active_dates": [
+    "2026-02-25",
+    "2026-02-26",
+    "2026-02-27"
+   ]
+  },
+  {
+   "canonical": "rejog-safety",
+   "remote": "https://github.com/danrichardson/rejog-safety.git",
+   "path": "./_project-rejog/rejog-safety",
+   "dan": 3,
+   "active_dates": [
+    "2026-04-03",
+    "2026-04-08"
+   ]
+  },
+  {
+   "canonical": "rejog-specs",
+   "remote": "https://github.com/danrichardson/rejog-specs.git",
+   "path": "./_project-rejog/rejog-specs",
+   "dan": 3,
+   "active_dates": [
+    "2026-02-26",
+    "2026-03-07"
+   ]
+  },
+  {
+   "canonical": "rejog",
+   "remote": "https://github.com/danrichardson/rejog.git",
+   "path": "./_project-rejog/rejog",
+   "dan": 59,
+   "active_dates": [
+    "2026-02-12",
+    "2026-02-14",
+    "2026-02-17",
+    "2026-02-20",
+    "2026-02-21",
+    "2026-02-22",
+    "2026-02-24",
+    "2026-02-25",
+    "2026-02-27",
+    "2026-04-01"
+   ]
+  },
+  {
+   "canonical": "rejog-safety",
+   "remote": "https://github.com/danrichardson/rejog-safety.git",
+   "path": "./_project-safety/rejog-safety",
+   "dan": 3,
+   "active_dates": [
+    "2026-04-03",
+    "2026-04-08"
+   ]
+  },
+  {
+   "canonical": "safety-backend",
+   "remote": "https://github.com/danrichardson/safety-backend.git",
+   "path": "./_project-safety/safety-backend",
+   "dan": 1,
+   "active_dates": [
+    "2026-04-19"
+   ]
+  },
+  {
+   "canonical": "routescout",
+   "remote": "https://github.com/danrichardson/routescout.git",
+   "path": "./_project-scot",
+   "dan": 5,
+   "active_dates": [
+    "2026-03-22",
+    "2026-03-31"
+   ]
+  },
+  {
+   "canonical": "solardocs",
+   "remote": "https://github.com/danrichardson/solardocs.git",
+   "path": "./_project-solar/solardocs",
+   "dan": 44,
+   "active_dates": [
+    "2026-02-08",
+    "2026-02-09",
+    "2026-02-21",
+    "2026-02-25",
+    "2026-02-26",
+    "2026-03-01",
+    "2026-04-01",
+    "2026-04-05"
+   ]
+  },
+  {
+   "canonical": "solarseed-peak-shaver",
+   "remote": "https://github.com/danrichardson/solarseed-peak-shaver.git",
+   "path": "./_project-solar/solarseed-peak-shaver",
+   "dan": 22,
+   "active_dates": [
+    "2026-02-15",
+    "2026-02-16",
+    "2026-02-25",
+    "2026-02-26"
+   ]
+  },
+  {
+   "canonical": "solarseed-tou-metering",
+   "remote": "https://github.com/danrichardson/solarseed-tou-metering.git",
+   "path": "./_project-solar/solarseed-tou-metering",
+   "dan": 28,
+   "active_dates": [
+    "2026-02-18",
+    "2026-02-20",
+    "2026-02-21",
+    "2026-02-22",
+    "2026-02-25"
+   ]
+  },
+  {
+   "canonical": "solarseed",
+   "remote": "https://github.com/danrichardson/solarseed.git",
+   "path": "./_project-solar/solarseed",
+   "dan": 201,
+   "active_dates": [
+    "2026-02-12",
+    "2026-02-14",
+    "2026-02-17",
+    "2026-02-18",
+    "2026-02-20",
+    "2026-02-21",
+    "2026-02-22",
+    "2026-02-23",
+    "2026-02-24",
+    "2026-02-25",
+    "2026-02-26",
+    "2026-03-02",
+    "2026-03-03",
+    "2026-03-04",
+    "2026-03-05",
+    "2026-03-06",
+    "2026-04-01"
+   ]
+  },
+  {
+   "canonical": "sqzarr",
+   "remote": "https://github.com/ThroughlineTech/sqzarr.git",
+   "path": "./_project-sqzarr/sqzarr",
+   "dan": 78,
+   "active_dates": [
+    "2026-04-02",
+    "2026-04-04",
+    "2026-04-06",
+    "2026-04-09",
+    "2026-04-10",
+    "2026-04-20",
+    "2026-05-09"
+   ]
+  },
+  {
+   "canonical": "app-generator-demo-v6",
+   "remote": "https://github.com/danrichardson/app-generator-demo-v6.git",
+   "path": "./_project-throughline/app-generator-demo-v6",
+   "dan": 1,
+   "active_dates": [
+    "2026-04-22"
+   ]
+  },
+  {
+   "canonical": "app-generator-demo-v7",
+   "remote": "https://github.com/danrichardson/app-generator-demo-v7.git",
+   "path": "./_project-throughline/app-generator-demo-v7",
+   "dan": 1,
+   "active_dates": [
+    "2026-04-21"
+   ]
+  },
+  {
+   "canonical": "app-generator-demo",
+   "remote": "https://github.com/danrichardson/app-generator-demo.git",
+   "path": "./_project-throughline/app-generator-demo",
+   "dan": 97,
+   "active_dates": [
+    "2026-04-12",
+    "2026-04-13",
+    "2026-04-14"
+   ]
+  },
+  {
+   "canonical": "sample-marketplace",
+   "remote": "NONE",
+   "path": "./_project-throughline/sample-marketplace",
+   "dan": 21,
+   "active_dates": [
+    "2026-04-27",
+    "2026-04-28"
+   ]
+  },
+  {
+   "canonical": "appgen8",
+   "remote": "NONE",
+   "path": "./_project-throughline/appgen8",
+   "dan": 1,
+   "active_dates": [
+    "2026-04-22"
+   ]
+  },
+  {
+   "canonical": "agent-sandbox",
+   "remote": "https://github.com/danrichardson/agent-sandbox.git",
+   "path": "./_project-throughline/agent-sandbox",
+   "dan": 106,
+   "active_dates": [
+    "2026-02-12",
+    "2026-02-14",
+    "2026-02-17",
+    "2026-02-24",
+    "2026-02-25",
+    "2026-03-02",
+    "2026-03-03",
+    "2026-03-04",
+    "2026-04-01",
+    "2026-04-05",
+    "2026-04-06"
+   ]
+  },
+  {
+   "canonical": "codenoscopy",
+   "remote": "https://github.com/danrichardson/codenoscopy.git",
+   "path": "./_project-throughline/codenoscopy",
+   "dan": 56,
+   "active_dates": [
+    "2026-02-13",
+    "2026-02-22",
+    "2026-02-23",
+    "2026-02-25",
+    "2026-03-31",
+    "2026-04-03",
+    "2026-04-05"
+   ]
+  },
+  {
+   "canonical": "fork-the-vote",
+   "remote": "https://github.com/danrichardson/fork-the-vote.git",
+   "path": "./_project-throughline/fork-the-vote",
+   "dan": 4,
+   "active_dates": [
+    "2026-04-03"
+   ]
+  },
+  {
+   "canonical": "openbaseline",
+   "remote": "https://github.com/danrichardson/openbaseline.git",
+   "path": "./_project-throughline/openbaseline",
+   "dan": 8,
+   "active_dates": [
+    "2026-02-13",
+    "2026-02-25",
+    "2026-03-31"
+   ]
+  },
+  {
+   "canonical": "pottery",
+   "remote": "NONE",
+   "path": "./_project-throughline/pottery",
+   "dan": 1,
+   "active_dates": [
+    "2026-04-03"
+   ]
+  },
+  {
+   "canonical": "sidefire",
+   "remote": "https://github.com/danrichardson/sidefire.git",
+   "path": "./_project-throughline/sidefire",
+   "dan": 30,
+   "active_dates": [
+    "2026-02-26",
+    "2026-02-27",
+    "2026-03-31"
+   ]
+  },
+  {
+   "canonical": "sidefire2",
+   "remote": "https://github.com/danrichardson/sidefire2.git",
+   "path": "./_project-throughline/sidefire2",
+   "dan": 93,
+   "active_dates": [
+    "2026-02-27",
+    "2026-02-28",
+    "2026-03-01",
+    "2026-03-10"
+   ]
+  },
+  {
+   "canonical": "theimagedepot",
+   "remote": "https://github.com/danrichardson/theimagedepot.git",
+   "path": "./_project-throughline/theimagedepot",
+   "dan": 99,
+   "active_dates": [
+    "2026-02-25",
+    "2026-03-31",
+    "2026-04-01",
+    "2026-04-09",
+    "2026-04-10",
+    "2026-04-11",
+    "2026-04-12",
+    "2026-04-18",
+    "2026-04-20"
+   ]
+  },
+  {
+   "canonical": "throughline-interview-v2",
+   "remote": "https://github.com/danrichardson/throughline-interview-v2.git",
+   "path": "./_project-throughline/throughline-interview-sketch-branch/throughline-interview-v2",
+   "dan": 617,
+   "active_dates": [
+    "2026-04-05",
+    "2026-04-06",
+    "2026-04-08",
+    "2026-04-09",
+    "2026-04-10",
+    "2026-04-11",
+    "2026-04-12",
+    "2026-04-13",
+    "2026-04-14",
+    "2026-04-15",
+    "2026-04-16",
+    "2026-04-17",
+    "2026-04-18",
+    "2026-04-19",
+    "2026-04-20",
+    "2026-04-21",
+    "2026-04-22",
+    "2026-04-23",
+    "2026-04-24",
+    "2026-04-25"
+   ]
+  },
+  {
+   "canonical": "throughline-interview-v2",
+   "remote": "https://github.com/danrichardson/throughline-interview-v2.git",
+   "path": "./_project-throughline/throughline-interview-v2",
+   "dan": 726,
+   "active_dates": [
+    "2026-04-05",
+    "2026-04-06",
+    "2026-04-08",
+    "2026-04-09",
+    "2026-04-10",
+    "2026-04-11",
+    "2026-04-12",
+    "2026-04-13",
+    "2026-04-14",
+    "2026-04-15",
+    "2026-04-16",
+    "2026-04-17",
+    "2026-04-18",
+    "2026-04-19",
+    "2026-04-20",
+    "2026-04-21",
+    "2026-04-22",
+    "2026-04-23",
+    "2026-04-24",
+    "2026-04-25",
+    "2026-04-26",
+    "2026-05-09"
+   ]
+  },
+  {
+   "canonical": "throughline-interview",
+   "remote": "https://github.com/danrichardson/throughline-interview.git",
+   "path": "./_project-throughline/throughline-interview",
+   "dan": 43,
+   "active_dates": [
+    "2026-04-02",
+    "2026-04-03",
+    "2026-04-04",
+    "2026-04-05",
+    "2026-04-08",
+    "2026-04-10",
+    "2026-04-20"
+   ]
+  },
+  {
+   "canonical": "throughlinetech",
+   "remote": "https://github.com/danrichardson/throughlinetech.git",
+   "path": "./_project-throughline/throughlinetech",
+   "dan": 237,
+   "active_dates": [
+    "2026-02-12",
+    "2026-02-14",
+    "2026-02-17",
+    "2026-02-22",
+    "2026-02-23",
+    "2026-02-24",
+    "2026-02-25",
+    "2026-03-02",
+    "2026-03-03",
+    "2026-03-04",
+    "2026-03-05",
+    "2026-03-06",
+    "2026-03-07",
+    "2026-03-08",
+    "2026-03-09",
+    "2026-03-31",
+    "2026-04-01",
+    "2026-04-03",
+    "2026-04-05",
+    "2026-04-13",
+    "2026-04-14",
+    "2026-04-18",
+    "2026-05-09"
+   ]
+  },
+  {
+   "canonical": "travelagent",
+   "remote": "https://github.com/danrichardson/travelagent.git",
+   "path": "./_project-throughline/travelagent",
+   "dan": 4,
+   "active_dates": [
+    "2026-04-21"
+   ]
+  },
+  {
+   "canonical": "app-generator-demo-v7",
+   "remote": "https://github.com/danrichardson/app-generator-demo-v7.git",
+   "path": "./_project-throughline/travelagent/docs/app-generator-demo-v7",
+   "dan": 1,
+   "active_dates": [
+    "2026-04-21"
+   ]
+  },
+  {
+   "canonical": "tradetrack2",
+   "remote": "https://github.com/collaborator-gh/TradeTrack2.git",
+   "path": "./_project-tradetrack2/TradeTrack2",
+   "dan": 340,
+   "active_dates": [
+    "2026-05-11",
+    "2026-05-13",
+    "2026-05-14",
+    "2026-05-18",
+    "2026-05-19",
+    "2026-05-20",
+    "2026-05-21",
+    "2026-05-22",
+    "2026-05-23",
+    "2026-05-24",
+    "2026-05-25",
+    "2026-05-26",
+    "2026-05-28",
+    "2026-05-30",
+    "2026-05-31",
+    "2026-06-01",
+    "2026-06-02",
+    "2026-06-03",
+    "2026-06-04",
+    "2026-06-05",
+    "2026-06-07",
+    "2026-06-08",
+    "2026-06-09",
+    "2026-06-10",
+    "2026-06-11"
+   ]
+  },
+  {
+   "canonical": "headlights",
+   "remote": "https://github.com/collaborator-gh/headlights.git",
+   "path": "./_project-tradetrack2/headlights",
+   "dan": 1,
+   "active_dates": [
+    "2026-06-12"
+   ]
+  },
+  {
+   "canonical": "mac-remote-deploy",
+   "remote": "https://github.com/danrichardson/mac-remote-deploy.git",
+   "path": "./mac-remote-deploy",
+   "dan": 127,
+   "active_dates": [
+    "2026-03-30",
+    "2026-03-31",
+    "2026-04-03",
+    "2026-04-07",
+    "2026-04-08"
+   ]
+  },
+  {
+   "canonical": "claude-intercom",
+   "remote": "https://github.com/MuhammadTalhaMT/claude-intercom.git",
+   "path": "./mcp-intercom-client",
+   "dan": 0,
+   "active_dates": []
+  },
+  {
+   "canonical": "theprocess",
+   "remote": "https://github.com/danrichardson/theprocess.git",
+   "path": "./theprocess",
+   "dan": 93,
+   "active_dates": [
+    "2026-02-25",
+    "2026-02-26",
+    "2026-02-28",
+    "2026-03-01",
+    "2026-03-02",
+    "2026-03-03",
+    "2026-03-04",
+    "2026-03-05",
+    "2026-03-07",
+    "2026-03-31",
+    "2026-04-01"
+   ]
+  },
+  {
+   "canonical": "ytdl",
+   "remote": "https://github.com/danrichardson/ytdl.git",
+   "path": "./youtube-dl",
+   "dan": 1,
+   "active_dates": [
+    "2026-03-31"
+   ]
+  },
+  {
+   "canonical": "rejog-ios-archive",
+   "remote": "https://github.com/danrichardson/rejog-ios-archive.git",
+   "path": "./zzz_archived/rejog-ios-archive",
+   "dan": 3,
+   "active_dates": [
+    "2026-02-25"
+   ]
+  },
+  {
+   "canonical": "sidefire-ios",
+   "remote": "https://github.com/danrichardson/sidefire-ios.git",
+   "path": "./zzz_archived/sidefire-ios",
+   "dan": 12,
+   "active_dates": [
+    "2026-02-26",
+    "2026-02-27"
+   ]
+  }
+ ],
+ "mac_repos": [
+  {
+   "canonical": "personal-notes",
+   "remote": "https://github.com/danrichardson/personal-notes.git",
+   "path": "./personal-notes",
+   "dan": 122,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-02-23",
+    "2026-02-24",
+    "2026-02-25",
+    "2026-02-26",
+    "2026-02-28",
+    "2026-03-01",
+    "2026-03-02",
+    "2026-03-03",
+    "2026-03-04",
+    "2026-03-05",
+    "2026-03-30",
+    "2026-03-31",
+    "2026-04-01",
+    "2026-04-24"
+   ]
+  },
+  {
+   "canonical": "rejog-blast",
+   "remote": "https://github.com/danrichardson/rejog-blast.git",
+   "path": "./_project-blast",
+   "dan": 2,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-04-08"
+   ]
+  },
+  {
+   "canonical": "rejog-blast",
+   "remote": "NONE",
+   "path": "./_project-blast/rejog-blast",
+   "dan": 10,
+   "mac_only": 0,
+   "classification": "MAC_ONLY",
+   "active_dates": [
+    "2026-04-08",
+    "2026-04-19"
+   ]
+  },
+  {
+   "canonical": "boopadoop",
+   "remote": "https://github.com/danrichardson/boopadoop.git",
+   "path": "./_project-boopadoop/boopadoop",
+   "dan": 1,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-03-02"
+   ]
+  },
+  {
+   "canonical": "latticeflow",
+   "remote": "https://github.com/danrichardson/latticeflow.git",
+   "path": "./_project-lattice/latticeflow",
+   "dan": 910,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-05-21",
+    "2026-05-22",
+    "2026-05-23",
+    "2026-05-24",
+    "2026-05-25",
+    "2026-05-26",
+    "2026-05-27",
+    "2026-05-28",
+    "2026-05-29",
+    "2026-05-30",
+    "2026-05-31",
+    "2026-06-01",
+    "2026-06-02",
+    "2026-06-03",
+    "2026-06-04",
+    "2026-06-05",
+    "2026-06-06",
+    "2026-06-07",
+    "2026-06-08",
+    "2026-06-09",
+    "2026-06-10",
+    "2026-06-11",
+    "2026-06-12",
+    "2026-06-13",
+    "2026-06-14",
+    "2026-06-15",
+    "2026-06-16",
+    "2026-06-17"
+   ]
+  },
+  {
+   "canonical": "stmac",
+   "remote": "NONE",
+   "path": "./_project-lattice/smoketests/stmac",
+   "dan": 12,
+   "mac_only": 0,
+   "classification": "MAC_ONLY",
+   "active_dates": [
+    "2026-06-15"
+   ]
+  },
+  {
+   "canonical": "loomwork",
+   "remote": "https://github.com/danrichardson/loomwork.git",
+   "path": "./_project-loomwork/loomwork",
+   "dan": 91,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-02-12",
+    "2026-02-14",
+    "2026-02-17",
+    "2026-02-24",
+    "2026-02-25",
+    "2026-03-02",
+    "2026-03-03",
+    "2026-03-04",
+    "2026-04-01"
+   ]
+  },
+  {
+   "canonical": "pdarr",
+   "remote": "https://github.com/danrichardson/pdarr.git",
+   "path": "./_project-pdarr",
+   "dan": 13,
+   "mac_only": 0,
+   "classification": "MAC_ONLY",
+   "active_dates": [
+    "2026-04-02",
+    "2026-04-04",
+    "2026-04-06"
+   ]
+  },
+  {
+   "canonical": "api-router",
+   "remote": "https://github.com/danrichardson/api-router.git",
+   "path": "./_project-proxy/api-router",
+   "dan": 239,
+   "mac_only": 10,
+   "classification": "SHARED_AHEAD",
+   "active_dates": [
+    "2026-04-07",
+    "2026-04-08",
+    "2026-04-09",
+    "2026-04-10",
+    "2026-04-12",
+    "2026-04-13",
+    "2026-04-14",
+    "2026-04-15",
+    "2026-04-18",
+    "2026-04-19",
+    "2026-04-20",
+    "2026-04-22",
+    "2026-04-23",
+    "2026-04-24",
+    "2026-05-12",
+    "2026-05-31",
+    "2026-06-17"
+   ]
+  },
+  {
+   "canonical": "mawb-public",
+   "remote": "https://github.com/danrichardson/mawb-public.git",
+   "path": "./_project-rejog/maub-public",
+   "dan": 106,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-02-12",
+    "2026-02-14",
+    "2026-02-17",
+    "2026-02-24",
+    "2026-02-25",
+    "2026-03-02",
+    "2026-03-03",
+    "2026-03-04",
+    "2026-03-19",
+    "2026-03-20",
+    "2026-03-28",
+    "2026-04-01"
+   ]
+  },
+  {
+   "canonical": "rejog-android",
+   "remote": "https://github.com/danrichardson/rejog-android.git",
+   "path": "./_project-rejog/rejog-android",
+   "dan": 2,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-02-25",
+    "2026-03-19"
+   ]
+  },
+  {
+   "canonical": "rejog-backend",
+   "remote": "https://github.com/danrichardson/rejog-backend.git",
+   "path": "./_project-rejog/rejog-backend",
+   "dan": 81,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-02-25",
+    "2026-02-26",
+    "2026-02-27",
+    "2026-03-07",
+    "2026-03-08",
+    "2026-03-09",
+    "2026-03-13",
+    "2026-03-14",
+    "2026-03-15",
+    "2026-03-16",
+    "2026-03-17",
+    "2026-03-19",
+    "2026-03-20",
+    "2026-03-23",
+    "2026-03-24",
+    "2026-04-01"
+   ]
+  },
+  {
+   "canonical": "rejog-docs",
+   "remote": "https://github.com/danrichardson/rejog-docs.git",
+   "path": "./_project-rejog/rejog-docs",
+   "dan": 3,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-02-25",
+    "2026-03-05",
+    "2026-04-03"
+   ]
+  },
+  {
+   "canonical": "rejog-email-worker",
+   "remote": "https://github.com/danrichardson/rejog-email-worker.git",
+   "path": "./_project-rejog/rejog-email-worker",
+   "dan": 2,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-04-01"
+   ]
+  },
+  {
+   "canonical": "rejog-ios",
+   "remote": "https://github.com/danrichardson/rejog-ios.git",
+   "path": "./_project-rejog/rejog-ios-classic",
+   "dan": 826,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-03-03",
+    "2026-03-04",
+    "2026-03-05",
+    "2026-03-06",
+    "2026-03-07",
+    "2026-03-08",
+    "2026-03-09",
+    "2026-03-10",
+    "2026-03-11",
+    "2026-03-12",
+    "2026-03-13",
+    "2026-03-14",
+    "2026-03-15",
+    "2026-03-16",
+    "2026-03-17",
+    "2026-03-18",
+    "2026-03-19",
+    "2026-03-20",
+    "2026-03-21",
+    "2026-03-22",
+    "2026-03-23",
+    "2026-03-24",
+    "2026-03-25",
+    "2026-03-26",
+    "2026-03-27"
+   ]
+  },
+  {
+   "canonical": "rejog-ios-shared",
+   "remote": "https://github.com/danrichardson/rejog-ios-shared.git",
+   "path": "./_project-rejog/rejog-ios-shared",
+   "dan": 41,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-04-08",
+    "2026-04-09",
+    "2026-04-10",
+    "2026-04-11",
+    "2026-04-12",
+    "2026-04-13",
+    "2026-04-27"
+   ]
+  },
+  {
+   "canonical": "rejog-ios",
+   "remote": "https://github.com/danrichardson/rejog-ios.git",
+   "path": "./_project-rejog/rejog-ios",
+   "dan": 1218,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-03-03",
+    "2026-03-04",
+    "2026-03-05",
+    "2026-03-06",
+    "2026-03-07",
+    "2026-03-08",
+    "2026-03-09",
+    "2026-03-10",
+    "2026-03-11",
+    "2026-03-12",
+    "2026-03-13",
+    "2026-03-14",
+    "2026-03-15",
+    "2026-03-16",
+    "2026-03-17",
+    "2026-03-18",
+    "2026-03-19",
+    "2026-03-20",
+    "2026-03-21",
+    "2026-03-22",
+    "2026-03-23",
+    "2026-03-24",
+    "2026-03-25",
+    "2026-03-26",
+    "2026-03-27",
+    "2026-03-28",
+    "2026-03-29",
+    "2026-03-30",
+    "2026-03-31",
+    "2026-04-01",
+    "2026-04-07",
+    "2026-04-08",
+    "2026-04-09",
+    "2026-04-10",
+    "2026-04-11",
+    "2026-04-12",
+    "2026-04-13",
+    "2026-04-18",
+    "2026-04-19",
+    "2026-04-27",
+    "2026-04-28"
+   ]
+  },
+  {
+   "canonical": "rejog-lending-ios",
+   "remote": "https://github.com/danrichardson/rejog-lending-ios.git",
+   "path": "./_project-rejog/rejog-lending/ios",
+   "dan": 231,
+   "mac_only": 47,
+   "classification": "SHARED_AHEAD",
+   "active_dates": [
+    "2026-06-08",
+    "2026-06-09",
+    "2026-06-10",
+    "2026-06-11",
+    "2026-06-13",
+    "2026-06-14",
+    "2026-06-15",
+    "2026-06-16",
+    "2026-06-17",
+    "2026-06-18"
+   ]
+  },
+  {
+   "canonical": "rejog-lending-web",
+   "remote": "https://github.com/danrichardson/rejog-lending-web.git",
+   "path": "./_project-rejog/rejog-lending/web",
+   "dan": 32,
+   "mac_only": 3,
+   "classification": "SHARED_AHEAD",
+   "active_dates": [
+    "2026-06-08",
+    "2026-06-10",
+    "2026-06-11",
+    "2026-06-14",
+    "2026-06-16",
+    "2026-06-17",
+    "2026-06-18"
+   ]
+  },
+  {
+   "canonical": "rejog-prototype",
+   "remote": "https://github.com/danrichardson/rejog-prototype.git",
+   "path": "./_project-rejog/rejog-prototype",
+   "dan": 9,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-02-26",
+    "2026-03-01"
+   ]
+  },
+  {
+   "canonical": "rejog-public-web",
+   "remote": "https://github.com/danrichardson/rejog-public-web.git",
+   "path": "./_project-rejog/rejog-public-web",
+   "dan": 6,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-02-25",
+    "2026-02-26",
+    "2026-02-27"
+   ]
+  },
+  {
+   "canonical": "rejog-safety",
+   "remote": "NONE",
+   "path": "./_project-rejog/rejog-safety",
+   "dan": 2,
+   "mac_only": 0,
+   "classification": "MAC_ONLY",
+   "active_dates": [
+    "2026-04-13",
+    "2026-04-18"
+   ]
+  },
+  {
+   "canonical": "rejog-specs",
+   "remote": "https://github.com/danrichardson/rejog-specs.git",
+   "path": "./_project-rejog/rejog-specs",
+   "dan": 3,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-02-26",
+    "2026-03-07"
+   ]
+  },
+  {
+   "canonical": "rejog",
+   "remote": "https://github.com/danrichardson/rejog.git",
+   "path": "./_project-rejog/rejog",
+   "dan": 59,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-02-12",
+    "2026-02-14",
+    "2026-02-17",
+    "2026-02-20",
+    "2026-02-21",
+    "2026-02-22",
+    "2026-02-24",
+    "2026-02-25",
+    "2026-02-27",
+    "2026-04-01"
+   ]
+  },
+  {
+   "canonical": "routescout",
+   "remote": "https://github.com/danrichardson/routescout.git",
+   "path": "./_project-scot",
+   "dan": 5,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-03-22",
+    "2026-03-31"
+   ]
+  },
+  {
+   "canonical": "solardocs",
+   "remote": "https://github.com/danrichardson/solardocs.git",
+   "path": "./_project-solar/solardocs",
+   "dan": 42,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-02-08",
+    "2026-02-09",
+    "2026-02-21",
+    "2026-02-25",
+    "2026-02-26",
+    "2026-03-01",
+    "2026-04-01"
+   ]
+  },
+  {
+   "canonical": "solarseed-peak-shaver",
+   "remote": "https://github.com/danrichardson/solarseed-peak-shaver.git",
+   "path": "./_project-solar/solarseed-peak-shaver",
+   "dan": 22,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-02-15",
+    "2026-02-16",
+    "2026-02-25",
+    "2026-02-26"
+   ]
+  },
+  {
+   "canonical": "solarseed-tou-metering",
+   "remote": "https://github.com/danrichardson/solarseed-tou-metering.git",
+   "path": "./_project-solar/solarseed-tou-metering",
+   "dan": 28,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-02-18",
+    "2026-02-20",
+    "2026-02-21",
+    "2026-02-22",
+    "2026-02-25"
+   ]
+  },
+  {
+   "canonical": "solarseed",
+   "remote": "https://github.com/danrichardson/solarseed.git",
+   "path": "./_project-solar/solarseed",
+   "dan": 201,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-02-12",
+    "2026-02-14",
+    "2026-02-17",
+    "2026-02-18",
+    "2026-02-20",
+    "2026-02-21",
+    "2026-02-22",
+    "2026-02-23",
+    "2026-02-24",
+    "2026-02-25",
+    "2026-02-26",
+    "2026-03-02",
+    "2026-03-03",
+    "2026-03-04",
+    "2026-03-05",
+    "2026-03-06",
+    "2026-04-01"
+   ]
+  },
+  {
+   "canonical": "app-generator-demo-v6",
+   "remote": "https://github.com/danrichardson/app-generator-demo-v6.git",
+   "path": "./_project-throughline/app-generator-demo-v6",
+   "dan": 57,
+   "mac_only": 56,
+   "classification": "SHARED_AHEAD",
+   "active_dates": [
+    "2026-04-22"
+   ]
+  },
+  {
+   "canonical": "app-generator-demo-v7",
+   "remote": "https://github.com/danrichardson/app-generator-demo-v7.git",
+   "path": "./_project-throughline/app-generator-demo-v7",
+   "dan": 1,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-04-21"
+   ]
+  },
+  {
+   "canonical": "app-generator-demo",
+   "remote": "https://github.com/danrichardson/app-generator-demo.git",
+   "path": "./_project-throughline/app-generator-demo",
+   "dan": 117,
+   "mac_only": 20,
+   "classification": "SHARED_AHEAD",
+   "active_dates": [
+    "2026-04-12",
+    "2026-04-13",
+    "2026-04-14",
+    "2026-04-20",
+    "2026-04-21"
+   ]
+  },
+  {
+   "canonical": "codenoscopy",
+   "remote": "https://github.com/danrichardson/codenoscopy.git",
+   "path": "./_project-throughline/codenoscopy",
+   "dan": 56,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-02-13",
+    "2026-02-22",
+    "2026-02-23",
+    "2026-02-25",
+    "2026-03-31",
+    "2026-04-03",
+    "2026-04-05"
+   ]
+  },
+  {
+   "canonical": "fork-the-vote",
+   "remote": "https://github.com/danrichardson/fork-the-vote.git",
+   "path": "./_project-throughline/fork-the-vote",
+   "dan": 4,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-04-03"
+   ]
+  },
+  {
+   "canonical": "openbaseline",
+   "remote": "https://github.com/danrichardson/openbaseline.git",
+   "path": "./_project-throughline/openbaseline",
+   "dan": 8,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-02-13",
+    "2026-02-25",
+    "2026-03-31"
+   ]
+  },
+  {
+   "canonical": "sidefire",
+   "remote": "https://github.com/danrichardson/sidefire.git",
+   "path": "./_project-throughline/sidefire",
+   "dan": 30,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-02-26",
+    "2026-02-27",
+    "2026-03-31"
+   ]
+  },
+  {
+   "canonical": "sidefire2",
+   "remote": "https://github.com/danrichardson/sidefire2.git",
+   "path": "./_project-throughline/sidefire2",
+   "dan": 54,
+   "mac_only": 10,
+   "classification": "SHARED_AHEAD",
+   "active_dates": [
+    "2026-02-27",
+    "2026-02-28",
+    "2026-03-01"
+   ]
+  },
+  {
+   "canonical": "theimagedepot",
+   "remote": "https://github.com/danrichardson/theimagedepot.git",
+   "path": "./_project-throughline/theimagedepot",
+   "dan": 98,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-02-25",
+    "2026-03-31",
+    "2026-04-01",
+    "2026-04-09",
+    "2026-04-10",
+    "2026-04-11",
+    "2026-04-12",
+    "2026-04-18"
+   ]
+  },
+  {
+   "canonical": "throughline-interview-creation-test-v1",
+   "remote": "NONE",
+   "path": "./_project-throughline/throughline-interview-creation-test-v1",
+   "dan": 49,
+   "mac_only": 0,
+   "classification": "MAC_ONLY",
+   "active_dates": [
+    "2026-04-05"
+   ]
+  },
+  {
+   "canonical": "throughline-interview-v2",
+   "remote": "https://github.com/danrichardson/throughline-interview-v2.git",
+   "path": "./_project-throughline/throughline-interview-creation-test-v2",
+   "dan": 63,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-04-05",
+    "2026-04-06",
+    "2026-04-08"
+   ]
+  },
+  {
+   "canonical": "throughline-interview",
+   "remote": "https://github.com/danrichardson/throughline-interview.git",
+   "path": "./_project-throughline/throughline-interview",
+   "dan": 36,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-04-02",
+    "2026-04-03",
+    "2026-04-04",
+    "2026-04-05",
+    "2026-04-08"
+   ]
+  },
+  {
+   "canonical": "throughlinetech",
+   "remote": "https://github.com/danrichardson/throughlinetech.git",
+   "path": "./_project-throughline/throughlinetech",
+   "dan": 231,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-02-12",
+    "2026-02-14",
+    "2026-02-17",
+    "2026-02-22",
+    "2026-02-23",
+    "2026-02-24",
+    "2026-02-25",
+    "2026-03-02",
+    "2026-03-03",
+    "2026-03-04",
+    "2026-03-05",
+    "2026-03-06",
+    "2026-03-07",
+    "2026-03-08",
+    "2026-03-09",
+    "2026-03-31",
+    "2026-04-01",
+    "2026-04-03",
+    "2026-04-05",
+    "2026-04-13",
+    "2026-04-14"
+   ]
+  },
+  {
+   "canonical": "travelagent",
+   "remote": "https://github.com/danrichardson/travelagent.git",
+   "path": "./_project-throughline/travelagent",
+   "dan": 3,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-04-21"
+   ]
+  },
+  {
+   "canonical": "tradetrack2",
+   "remote": "https://github.com/collaborator-gh/TradeTrack2.git",
+   "path": "./_project-tradetrack2/TradeTrack2",
+   "dan": 361,
+   "mac_only": 21,
+   "classification": "SHARED_AHEAD",
+   "active_dates": [
+    "2026-05-11",
+    "2026-05-13",
+    "2026-05-14",
+    "2026-05-18",
+    "2026-05-19",
+    "2026-05-20",
+    "2026-05-21",
+    "2026-05-22",
+    "2026-05-23",
+    "2026-05-24",
+    "2026-05-25",
+    "2026-05-26",
+    "2026-05-28",
+    "2026-05-30",
+    "2026-05-31",
+    "2026-06-01",
+    "2026-06-02",
+    "2026-06-03",
+    "2026-06-04",
+    "2026-06-05",
+    "2026-06-07",
+    "2026-06-08",
+    "2026-06-09",
+    "2026-06-10",
+    "2026-06-11",
+    "2026-06-12",
+    "2026-06-13",
+    "2026-06-14",
+    "2026-06-15",
+    "2026-06-16",
+    "2026-06-18"
+   ]
+  },
+  {
+   "canonical": "headlights",
+   "remote": "https://github.com/collaborator-gh/headlights.git",
+   "path": "./_project-tradetrack2/headlights",
+   "dan": 14,
+   "mac_only": 13,
+   "classification": "SHARED_AHEAD",
+   "active_dates": [
+    "2026-06-12",
+    "2026-06-15",
+    "2026-06-16",
+    "2026-06-17"
+   ]
+  },
+  {
+   "canonical": "claude-config-public",
+   "remote": "https://github.com/danrichardson/claude-config-public.git",
+   "path": "./claude-config-public",
+   "dan": 0,
+   "mac_only": 0,
+   "classification": "MAC_ONLY",
+   "active_dates": []
+  },
+  {
+   "canonical": "claude-config",
+   "remote": "https://github.com/danrichardson/claude-config.git",
+   "path": "./claude-config",
+   "dan": 546,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-04-07",
+    "2026-04-08",
+    "2026-04-09",
+    "2026-04-10",
+    "2026-04-13",
+    "2026-04-14",
+    "2026-04-15",
+    "2026-04-17",
+    "2026-04-18",
+    "2026-04-19",
+    "2026-04-20",
+    "2026-04-21",
+    "2026-04-22",
+    "2026-04-23",
+    "2026-04-24",
+    "2026-04-25",
+    "2026-04-27",
+    "2026-05-09",
+    "2026-05-11",
+    "2026-05-12",
+    "2026-05-13",
+    "2026-05-14",
+    "2026-05-15",
+    "2026-05-16",
+    "2026-05-17",
+    "2026-05-18",
+    "2026-05-19",
+    "2026-05-20",
+    "2026-05-21",
+    "2026-05-25",
+    "2026-06-10"
+   ]
+  },
+  {
+   "canonical": "claude-intercom",
+   "remote": "https://github.com/danrichardson/claude-intercom.git",
+   "path": "./claude-intercom.old",
+   "dan": 25,
+   "mac_only": 0,
+   "classification": "MAC_ONLY",
+   "active_dates": [
+    "2026-04-11",
+    "2026-04-13",
+    "2026-04-14"
+   ]
+  },
+  {
+   "canonical": "claude-intercom",
+   "remote": "https://github.com/danrichardson/claude-intercom.git",
+   "path": "./claude-intercom",
+   "dan": 41,
+   "mac_only": 0,
+   "classification": "MAC_ONLY",
+   "active_dates": [
+    "2026-04-11",
+    "2026-04-13",
+    "2026-04-14"
+   ]
+  },
+  {
+   "canonical": "mac-remote-deploy",
+   "remote": "https://github.com/danrichardson/mac-remote-deploy.git",
+   "path": "./mac-remote-deploy",
+   "dan": 290,
+   "mac_only": 163,
+   "classification": "SHARED_AHEAD",
+   "active_dates": [
+    "2026-03-30",
+    "2026-03-31",
+    "2026-04-03",
+    "2026-04-07",
+    "2026-04-08",
+    "2026-04-09",
+    "2026-04-10",
+    "2026-04-11",
+    "2026-04-12",
+    "2026-04-13",
+    "2026-06-09",
+    "2026-06-17",
+    "2026-06-18"
+   ]
+  },
+  {
+   "canonical": "signoz",
+   "remote": "https://github.com/SigNoz/signoz.git",
+   "path": "./signoz",
+   "dan": 0,
+   "mac_only": 0,
+   "classification": "MAC_ONLY",
+   "active_dates": []
+  },
+  {
+   "canonical": "theprocess",
+   "remote": "https://github.com/danrichardson/theprocess.git",
+   "path": "./theprocess",
+   "dan": 93,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-02-25",
+    "2026-02-26",
+    "2026-02-28",
+    "2026-03-01",
+    "2026-03-02",
+    "2026-03-03",
+    "2026-03-04",
+    "2026-03-05",
+    "2026-03-07",
+    "2026-03-31",
+    "2026-04-01"
+   ]
+  },
+  {
+   "canonical": "typora-throughline",
+   "remote": "https://github.com/danrichardson/typora-throughline.git",
+   "path": "./typora-throughline",
+   "dan": 6,
+   "mac_only": 4,
+   "classification": "SHARED_AHEAD",
+   "active_dates": [
+    "2026-04-12"
+   ]
+  },
+  {
+   "canonical": "ytdl",
+   "remote": "https://github.com/danrichardson/ytdl.git",
+   "path": "./youtube-dl",
+   "dan": 1,
+   "mac_only": 0,
+   "classification": "SHARED",
+   "active_dates": [
+    "2026-03-31"
+   ]
+  }
+ ]
+}

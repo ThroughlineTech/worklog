@@ -101,10 +101,13 @@ def _remote_cmd(machine, src_root, since) -> str:
 
 # ---------------------------------------------------------------------- harvest
 
-def harvest_machine(conn, machine, key, since=DEFAULT_SINCE, tz_name=None,
+def harvest_machine(conn, machine, key, since=DEFAULT_SINCE, until=None, tz_name=None,
                     runner=default_ssh_runner, scan_text=None, meta=None,
                     now_utc=None) -> dict:
-    """Contact one machine, upsert its local-only commits + provenance. Never raises on offline."""
+    """Contact one machine, upsert its local-only commits + provenance. Never raises on offline.
+
+    Commits are kept when since <= authored_date_local <= until (until None = open-ended).
+    """
     tz_name = tz_name or "America/Los_Angeles"
     scan_text = scan_text if scan_text is not None else SCAN_SH.read_text(encoding="utf-8")
     meta = meta if meta is not None else store.repo_meta(conn)
@@ -122,6 +125,8 @@ def harvest_machine(conn, machine, key, since=DEFAULT_SINCE, tz_name=None,
     for r in parse_scan(out):
         utc, local, date_local = timeutil.normalize(r["authored_iso"], tz_name)
         if since and date_local < since:
+            continue
+        if until and date_local > until:
             continue
         repo_id = store.upsert_repo(conn, r["remote"] or None, root_commit=r["root"] or None,
                                     rel_path=r["relpath"] or None, meta=meta)
@@ -144,7 +149,7 @@ def harvest_machine(conn, machine, key, since=DEFAULT_SINCE, tz_name=None,
     return {"machine": name, "contacted": True, "added": added, "seen": seen, "error": None}
 
 
-def harvest(conn, cfg, key, since=DEFAULT_SINCE, runner=default_ssh_runner,
+def harvest(conn, cfg, key, since=DEFAULT_SINCE, until=None, runner=default_ssh_runner,
             machines=None, now_utc=None) -> list[dict]:
     """Harvest every dev machine (role=='dev') in the registry. Returns per-machine results."""
     tz_name = configmod.local_tz(cfg)
@@ -158,8 +163,9 @@ def harvest(conn, cfg, key, since=DEFAULT_SINCE, runner=default_ssh_runner,
             continue
         try:
             with conn:  # per-machine transaction; rolls back on error
-                results.append(harvest_machine(conn, m, key, since=since, tz_name=tz_name,
-                                               runner=runner, scan_text=scan_text, meta=meta,
+                results.append(harvest_machine(conn, m, key, since=since, until=until,
+                                               tz_name=tz_name, runner=runner,
+                                               scan_text=scan_text, meta=meta,
                                                now_utc=now_utc))
         except Exception as e:  # one bad machine must never abort the whole harvest
             results.append({"machine": m["name"], "contacted": False, "added": 0,
@@ -173,6 +179,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="git_ssh harvester (Section 3.2)")
     ap.add_argument("db_path", nargs="?", default="worklog.db")
     ap.add_argument("--since", default=DEFAULT_SINCE)
+    ap.add_argument("--until", default=None, help="inclusive YYYY-MM-DD upper bound")
     ap.add_argument("--machine", action="append", default=None,
                     help="limit to named machine(s); repeatable")
     args = ap.parse_args(argv)
@@ -182,7 +189,7 @@ def main(argv=None) -> int:
     conn = dbmod.connect(args.db_path)
     dbmod.apply_migrations(conn)
     seedmod.seed(conn, cfg)
-    results = harvest(conn, cfg, key, since=args.since, machines=args.machine)
+    results = harvest(conn, cfg, key, since=args.since, until=args.until, machines=args.machine)
     for r in results:
         status = "ok" if r["contacted"] else f"SKIP ({r['error']})"
         print(f"{r['machine']:12} {status:32} +{r['added']} new / {r['seen']} seen")

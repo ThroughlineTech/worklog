@@ -48,3 +48,12 @@ def test_exclusion_matches():
     assert resolve.is_excluded("signoz", "./signoz", ex)
     assert resolve.is_excluded("foo", "./smoketests/foo", ex)  # smoketests/* glob
     assert not resolve.is_excluded("rejog-ios", "./rejog-ios", ex)
+
+
+def test_exclusion_matches_nested_smoketests_path():
+    # smoketests/* must catch a NESTED path, not only a top-level one (oracle-gate finding).
+    ex = _excludes()
+    assert resolve.is_excluded("minimum-op", "./_project-lattice/smoketests/minimum-op", ex)
+    assert resolve.is_excluded("npt3", "./a/b/smoketests/npt3", ex)
+    # but a legitimately-named repo that merely lives deep is NOT falsely excluded
+    assert not resolve.is_excluded("rejog-ios", "./work/clients/rejog-ios", ex)

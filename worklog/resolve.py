@@ -20,10 +20,11 @@ def _candidates(canonical_name: str | None, rel_path: str | None) -> list[str]:
             rel = rel[2:]
         rel = rel.lstrip("/")
         if rel:
-            out.append(rel)
-            base = rel.rsplit("/", 1)[-1]
-            if base and base != rel:
-                out.append(base)
+            # every path suffix, so a pattern like 'smoketests/*' matches a nested
+            # '_project-lattice/smoketests/minimum-op', not only a top-level 'smoketests/foo'.
+            parts = rel.split("/")
+            for i in range(len(parts)):
+                out.append("/".join(parts[i:]))
     # de-dupe, preserve order
     seen: set[str] = set()
     uniq: list[str] = []
