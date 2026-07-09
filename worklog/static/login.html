@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Throughline Worklog - Login</title>
+  <meta name="color-scheme" content="light dark">
+  <!--
+    Standalone, self-contained login page (ticket 27, Phase 4.4). Deliberately NOT part of the
+    main SPA bundle in worklog/static/js/ - worklog/web.py's AuthMiddleware gates every static
+    asset EXCEPT this exact file, so this page cannot depend on app.css/tokens.css or any
+    js/*.js module (those are all behind the login gate). Its CSS and JS are inline here, which
+    is the "its own CSS/JS" carve-out described in the ticket's design guidance. Colors are a
+    small hand-picked subset that roughly tracks worklog/static/css/tokens.css's palette
+    (kept in sync by eye, not by sharing the file) so the login page does not look like a
+    different product from the SPA it hands off to.
+
+    Single admin credential, no username field (docs/WORKFLOW.md Section 7 item 6 / the
+    ticket body: "a bare password field with no username is a defensible simplification" -
+    there is exactly one account, so a username would carry no information).
+  -->
+  <style>
+    :root {
+      --bg: #f9f9f7;
+      --card: #fcfappgen;
+      --text: #0b0b0b;
+      --text-muted: #898781;
+      --border: rgba(11, 11, 11, 0.12);
+      --accent: #2a78d6;
+      --error: #d03b3b;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d0d0d;
+        --card: #1a1a19;
+        --text: #ffffff;
+        --text-muted: #c3c2b7;
+        --border: rgba(255, 255, 255, 0.14);
+        --accent: #3987e5;
+        --error: #e66767;
+      }
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .card {
+      width: 100%;
+      max-width: 320px;
+      margin: 16px;
+      padding: 28px 26px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    h1 {
+      font-size: 16px;
+      font-weight: 600;
+      margin: 0 0 4px;
+    }
+    p.sub {
+      font-size: 13px;
+      color: var(--text-muted);
+      margin: 0 0 20px;
+    }
+    label {
+      display: block;
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-bottom: 6px;
+    }
+    input[type="password"] {
+      width: 100%;
+      font: inherit;
+      font-size: 14px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+    }
+    button {
+      width: 100%;
+      margin-top: 16px;
+      font: inherit;
+      font-size: 14px;
+      font-weight: 600;
+      padding: 9px 10px;
+      border: none;
+      border-radius: 6px;
+      background: var(--accent);
+      color: #fff;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.6; cursor: default; }
+    .error {
+      margin-top: 12px;
+      font-size: 12.5px;
+      color: var(--error);
+      min-height: 1.2em;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Throughline Worklog</h1>
+    <p class="sub">Sign in to continue.</p>
+    <form id="login-form" autocomplete="on">
+      <label for="password">Password</label>
+      <input type="password" id="password" name="password" autocomplete="current-password" autofocus required>
+      <button type="submit" id="submit-btn">Log in</button>
+      <div class="error" id="error-msg"></div>
+    </form>
+  </div>
+  <script type="module">
+    const form = document.getElementById("login-form");
+    const input = document.getElementById("password");
+    const button = document.getElementById("submit-btn");
+    const errorMsg = document.getElementById("error-msg");
+
+    // If a `?next=` deep link was supplied (a gated page redirected here), send the operator
+    // back there after a successful login instead of always landing on "/".
+    const params = new URLSearchParams(window.location.search);
+    const next = params.get("next");
+    const redirectTarget = next && next.startsWith("/") && !next.startsWith("//") ? next : "/";
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      errorMsg.textContent = "";
+      button.disabled = true;
+      try {
+        const resp = await fetch("/api/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password: input.value }),
+        });
+        if (resp.ok) {
+          window.location.href = redirectTarget;
+          return;
+        }
+        let detail = "Login failed.";
+        try {
+          const body = await resp.json();
+          detail = body.detail || detail;
+        } catch (_) {
+          /* non-JSON error body */
+        }
+        errorMsg.textContent = detail;
+      } catch (_) {
+        errorMsg.textContent = "Could not reach the server. Try again.";
+      } finally {
+        button.disabled = false;
+        input.value = "";
+        input.focus();
+      }
+    });
+  </script>
+</body>
+</html>

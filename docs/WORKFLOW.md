@@ -438,9 +438,25 @@ Landed on branch `worklog-phase3-query-cli` (tickets 3.1-3.2), `python3 -m pytes
       setup script), `hub/cloudflared-config.yml` (routing config template), and
       `docs/DEPLOY-TUNNEL.md` (copyable runbook) are ready for Dan to run by hand on
       hub - this is human-assisted infra work, not agent-executed. NOT run against the
-      real hub yet. `docs/DEPLOY-TUNNEL.md` flags a real sequencing gap: ticket 27 (web auth)
-      has not landed, so running the runbook now would expose the dataset publicly with no
-      login - see that doc for the wait-vs-Cloudflare-Access-stopgap decision (Dan's call).
+      real hub yet. `docs/DEPLOY-TUNNEL.md` (untouched by ticket 27, per that ticket's scope)
+      still flags the sequencing gap it was written against - see the ticket 27 note directly
+      below: that gap is now closed on this branch, so the runbook can proceed once merged.
+- [x] Web auth: login + admin panel to change the password (ticket 27, Phase 4.4).
+      DONE (this branch): `worklog/auth.py` (stdlib `hashlib.pbkdf2_hmac` password hashing,
+      self-describing `pbkdf2_sha256$iterations$salt$hash` storage, DB-backed sessions);
+      `worklog/migrations/0004_auth.sql` (`admin_credential` single-row table, `sessions`
+      table); `worklog/web.py`'s `AuthMiddleware` gates every route (the static SPA mount AND
+      every `/api/*` route, including `POST /api/harvest`, plus `/docs`/`/redoc`/`/openapi.json`
+      for consistency) except `/login.html` and `POST /api/login`; `worklog/static/login.html`
+      (standalone, self-contained) + an in-SPA `/admin` page
+      (`worklog/static/js/pages/admin.js`) to change the password (re-auth required, other
+      sessions invalidated, current session kept alive). Default password `w0rkl0gpassw0rd` seeds
+      automatically on first request against a freshly-migrated db (no separate seed step).
+      `python3 -m pytest -q` green (193 passed / 9 skipped) including new
+      `tests/test_auth.py` (pure hashing/session unit tests) and updated `tests/test_web.py`
+      (every route now authenticates for real via `POST /api/login`, no test-only bypass).
+      This closes the sequencing gap `docs/DEPLOY-TUNNEL.md` flagged: the runbook no longer
+      needs to wait once this ticket is merged.
 
 ### Phase 5 - Ops + narration
 - [ ] systemd: `worklog-harvest.timer` (+ .service) and `worklog-web.service`.

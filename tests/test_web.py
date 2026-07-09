@@ -1,4 +1,4 @@
-"""4.1 - worklog web API (docs/WORKFLOW.md Section 7): FastAPI route tests.
+"""4.1/4.4 - worklog web API (docs/WORKFLOW.md Section 7): FastAPI route tests.
 
 Fixture style follows tests/test_cli.py (ticket 18): apply migrations, then hand-insert
 authors/repos/commits/tickets/config directly via SQL - the same fixture data (deliberately
@@ -10,6 +10,15 @@ Uses FastAPI's TestClient (starlette's client, backed by httpx - NOT pinned in r
 same as pytest itself: both are test tooling, not a runtime dep of the shipped app). The db path
 is wired to the fixture db via the WORKLOG_DB env var web.py's `_db_path()` reads (see
 worklog/web.py's module docstring for why the web app is configured that way rather than argv).
+
+AUTH (ticket 27, Phase 4.4): every route in worklog/web.py now sits behind AuthMiddleware, so
+every test below that hits a gated route needs a valid session. Per the ticket's explicit
+instruction, there is NO test-only auth-bypass flag/env-var - `_authed_client()` below logs in
+for real via `POST /api/login` with the seeded default password, exactly like a real browser,
+and reuses the resulting session cookie for the rest of that test (httpx's Client, which
+TestClient wraps, keeps a cookie jar across calls made on the SAME client instance). The small
+number of tests that exercise the gate ITSELF (login/logout/unauthenticated-access) use the
+plain `_client()` helper and manage cookies explicitly.
 """
 
 import asyncio
@@ -18,6 +27,7 @@ import json
 import httpx
 from fastapi.testclient import TestClient
 
+from worklog import auth
 from worklog import cli
 from worklog import db as dbmod
 from worklog import query
@@ -92,9 +102,29 @@ def _fixture_db(tmp_path):
     return tmp_path / "web.db"
 
 
+def _empty_migrated_db(path):
+    """A db with the schema (all four migrations, including 0004_auth.sql) but no data rows -
+    for the harvest tests below, which never touch query.py's tables but DO now need
+    admin_credential/sessions to exist so AuthMiddleware/api_login can seed+check them."""
+    conn = dbmod.connect(path)
+    dbmod.apply_migrations(conn)
+    conn.close()
+    return path
+
+
 def _client(db_path, monkeypatch):
     monkeypatch.setenv("WORKLOG_DB", str(db_path))
     return TestClient(web.app)
+
+
+def _authed_client(db_path, monkeypatch, password=auth.DEFAULT_PASSWORD):
+    """Build a TestClient and log in for real via POST /api/login - no auth-bypass flag (see
+    module docstring). The returned client's cookie jar carries the session for every
+    subsequent call the test makes through it."""
+    client = _client(db_path, monkeypatch)
+    resp = client.post("/api/login", json={"password": password})
+    assert resp.status_code == 200, resp.text
+    return client
 
 
 def _query_conn(db_path):
@@ -106,7 +136,7 @@ def _query_conn(db_path):
 
 def test_api_recent_matches_query_core(tmp_path, monkeypatch):
     db_path = _fixture_db(tmp_path)
-    client = _client(db_path, monkeypatch)
+    client = _authed_client(db_path, monkeypatch)
 
     resp = client.get("/api/recent", params={"days": 14})
 
@@ -126,7 +156,7 @@ def test_api_recent_author_filter(tmp_path, monkeypatch):
                     subject="pA: collab change", authored_utc="2026-02-02T12:00:00+00:00", ins=1)
     conn.commit()
     conn.close()
-    client = _client(db_path, monkeypatch)
+    client = _authed_client(db_path, monkeypatch)
 
     resp = client.get("/api/recent", params={"days": 14, "author": "collab"})
 
@@ -141,7 +171,7 @@ def test_api_recent_author_filter(tmp_path, monkeypatch):
 
 def test_api_project_matches_query_core(tmp_path, monkeypatch):
     db_path = _fixture_db(tmp_path)
-    client = _client(db_path, monkeypatch)
+    client = _authed_client(db_path, monkeypatch)
 
     resp = client.get("/api/project/pA", params={"by": "month"})
 
@@ -157,7 +187,7 @@ def test_api_project_matches_query_core(tmp_path, monkeypatch):
 
 def test_api_project_bad_by_is_400(tmp_path, monkeypatch):
     db_path = _fixture_db(tmp_path)
-    client = _client(db_path, monkeypatch)
+    client = _authed_client(db_path, monkeypatch)
 
     resp = client.get("/api/project/pA", params={"by": "fortnight"})
 
@@ -170,7 +200,7 @@ def test_api_project_bad_by_is_400(tmp_path, monkeypatch):
 
 def test_api_simultaneous_matches_query_core(tmp_path, monkeypatch):
     db_path = _fixture_db(tmp_path)
-    client = _client(db_path, monkeypatch)
+    client = _authed_client(db_path, monkeypatch)
 
     resp = client.get("/api/simultaneous", params={"by": "month"})
 
@@ -185,7 +215,7 @@ def test_api_simultaneous_matches_query_core(tmp_path, monkeypatch):
 
 def test_api_simultaneous_bad_by_is_400(tmp_path, monkeypatch):
     db_path = _fixture_db(tmp_path)
-    client = _client(db_path, monkeypatch)
+    client = _authed_client(db_path, monkeypatch)
 
     resp = client.get("/api/simultaneous", params={"by": "fortnight"})
 
@@ -197,7 +227,7 @@ def test_api_simultaneous_bad_by_is_400(tmp_path, monkeypatch):
 
 def test_api_hours_matches_query_core(tmp_path, monkeypatch):
     db_path = _fixture_db(tmp_path)
-    client = _client(db_path, monkeypatch)
+    client = _authed_client(db_path, monkeypatch)
 
     resp = client.get("/api/hours", params={"by": "month"})
 
@@ -212,7 +242,7 @@ def test_api_hours_matches_query_core(tmp_path, monkeypatch):
 
 def test_api_hours_by_project(tmp_path, monkeypatch):
     db_path = _fixture_db(tmp_path)
-    client = _client(db_path, monkeypatch)
+    client = _authed_client(db_path, monkeypatch)
 
     resp = client.get("/api/hours", params={"by": "project"})
 
@@ -227,7 +257,7 @@ def test_api_hours_by_project(tmp_path, monkeypatch):
 
 def test_api_hours_bad_by_is_400(tmp_path, monkeypatch):
     db_path = _fixture_db(tmp_path)
-    client = _client(db_path, monkeypatch)
+    client = _authed_client(db_path, monkeypatch)
 
     resp = client.get("/api/hours", params={"by": "quarter"})
 
@@ -240,7 +270,7 @@ def test_api_hours_bad_by_is_400(tmp_path, monkeypatch):
 
 def test_api_timeline_matches_query_core(tmp_path, monkeypatch):
     db_path = _fixture_db(tmp_path)
-    client = _client(db_path, monkeypatch)
+    client = _authed_client(db_path, monkeypatch)
 
     resp = client.get("/api/timeline", params={"since": "2026-02-01", "until": "2026-02-28"})
 
@@ -261,7 +291,7 @@ def test_api_timeline_matches_query_core(tmp_path, monkeypatch):
 
 def test_api_search_matches_query_core(tmp_path, monkeypatch):
     db_path = _fixture_db(tmp_path)
-    client = _client(db_path, monkeypatch)
+    client = _authed_client(db_path, monkeypatch)
 
     resp = client.get("/api/search", params={"q": "beta"})
 
@@ -277,7 +307,7 @@ def test_api_search_matches_query_core(tmp_path, monkeypatch):
 
 def test_api_search_requires_q(tmp_path, monkeypatch):
     db_path = _fixture_db(tmp_path)
-    client = _client(db_path, monkeypatch)
+    client = _authed_client(db_path, monkeypatch)
 
     resp = client.get("/api/search")
 
@@ -309,9 +339,9 @@ def _patch_all_sources(monkeypatch):
 
 
 def test_api_harvest_default_sources_runs_all_four(tmp_path, monkeypatch):
-    db_path = tmp_path / "h.db"
+    db_path = _empty_migrated_db(tmp_path / "h.db")
     fakes = _patch_all_sources(monkeypatch)
-    client = _client(db_path, monkeypatch)
+    client = _authed_client(db_path, monkeypatch)
 
     resp = client.post("/api/harvest")
 
@@ -324,9 +354,9 @@ def test_api_harvest_default_sources_runs_all_four(tmp_path, monkeypatch):
 
 
 def test_api_harvest_sources_and_full_forwarded(tmp_path, monkeypatch):
-    db_path = tmp_path / "h.db"
+    db_path = _empty_migrated_db(tmp_path / "h.db")
     fakes = _patch_all_sources(monkeypatch)
-    client = _client(db_path, monkeypatch)
+    client = _authed_client(db_path, monkeypatch)
 
     resp = client.post("/api/harvest", params={"sources": "git", "full": "true"})
 
@@ -343,9 +373,9 @@ def test_api_harvest_sources_and_full_forwarded(tmp_path, monkeypatch):
 
 
 def test_api_harvest_machines_passed_through_to_git_ssh_only(tmp_path, monkeypatch):
-    db_path = tmp_path / "h.db"
+    db_path = _empty_migrated_db(tmp_path / "h.db")
     fakes = _patch_all_sources(monkeypatch)
-    client = _client(db_path, monkeypatch)
+    client = _authed_client(db_path, monkeypatch)
 
     resp = client.post(
         "/api/harvest", params={"sources": "git", "machines": "dev-windows,dev-mac"}
@@ -361,10 +391,10 @@ def test_api_harvest_nonzero_exit_reported_but_still_200(tmp_path, monkeypatch):
     """A harvester failing is a data-level result (rc != 0), not an API-level error - the route
     itself succeeded in dispatching and reporting; the caller inspects `ok`/`results` for
     per-source failure the same way cli.py's cmd_harvest exit code does."""
-    db_path = tmp_path / "h.db"
+    db_path = _empty_migrated_db(tmp_path / "h.db")
     fakes = _patch_all_sources(monkeypatch)
     fakes["github"].rc = 1
-    client = _client(db_path, monkeypatch)
+    client = _authed_client(db_path, monkeypatch)
 
     resp = client.post("/api/harvest", params={"sources": "github,plane"})
 
@@ -375,9 +405,9 @@ def test_api_harvest_nonzero_exit_reported_but_still_200(tmp_path, monkeypatch):
 
 
 def test_api_harvest_unknown_source_is_400(tmp_path, monkeypatch):
-    db_path = tmp_path / "h.db"
+    db_path = _empty_migrated_db(tmp_path / "h.db")
     fakes = _patch_all_sources(monkeypatch)
-    client = _client(db_path, monkeypatch)
+    client = _authed_client(db_path, monkeypatch)
 
     resp = client.post("/api/harvest", params={"sources": "svn"})
 
@@ -389,9 +419,9 @@ def test_api_harvest_unknown_source_is_400(tmp_path, monkeypatch):
 def test_api_harvest_json_matches_expected_shape(tmp_path, monkeypatch):
     """POST /api/harvest triggers a harvest run (AC2): end-to-end wiring check with real
     JSON round-trip through TestClient, independent of the more granular tests above."""
-    db_path = tmp_path / "h.db"
+    db_path = _empty_migrated_db(tmp_path / "h.db")
     _patch_all_sources(monkeypatch)
-    client = _client(db_path, monkeypatch)
+    client = _authed_client(db_path, monkeypatch)
 
     resp = client.post("/api/harvest", params={"sources": "plane"})
 
@@ -405,18 +435,34 @@ def test_api_harvest_json_matches_expected_shape(tmp_path, monkeypatch):
     }
 
 
+def test_api_harvest_unauthenticated_is_401(tmp_path, monkeypatch):
+    """AC1: 'the harvest-trigger endpoints (POST /api/harvest) must also be behind auth' -
+    explicit regression test independent of the general gating tests below, since this is the
+    one state-changing/action endpoint the ticket body calls out by name."""
+    db_path = _empty_migrated_db(tmp_path / "h.db")
+    fakes = _patch_all_sources(monkeypatch)
+    client = _client(db_path, monkeypatch)  # NOT logged in
+
+    resp = client.post("/api/harvest", params={"sources": "plane"})
+
+    assert resp.status_code == 401
+    assert all(fake.calls == [] for fake in fakes.values())  # never dispatched
+
+
 # ------------------------------------------------------------ static mount + connection sharing
 
 
 def test_static_mount_does_not_shadow_api_routes(tmp_path, monkeypatch):
-    """app.mount("/", StaticFiles(..., html=True)) is registered AFTER every /api/* route
-    (worklog/web.py's module docstring: "single additive app.mount(...) call at the bottom of
-    this module, after every /api/* route"). Hitting an /api/* route, the SPA shell, and a
-    static asset in the same TestClient session guards that ordering: StaticFiles(html=True)
-    would otherwise happily intercept /api/* paths (404, or worse, silently serve index.html)
-    if it were ever mounted first or broadened."""
+    """app.mount("/", StaticFiles(..., html=True), name="static") is registered AFTER every
+    /api/* route (worklog/web.py's module docstring: "single additive app.mount(...) call at
+    the bottom of this module, after every /api/* route"). Hitting an /api/* route, the SPA
+    shell, and a static asset in the same TestClient session guards that ordering: StaticFiles
+    (html=True) would otherwise happily intercept /api/* paths (404, or worse, silently serve
+    index.html) if it were ever mounted first or broadened. Uses an authed client since the
+    static mount is gated too (ticket 27) - see the auth-gate tests below for the unauthenticated
+    case."""
     db_path = _fixture_db(tmp_path)
-    client = _client(db_path, monkeypatch)
+    client = _authed_client(db_path, monkeypatch)
 
     api_resp = client.get("/api/recent", params={"days": 14})
     assert api_resp.status_code == 200
@@ -441,13 +487,17 @@ def test_get_conn_survives_concurrent_requests(tmp_path, monkeypatch):
     reverting get_conn() to drop check_same_thread=False and re-running this test reliably
     reproduces that exact exception within the 40-request burst below. Uses httpx's ASGI
     transport + asyncio.gather directly (not TestClient, which serializes requests) so the
-    concurrency is real, not simulated."""
+    concurrency is real, not simulated. Logs in once (async) up front - httpx.AsyncClient keeps
+    its own cookie jar across calls the same way the sync Client does, so every one of the 40
+    concurrent GETs below carries the session cookie."""
     db_path = _fixture_db(tmp_path)
     monkeypatch.setenv("WORKLOG_DB", str(db_path))
 
     async def _run():
         transport = httpx.ASGITransport(app=web.app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            login_resp = await client.post("/api/login", json={"password": auth.DEFAULT_PASSWORD})
+            assert login_resp.status_code == 200
 
             async def hit():
                 resp = await client.get("/api/recent", params={"days": 14})
@@ -458,3 +508,290 @@ def test_get_conn_survives_concurrent_requests(tmp_path, monkeypatch):
     statuses = asyncio.run(_run())
 
     assert statuses == [200] * 40
+
+
+# ================================================================================= ticket 27
+# 4.4 - Web auth: login gate + admin panel to change the password (docs/WORKFLOW.md Section 7
+# item 6). Covers: login (correct/incorrect password), the gate itself (401 for /api/*, redirect
+# for HTML/static paths, /docs included), logout invalidating the session, the admin
+# password-change flow (success/wrong-current/re-login with old+new passwords, other-session
+# invalidation), and the default-password-seeded-on-first-run behavior.
+
+
+# ------------------------------------------------------------------------------- POST /api/login
+
+
+def test_login_correct_password_succeeds_and_sets_cookie(tmp_path, monkeypatch):
+    db_path = _empty_migrated_db(tmp_path / "auth.db")
+    client = _client(db_path, monkeypatch)
+
+    resp = client.post("/api/login", json={"password": auth.DEFAULT_PASSWORD})
+
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": True}
+    assert auth.SESSION_COOKIE_NAME in resp.cookies
+    cookie_header = resp.headers.get("set-cookie", "")
+    assert "HttpOnly" in cookie_header
+    assert "samesite=lax" in cookie_header.lower()
+
+
+def test_login_wrong_password_is_401_and_no_cookie(tmp_path, monkeypatch):
+    db_path = _empty_migrated_db(tmp_path / "auth.db")
+    client = _client(db_path, monkeypatch)
+
+    resp = client.post("/api/login", json={"password": "not the password"})
+
+    assert resp.status_code == 401
+    assert resp.json() == {"detail": "invalid password"}
+    assert auth.SESSION_COOKIE_NAME not in resp.cookies
+
+
+def test_default_password_seeded_on_fresh_db(tmp_path, monkeypatch):
+    """AC2 (default 'w0rkl0gpassw0rd' seeded on first run): a db that has been migrated but never
+    explicitly seeded still accepts the documented default password on the very first login
+    attempt - no separate seed step to remember to run."""
+    db_path = _empty_migrated_db(tmp_path / "fresh.db")
+    conn = dbmod.connect(db_path)
+    try:
+        row = conn.execute("SELECT COUNT(*) FROM admin_credential").fetchone()
+        assert row[0] == 0  # nothing seeded yet - migrations alone don't seed
+    finally:
+        conn.close()
+
+    client = _client(db_path, monkeypatch)
+    resp = client.post("/api/login", json={"password": auth.DEFAULT_PASSWORD})
+
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": True}
+
+
+def test_password_hashed_at_rest_not_plaintext(tmp_path, monkeypatch):
+    """AC2 (password hashed at rest): after the default-admin seed runs, the stored value is a
+    pbkdf2_sha256$... string, never the literal password."""
+    db_path = _empty_migrated_db(tmp_path / "auth.db")
+    client = _client(db_path, monkeypatch)
+    client.post("/api/login", json={"password": auth.DEFAULT_PASSWORD})
+
+    conn = dbmod.connect(db_path)
+    try:
+        stored = conn.execute("SELECT password_hash FROM admin_credential WHERE id = 1").fetchone()[0]
+    finally:
+        conn.close()
+    assert stored != auth.DEFAULT_PASSWORD
+    assert auth.DEFAULT_PASSWORD not in stored
+    assert stored.startswith("pbkdf2_sha256$")
+    assert auth.verify_password(auth.DEFAULT_PASSWORD, stored)
+
+
+# ------------------------------------------------------------------------------- the gate itself
+
+
+def test_unauthenticated_api_request_is_401_json(tmp_path, monkeypatch):
+    db_path = _fixture_db(tmp_path)
+    client = _client(db_path, monkeypatch)  # never logged in
+
+    resp = client.get("/api/recent", params={"days": 14})
+
+    assert resp.status_code == 401
+    assert resp.json() == {"detail": "not authenticated"}
+
+
+def test_unauthenticated_root_redirects_to_login_html(tmp_path, monkeypatch):
+    db_path = _fixture_db(tmp_path)
+    client = _client(db_path, monkeypatch)
+
+    resp = client.get("/", follow_redirects=False)
+
+    assert resp.status_code == 302
+    assert resp.headers["location"] == "/login.html"
+
+
+def test_unauthenticated_static_asset_redirects_to_login_html(tmp_path, monkeypatch):
+    """Not just '/' - any gated static asset (e.g. the SPA's JS) redirects too, since the SPA
+    bundle is not on the public allowlist (only /login.html and POST /api/login are)."""
+    db_path = _fixture_db(tmp_path)
+    client = _client(db_path, monkeypatch)
+
+    resp = client.get("/js/main.js", follow_redirects=False)
+
+    assert resp.status_code == 302
+    assert resp.headers["location"] == "/login.html"
+
+
+def test_login_html_reachable_without_a_session(tmp_path, monkeypatch):
+    db_path = _fixture_db(tmp_path)
+    client = _client(db_path, monkeypatch)
+
+    resp = client.get("/login.html")
+
+    assert resp.status_code == 200
+    assert "text/html" in resp.headers["content-type"]
+
+
+def test_docs_and_openapi_gated_when_unauthenticated(tmp_path, monkeypatch):
+    """Judgment call (documented in worklog/web.py's module docstring): /docs, /redoc, and
+    /openapi.json are gated the same as any other non-/api/* path (redirect to /login.html)
+    rather than left public, since they reveal the entire API surface - "no anonymous access
+    over the tunnel" was read to extend to them too."""
+    db_path = _fixture_db(tmp_path)
+    client = _client(db_path, monkeypatch)
+
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        resp = client.get(path, follow_redirects=False)
+        assert resp.status_code == 302, f"{path} should redirect when unauthenticated"
+        assert resp.headers["location"] == "/login.html"
+
+
+def test_docs_reachable_once_authenticated(tmp_path, monkeypatch):
+    db_path = _fixture_db(tmp_path)
+    client = _authed_client(db_path, monkeypatch)
+
+    resp = client.get("/docs")
+
+    assert resp.status_code == 200
+
+
+def test_authenticated_request_with_bad_cookie_is_401(tmp_path, monkeypatch):
+    """A cookie carrying a token that was never issued (garbage / forged) is treated exactly
+    like "no cookie" - not a 500."""
+    db_path = _fixture_db(tmp_path)
+    client = _client(db_path, monkeypatch)
+    client.cookies.set(auth.SESSION_COOKIE_NAME, "not-a-real-token")
+
+    resp = client.get("/api/recent", params={"days": 14})
+
+    assert resp.status_code == 401
+
+
+# ------------------------------------------------------------------------------ POST /api/logout
+
+
+def test_logout_invalidates_session(tmp_path, monkeypatch):
+    db_path = _fixture_db(tmp_path)
+    client = _authed_client(db_path, monkeypatch)
+
+    # session works before logout
+    assert client.get("/api/recent", params={"days": 14}).status_code == 200
+
+    logout_resp = client.post("/api/logout")
+    assert logout_resp.status_code == 200
+    assert logout_resp.json() == {"ok": True}
+
+    # the SAME (now-stale) cookie no longer works
+    resp = client.get("/api/recent", params={"days": 14})
+    assert resp.status_code == 401
+
+
+def test_logout_without_a_session_is_401_not_500(tmp_path, monkeypatch):
+    """POST /api/logout is gated like every other /api/* route (no per-route carve-out for
+    "logout should work even when logged out" - AuthMiddleware is the single choke point, see
+    worklog/web.py's module docstring), so an unauthenticated call never reaches the route
+    handler at all: it gets the same 401 every other unauthenticated /api/* call gets, not a
+    500. auth.delete_session()'s "no-op on an unknown/None token, never raises" guarantee is a
+    property of that function itself (unit-tested directly in tests/test_auth.py); this test
+    just asserts the actually-reachable HTTP-level behavior through the gate."""
+    db_path = _empty_migrated_db(tmp_path / "auth.db")
+    client = _client(db_path, monkeypatch)
+
+    resp = client.post("/api/logout")
+
+    assert resp.status_code == 401
+
+
+# --------------------------------------------------------------------- POST /api/admin/password
+
+
+def test_admin_change_password_wrong_current_is_401(tmp_path, monkeypatch):
+    db_path = _fixture_db(tmp_path)
+    client = _authed_client(db_path, monkeypatch)
+
+    resp = client.post(
+        "/api/admin/password",
+        json={"current_password": "wrong-current", "new_password": "brandnewpassword1"},
+    )
+
+    assert resp.status_code == 401
+    assert resp.json() == {"detail": "current password incorrect"}
+
+
+def test_admin_change_password_too_short_is_400(tmp_path, monkeypatch):
+    db_path = _fixture_db(tmp_path)
+    client = _authed_client(db_path, monkeypatch)
+
+    resp = client.post(
+        "/api/admin/password",
+        json={"current_password": auth.DEFAULT_PASSWORD, "new_password": "short"},
+    )
+
+    assert resp.status_code == 400
+
+
+def test_admin_change_password_requires_a_session(tmp_path, monkeypatch):
+    db_path = _fixture_db(tmp_path)
+    client = _client(db_path, monkeypatch)  # not logged in
+
+    resp = client.post(
+        "/api/admin/password",
+        json={"current_password": auth.DEFAULT_PASSWORD, "new_password": "brandnewpassword1"},
+    )
+
+    assert resp.status_code == 401
+    assert resp.json() == {"detail": "not authenticated"}
+
+
+def test_admin_change_password_end_to_end(tmp_path, monkeypatch):
+    """Full flow (AC3): change succeeds with the correct current password; the OLD password
+    then fails a fresh login; the NEW password then succeeds a fresh login."""
+    db_path = _fixture_db(tmp_path)
+    client = _authed_client(db_path, monkeypatch)
+
+    resp = client.post(
+        "/api/admin/password",
+        json={"current_password": auth.DEFAULT_PASSWORD, "new_password": "brandnewpassword1"},
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": True}
+
+    fresh_client = _client(db_path, monkeypatch)
+    old_login = fresh_client.post("/api/login", json={"password": auth.DEFAULT_PASSWORD})
+    assert old_login.status_code == 401
+
+    new_login = fresh_client.post("/api/login", json={"password": "brandnewpassword1"})
+    assert new_login.status_code == 200
+
+
+def test_admin_change_password_keeps_current_session_alive(tmp_path, monkeypatch):
+    """AC3 ('re-auth on change') scoped so the operator is never locked out of the tab they
+    just used to change the password - see worklog/web.py's api_change_password() docstring."""
+    db_path = _fixture_db(tmp_path)
+    client = _authed_client(db_path, monkeypatch)
+
+    resp = client.post(
+        "/api/admin/password",
+        json={"current_password": auth.DEFAULT_PASSWORD, "new_password": "brandnewpassword1"},
+    )
+    assert resp.status_code == 200
+
+    # the SAME client/session, with no new login, still works
+    still_works = client.get("/api/recent", params={"days": 14})
+    assert still_works.status_code == 200
+
+
+def test_admin_change_password_invalidates_other_sessions(tmp_path, monkeypatch):
+    """A DIFFERENT already-logged-in session (a second browser/tab) stops working once the
+    password is changed elsewhere - the ticket's 're-auth on change' scope: 'invalidate other
+    existing sessions' (worklog/auth.py's delete_other_sessions() docstring)."""
+    db_path = _fixture_db(tmp_path)
+    client_a = _authed_client(db_path, monkeypatch)
+    client_b = _authed_client(db_path, monkeypatch)
+
+    assert client_b.get("/api/recent", params={"days": 14}).status_code == 200
+
+    resp = client_a.post(
+        "/api/admin/password",
+        json={"current_password": auth.DEFAULT_PASSWORD, "new_password": "brandnewpassword1"},
+    )
+    assert resp.status_code == 200
+
+    assert client_b.get("/api/recent", params={"days": 14}).status_code == 401
+    assert client_a.get("/api/recent", params={"days": 14}).status_code == 200

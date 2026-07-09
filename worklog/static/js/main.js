@@ -2,6 +2,7 @@
 // JS loaded as native ES modules (no bundler) - see worklog/web.py for how this directory is
 // mounted at '/'.
 
+import { api } from "./api.js";
 import { initTheme, mountThemeToggle } from "./theme.js";
 import { startRouter } from "./router.js";
 import { renderDashboard } from "./pages/dashboard.js";
@@ -9,6 +10,7 @@ import { renderTimeline } from "./pages/timeline.js";
 import { renderSpotlight } from "./pages/spotlight.js";
 import { renderSimultaneity } from "./pages/simultaneity.js";
 import { renderQuery } from "./pages/query.js";
+import { renderAdmin } from "./pages/admin.js";
 
 initTheme();
 
@@ -17,6 +19,7 @@ const NAV = [
   ["/timeline", "Timeline"],
   ["/simultaneity", "Simultaneity"],
   ["/query", "Query"],
+  ["/admin", "Admin"],
 ];
 
 function buildShell() {
@@ -43,6 +46,22 @@ function buildShell() {
   header.appendChild(themeSlot);
   mountThemeToggle(themeSlot);
 
+  const logoutBtn = document.createElement("button");
+  logoutBtn.type = "button";
+  logoutBtn.className = "logout-btn";
+  logoutBtn.textContent = "Log out";
+  logoutBtn.addEventListener("click", async () => {
+    logoutBtn.disabled = true;
+    try {
+      await api.logout();
+    } catch (_) {
+      /* best-effort: even if the request fails, still send the browser to the login page -
+         the cookie is either already gone or about to be rejected by the next gated request. */
+    }
+    window.location.href = "/login.html";
+  });
+  header.appendChild(logoutBtn);
+
   document.body.appendChild(header);
 
   const main = document.createElement("main");
@@ -61,5 +80,6 @@ registerRoute("/timeline", renderTimeline);
 registerRoute("/project/:slug", renderSpotlight);
 registerRoute("/simultaneity", renderSimultaneity);
 registerRoute("/query", renderQuery);
+registerRoute("/admin", renderAdmin);
 
 startRouter(root);

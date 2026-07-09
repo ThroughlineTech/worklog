@@ -493,3 +493,44 @@ table.data-table tbody tr:hover { background: var(--hover-wash); }
 
 .scale-legend { align-items: center; }
 
+/* ---------------------------------------------------------------------- admin / logout */
+
+.admin-form { max-width: 360px; }
+
+.admin-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 12px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.admin-field input {
+  font-family: inherit;
+  font-size: 13px;
+  padding: 7px 9px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--page-plane);
+  color: var(--text-primary);
+}
+
+.admin-submit { margin-top: 4px; }
+
+.admin-message { margin-top: 10px; min-height: 1.2em; }
+
+.logout-btn {
+  font-family: inherit;
+  font-size: 12px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: 6px;
+  padding: 5px 10px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.logout-btn:hover { background: var(--hover-wash); color: var(--text-primary); }
+

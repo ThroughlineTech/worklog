@@ -60,16 +60,67 @@ Judgment calls (documented once here, not repeated per route):
   are plain `def` (not `async def`), so FastAPI runs each one in a worker thread automatically;
   a slow harvest blocks only its own request/thread, not the whole ASGI event loop, so other
   query endpoints keep responding while a harvest is in flight.
-- **No auth, no CORS.** Deliberately out of scope: ticket 27 (Phase 4.4) owns login/admin. This
-  module remains exactly the JSON API surface plus (ticket 21, Phase 4.2, added below) the
-  static-file mount that serves the build-free vanilla-JS SPA living in worklog/static/ - a
-  single additive `app.mount(...)` call at the bottom of this module, after every /api/* route
-  is registered above it. Starlette's router matches routes in registration order, so the
-  exact-path /api/* routes are always checked before the catch-all "/" mount even though the
-  mount's prefix ("/") is technically a prefix of every path; nothing about the routes above
-  changed to accommodate this. The SPA itself does its own client-side hash routing
-  (#/dashboard, #/project/<slug>, ...), so no server-side SPA-fallback route is needed here -
-  StaticFiles(html=True) serving index.html at "/" is sufficient.
+- **Static mount ordering.** The static-file mount (ticket 21, Phase 4.2, added below) that
+  serves the build-free vanilla-JS SPA living in worklog/static/ is a single additive
+  `app.mount(...)` call at the bottom of this module, after every /api/* route is registered
+  above it. Starlette's router matches routes in registration order, so the exact-path /api/*
+  routes are always checked before the catch-all "/" mount even though the mount's prefix ("/")
+  is technically a prefix of every path; nothing about the routes above changed to accommodate
+  this. The SPA itself does its own client-side hash routing (#/dashboard, #/project/<slug>,
+  ...), so no server-side SPA-fallback route is needed here - StaticFiles(html=True) serving
+  index.html at "/" is sufficient.
+- **Auth (ticket 27, Phase 4.4).** The web UI is published to the internet via a Cloudflare
+  Tunnel (worklog.example.com), so every route in this module - the static SPA mount
+  AND every /api/* route, including POST /api/harvest and the read-only GET query routes above
+  - sits behind a single choke point: `AuthMiddleware` below, a `BaseHTTPMiddleware` that runs
+  in front of Starlette's router entirely (so it gates the mounted StaticFiles app too, not
+  just FastAPI's own routes). See `worklog/auth.py` for the password-hashing/session-storage
+  design; the judgment calls specific to THIS module:
+    - **Public allowlist** is exactly two paths: `/login.html` (a standalone, self-contained
+      static page - its own inline CSS/JS, no dependency on the gated SPA bundle) and
+      `POST /api/login`. Nothing else is reachable without a valid session cookie, including
+      `/docs`, `/redoc`, `/openapi.json` (FastAPI's interactive docs) - gated for consistency
+      with "no anonymous access over the tunnel": those pages enumerate the entire API surface,
+      which is exactly the kind of thing that should not be handed to an anonymous internet
+      client. This is the "safer/more consistent" option the ticket flagged as a judgment call.
+    - **401 vs redirect** is decided by path prefix, not by inspecting Accept/X-Requested-With
+      headers: an unauthenticated `/api/*` request gets a 401 JSON body (`{"detail": ...}`, the
+      same shape the ValueError handler above already uses, so api.js's existing ApiError
+      parsing needs no new branch) - never a redirect, since that would silently hand an
+      XHR/fetch caller an HTML login page instead of the clean "you're not logged in" signal it
+      needs. Every other unauthenticated request (the SPA shell, its JS/CSS, and - per the
+      bullet above - /docs et al.) gets a 302 redirect to `/login.html`. This also means a
+      direct unauthenticated browser visit to `/docs` redirects to the SPA's login page rather
+      than 401ing with a browser-native error dialog - consistent, if you then have to navigate
+      back to /docs by hand after logging in; treating /docs as "just another gated page" was
+      judged simpler than adding a third response shape for one rarely-hit path.
+    - **Cookie flags**: HttpOnly always; SameSite=Lax (see the CSRF bullet just below for why
+      this is the chosen mitigation); Secure is set dynamically from
+      `request.url.scheme == "https"` at cookie-set time rather than hardcoded True, so the
+      cookie still round-trips over the plain-http dev/test boot (`python -m worklog.web`,
+      tests/test_web.py's TestClient, and this ticket's own curl live-verification steps all
+      talk plain http to 127.0.0.1) while still being marked Secure once deployed behind the
+      Cloudflare Tunnel - PROVIDED the hub's production uvicorn invocation is started with
+      `--proxy-headers` so Starlette's `request.url.scheme` reflects the
+      `X-Forwarded-Proto: https` header cloudflared/the tunnel edge sets (a one-line deploy-
+      time flag, called out here rather than implemented, since actually running the tunnel is
+      ticket 22's not-yet-executed scope, not this ticket's).
+    - **CSRF is deliberately NOT implemented as a separate token scheme.** This app is
+      same-origin only (the SPA is served by the exact FastAPI process it calls; there is no
+      third-party site that would ever legitimately submit a cross-site form/fetch to it) and
+      has exactly one operator. `SameSite=Lax` on the session cookie already blocks the
+      classic cross-site-POST-forgery case (a malicious page on another origin cannot get the
+      browser to attach the cookie to a state-changing POST here), which is judged sufficient
+      for this single-operator internal tool's threat model - a full CSRF-token scheme (double-
+      submit cookie, per-form token, etc.) would add real complexity for a marginal gain over
+      what SameSite=Lax already provides here. Flagged explicitly as a judgment call for
+      reviewer sign-off, per the ticket's own guidance not to over-engineer this.
+    - **ensure_default_admin() on every gated request.** AuthMiddleware calls it before
+      checking the session (cheap - one `SELECT 1 ... LIMIT`-shaped single-row lookup, see
+      worklog/auth.py) so a freshly-migrated worklog.db is immediately usable with the
+      documented default password with no separate seed step to remember to run - belt-and-
+      suspenders idempotent seeding, consistent with this schema's existing `IF NOT EXISTS`
+      idempotency ethos (worklog/migrations/0001_initial.sql's comment).
 """
 
 from __future__ import annotations
@@ -79,10 +130,13 @@ import os
 import sqlite3
 from pathlib import Path
 
-from fastapi import Depends, FastAPI
-from fastapi.responses import JSONResponse
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from starlette.middleware.base import BaseHTTPMiddleware
 
+from . import auth
 from . import cli
 from . import db as dbmod
 from . import query
@@ -127,6 +181,130 @@ def get_conn():
 def _value_error_handler(request, exc: ValueError) -> JSONResponse:
     """Map worklog.query's (and _run_harvest's) plain ValueErrors to 400, not an unhandled 500."""
     return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+# ------------------------------------------------------------------------------------- auth
+# ticket 27 (Phase 4.4): login gate + admin password-change. See the module docstring's "Auth"
+# bullet for the judgment calls (public allowlist, 401-vs-redirect, cookie flags, why /docs is
+# gated, why ensure_default_admin() runs on every request) and worklog/auth.py's module
+# docstring for the hashing/session-storage design itself.
+
+_PUBLIC_PATHS = {"/login.html", "/api/login"}
+
+
+class AuthMiddleware(BaseHTTPMiddleware):
+    """The single choke point every request passes through before Starlette's router sees it -
+    this is what actually gates the mounted StaticFiles app (`/`, `/css/*`, `/js/*`) as well as
+    every FastAPI route, since BaseHTTPMiddleware wraps the whole ASGI app, not just the
+    router. `/login.html` and `POST /api/login` are the only two paths let through
+    unconditionally; everything else needs a valid `worklog_session` cookie."""
+
+    async def dispatch(self, request: Request, call_next):
+        path = request.url.path
+        if path in _PUBLIC_PATHS:
+            return await call_next(request)
+
+        conn = dbmod.connect(_db_path(), check_same_thread=False)
+        try:
+            auth.ensure_default_admin(conn)
+            token = request.cookies.get(auth.SESSION_COOKIE_NAME)
+            authenticated = auth.validate_session(conn, token)
+        finally:
+            conn.close()
+
+        if authenticated:
+            return await call_next(request)
+
+        if path.startswith("/api/"):
+            return JSONResponse(status_code=401, content={"detail": "not authenticated"})
+        return RedirectResponse(url="/login.html", status_code=302)
+
+
+app.add_middleware(AuthMiddleware)
+
+
+class LoginRequest(BaseModel):
+    password: str
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+
+def _set_session_cookie(response: Response, request: Request, token: str) -> None:
+    """See the module docstring's "Cookie flags" bullet for why `secure` is derived from the
+    live request's scheme instead of hardcoded True."""
+    response.set_cookie(
+        key=auth.SESSION_COOKIE_NAME,
+        value=token,
+        max_age=int(auth.SESSION_TTL.total_seconds()),
+        path="/",
+        httponly=True,
+        secure=(request.url.scheme == "https"),
+        samesite="lax",
+    )
+
+
+@app.post("/api/login")
+def api_login(
+    body: LoginRequest,
+    request: Request,
+    response: Response,
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    """Verify the single admin password and start a session. Returns a generic 401 on a wrong
+    password rather than any detail about the stored hash/salt - there is only one account, so
+    this is not about username enumeration, it is about never echoing hash material back to a
+    client. See the module docstring's "Auth" bullet for the CSRF-scope judgment call."""
+    auth.ensure_default_admin(conn)
+    stored = auth.get_password_hash(conn)
+    if not stored or not auth.verify_password(body.password, stored):
+        raise HTTPException(status_code=401, detail="invalid password")
+    token = auth.create_session(conn)
+    _set_session_cookie(response, request, token)
+    return {"ok": True}
+
+
+@app.post("/api/logout")
+def api_logout(
+    request: Request, response: Response, conn: sqlite3.Connection = Depends(get_conn)
+):
+    """Delete the session row and clear the cookie. A no-op (not an error) with no/an already-
+    invalid cookie - see auth.delete_session()'s docstring."""
+    token = request.cookies.get(auth.SESSION_COOKIE_NAME)
+    auth.delete_session(conn, token)
+    response.delete_cookie(auth.SESSION_COOKIE_NAME, path="/")
+    return {"ok": True}
+
+
+@app.post("/api/admin/password")
+def api_change_password(
+    body: ChangePasswordRequest,
+    request: Request,
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    """Change the single admin password. Requires the CURRENT password even though the caller
+    already holds a valid session cookie (AuthMiddleware already gated this route) - the
+    acceptance criterion asks for "re-auth on change" as an extra assurance beyond "has a live
+    session" (e.g. a hijacked-but-unlocked browser tab should not be able to silently take over
+    the account by changing the password with no further proof). On success, every OTHER
+    session is invalidated (auth.delete_other_sessions) but the CURRENT one is deliberately
+    kept alive, so the operator is never locked out of the tab they just used to change the
+    password - see auth.py's delete_other_sessions() docstring for the full judgment-call
+    writeup on scoping "re-auth on change" this way rather than nuking every session including
+    this one."""
+    stored = auth.get_password_hash(conn)
+    if not stored or not auth.verify_password(body.current_password, stored):
+        raise HTTPException(status_code=401, detail="current password incorrect")
+    if len(body.new_password) < 8:
+        raise HTTPException(
+            status_code=400, detail="new password must be at least 8 characters"
+        )
+    auth.set_password_hash(conn, auth.hash_password(body.new_password))
+    current_token = request.cookies.get(auth.SESSION_COOKIE_NAME)
+    auth.delete_other_sessions(conn, keep_token=current_token)
+    return {"ok": True}
 
 
 # --------------------------------------------------------------------------------- query routes
