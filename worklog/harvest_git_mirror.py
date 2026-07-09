@@ -12,13 +12,12 @@ need the network.
 from __future__ import annotations
 
 import argparse
-import json
 import subprocess
-import urllib.request
 from pathlib import Path
 
 from . import config as configmod
 from . import db as dbmod
+from . import harvest_github
 from . import seed as seedmod
 from . import store
 from . import timeutil
@@ -37,7 +36,7 @@ _PRETTY = f"{RS}%H{FS}%aI{FS}%cI{FS}%ae{FS}%an{FS}%P{FS}%s"
 
 # --------------------------------------------------------------------------- git
 
-def _run_git(args: list[str], cwd: str | Path | None = None) -> str:
+def _run_git(args: list[str], cwd: str | Path | None = None, secret: str | None = None) -> str:
     proc = subprocess.run(
         ["git", *args],
         cwd=str(cwd) if cwd else None,
@@ -48,19 +47,39 @@ def _run_git(args: list[str], cwd: str | Path | None = None) -> str:
         errors="replace",
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
+        shown = " ".join(_redact(args, secret))
+        raise RuntimeError(f"git {shown} failed: {_redact([proc.stderr.strip()], secret)[0]}")
     return proc.stdout
 
 
-def ensure_mirror(clone_url: str, mirror_dir: str | Path, full: bool = False) -> Path:
-    """Clone --mirror on first sight, else fetch --all --prune. Returns the mirror path."""
+def _redact(items: list[str], secret: str | None) -> list[str]:
+    if not secret:
+        return items
+    return [s.replace(secret, "***") for s in items]
+
+
+def _auth_args(token: str | None) -> list[str]:
+    """One-shot `-c http.extraheader` override; never persisted to the mirror's git config."""
+    if not token:
+        return []
+    return ["-c", f"http.extraheader=AUTHORIZATION: bearer {token}"]
+
+
+def ensure_mirror(clone_url: str, mirror_dir: str | Path, full: bool = False,
+                  token: str | None = None) -> Path:
+    """Clone --mirror on first sight, else fetch --all --prune. Returns the mirror path.
+
+    `token`, if given, authenticates a private HTTPS clone_url via a one-shot git config
+    override (not written to the mirror's remote URL, .git/config, or any log/exception text).
+    """
     mirror_dir = Path(mirror_dir)
+    auth = _auth_args(token)
     if (mirror_dir / "HEAD").exists() or (mirror_dir / "packed-refs").exists() or \
             (mirror_dir.exists() and any(mirror_dir.iterdir())):
-        _run_git(["fetch", "--all", "--prune"], cwd=mirror_dir)
+        _run_git([*auth, "fetch", "--all", "--prune"], cwd=mirror_dir, secret=token)
     else:
         mirror_dir.parent.mkdir(parents=True, exist_ok=True)
-        _run_git(["clone", "--mirror", clone_url, str(mirror_dir)])
+        _run_git([*auth, "clone", "--mirror", clone_url, str(mirror_dir)], secret=token)
     return mirror_dir
 
 
@@ -200,43 +219,25 @@ def harvest_mirror(conn, mirror_dir, remote_url, since=DEFAULT_SINCE, until=None
 
 # --------------------------------------------------------------- GitHub discovery
 
-def _default_fetch_json(url: str, token: str | None):
-    req = urllib.request.Request(url)
-    req.add_header("Accept", "application/vnd.github+json")
-    if token:
-        req.add_header("Authorization", f"Bearer {token}")
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+def discover_repos(accounts, token, fetch_json=None) -> list[dict]:
+    """List repos for each configured GitHub account, correctly routed and de-duped.
 
-
-def discover_repos(accounts, token, kind="users", fetch_json=None) -> list[dict]:
-    """List repos for each account via the GitHub REST API (paginated).
-
-    kind is 'users' or 'orgs'. Returns [{name, full_name, clone_url, is_fork, language}].
-    Not exercised in unit tests without a fake fetch_json - it needs the live PAT (hub).
+    Delegates to harvest_github.discover_repos (Section 3.3), the single implementation of
+    GitHub account routing: it pulls /user/repos (visibility=all; catches the token owner's
+    PRIVATE repos plus any org/collaborator repos) filtered to the configured accounts, and
+    for each account also tries /users/{account}/repos and /orgs/{account}/repos (tolerating
+    404 on whichever one doesn't apply) so a user-not-org account like collaborator-gh still
+    resolves. Live-verified on the hub 2026-07-08 (63 repos across danrichardson/
+    ThroughlineTech/collaborator-gh). Returns [{name, full_name, clone_url, is_fork, language}].
     """
-    fetch_json = fetch_json or _default_fetch_json
-    out: list[dict] = []
-    for acct in accounts:
-        page = 1
-        while True:
-            url = (f"https://api.github.com/{kind}/{acct}/repos"
-                   f"?per_page=100&page={page}&type=all&sort=full_name")
-            batch = fetch_json(url, token)
-            if not batch:
-                break
-            for repo in batch:
-                out.append({
-                    "name": repo.get("name"),
-                    "full_name": repo.get("full_name"),
-                    "clone_url": repo.get("clone_url"),
-                    "is_fork": 1 if repo.get("fork") else 0,
-                    "language": repo.get("language"),
-                })
-            if len(batch) < 100:
-                break
-            page += 1
-    return out
+    raw = harvest_github.discover_repos(accounts, token, fetch_json=fetch_json)
+    return [{
+        "name": repo.get("name"),
+        "full_name": repo.get("full_name"),
+        "clone_url": repo.get("clone_url"),
+        "is_fork": 1 if repo.get("fork") else 0,
+        "language": repo.get("language"),
+    } for repo in raw]
 
 
 # ------------------------------------------------------------------------- CLI

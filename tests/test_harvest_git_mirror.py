@@ -1,5 +1,10 @@
 """1.2 - git_mirror harvester: parse, upsert-by-SHA, incremental, exclusion, window."""
 
+import urllib.error
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+
 from worklog import config as configmod
 from worklog import db as dbmod
 from worklog import harvest_git_mirror as gm
@@ -122,18 +127,105 @@ def test_parse_log_handles_binary_and_multifile():
     assert recs[1]["is_merge"] == 1  # two parents
 
 
-def test_discover_repos_paginates_with_fake_fetcher():
-    pages = {
-        "https://api.github.com/users/danrichardson/repos?per_page=100&page=1&type=all&sort=full_name":
-            [{"name": f"r{i}", "full_name": f"danrichardson/r{i}",
-              "clone_url": f"https://github.com/danrichardson/r{i}.git",
-              "fork": False, "language": "Python"} for i in range(100)],
-        "https://api.github.com/users/danrichardson/repos?per_page=100&page=2&type=all&sort=full_name":
-            [{"name": "last", "full_name": "danrichardson/last",
-              "clone_url": "https://github.com/danrichardson/last.git",
-              "fork": True, "language": None}],
+def _repo(full_name, **extra):
+    owner = full_name.split("/", 1)[0]
+    return {
+        "name": full_name.split("/", 1)[1], "full_name": full_name,
+        "clone_url": f"https://github.com/{full_name}.git",
+        "fork": False, "language": "Python", "owner": {"login": owner},
+        **extra,
     }
-    got = gm.discover_repos(["danrichardson"], token="x", kind="users",
-                            fetch_json=lambda url, token: pages.get(url, []))
+
+
+def test_discover_repos_paginates_and_dedupes():
+    # 101 repos across 2 pages of /users/danrichardson/repos; discover_repos also probes
+    # /user/repos and /orgs/danrichardson/repos, which return nothing here.
+    page1 = [_repo(f"danrichardson/r{i}") for i in range(100)]
+    page2 = [_repo("danrichardson/last", fork=True, language=None)]
+
+    def fetch_json(url, token):
+        parsed = urlparse(url)
+        page = int(parse_qs(parsed.query).get("page", ["1"])[0])
+        if parsed.path == "/users/danrichardson/repos":
+            return page1 if page == 1 else (page2 if page == 2 else [])
+        return []
+
+    got = gm.discover_repos(["danrichardson"], token="x", fetch_json=fetch_json)
     assert len(got) == 101
     assert got[-1]["name"] == "last" and got[-1]["is_fork"] == 1
+
+
+def test_discover_repos_owner_reaches_private_repos_via_user_repos():
+    # The token owner's private repos only ever appear on /user/repos, never on
+    # /users/{owner}/repos (which is public-only) - this is the AC 1 owner-routing case.
+    def fetch_json(url, token):
+        if urlparse(url).path == "/user/repos":
+            return [_repo("danrichardson/secret-project", private=True)]
+        return []
+
+    got = gm.discover_repos(["danrichardson"], token="x", fetch_json=fetch_json)
+    assert [r["full_name"] for r in got] == ["danrichardson/secret-project"]
+
+
+def test_discover_repos_org_routes_to_orgs_endpoint():
+    def fetch_json(url, token):
+        parsed = urlparse(url)
+        if parsed.path == "/orgs/ThroughlineTech/repos":
+            return [_repo("ThroughlineTech/site")]
+        if parsed.path == "/users/ThroughlineTech/repos":
+            raise urllib.error.HTTPError(url, 404, "Not Found", None, None)
+        return []
+
+    got = gm.discover_repos(["ThroughlineTech"], token="x", fetch_json=fetch_json)
+    assert [r["full_name"] for r in got] == ["ThroughlineTech/site"]
+
+
+def test_discover_repos_user_not_org_falls_back_past_404():
+    # collaborator-gh is a user, not an org: /orgs/collaborator-gh/repos 404s and must not abort
+    # discovery - /users/collaborator-gh/repos is still tried and its repos still returned.
+    def fetch_json(url, token):
+        parsed = urlparse(url)
+        if parsed.path == "/orgs/collaborator-gh/repos":
+            raise urllib.error.HTTPError(url, 404, "Not Found", None, None)
+        if parsed.path == "/users/collaborator-gh/repos":
+            return [_repo("collaborator-gh/giraffe-tools")]
+        return []
+
+    got = gm.discover_repos(["collaborator-gh"], token="x", fetch_json=fetch_json)
+    assert [r["full_name"] for r in got] == ["collaborator-gh/giraffe-tools"]
+
+
+def test_discover_repos_dedupes_same_repo_seen_on_two_endpoints():
+    dual = _repo("danrichardson/dual")
+
+    def fetch_json(url, token):
+        if urlparse(url).path in ("/user/repos", "/users/danrichardson/repos"):
+            return [dual]
+        return []
+
+    got = gm.discover_repos(["danrichardson"], token="x", fetch_json=fetch_json)
+    assert len(got) == 1
+
+
+def test_ensure_mirror_clones_and_refetches_with_token(tmp_path, repo_builder):
+    repo_builder.commit("a.txt", "one\n", *DAN, "2026-02-10T12:00:00-08:00", "feat one")
+    mirror = tmp_path / "priv.git"
+
+    gm.ensure_mirror(str(repo_builder.src), mirror, token="tok3n-abc")  # first sight: clone
+    assert (mirror / "HEAD").exists()
+    config_text = (mirror / "config").read_text(encoding="utf-8")
+    assert "tok3n-abc" not in config_text  # never persisted to the mirror's git config
+
+    repo_builder.commit("a.txt", "two\n", *DAN, "2026-02-11T12:00:00-08:00", "feat two")
+    gm.ensure_mirror(str(repo_builder.src), mirror, token="tok3n-abc")  # subsequent: fetch
+
+
+def test_ensure_mirror_redacts_token_on_failure(tmp_path):
+    mirror = tmp_path / "bad.git"
+    bogus_url = str(tmp_path / "does-not-exist")
+
+    with pytest.raises(RuntimeError) as exc:
+        gm.ensure_mirror(bogus_url, mirror, token="super-secret-tok")
+    msg = str(exc.value)
+    assert "super-secret-tok" not in msg
+    assert "***" in msg
