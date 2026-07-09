@@ -1,3 +1,8 @@
 # Worklog runtime deps (stdlib-first; only a few pins). The harvesters/store/query core
-# run on the hub (Python 3.13). Web API deps (fastapi/uvicorn) are added in Phase 4.
-tzdata==2025.1   # IANA tz database for zoneinfo on platforms without a system copy (Windows)
+# run on the hub (Python 3.13).
+tzdata==2025.1    # IANA tz database for zoneinfo on platforms without a system copy (Windows)
+
+# Phase 4 web API (worklog/web.py). fastapi vendors/depends on pydantic and starlette itself, so
+# neither is pinned here directly - only import fastapi/uvicorn by name in worklog/web.py.
+fastapi==0.115.6  # ASGI app + routing over worklog/query.py's shared query core
+uvicorn==0.34.0   # ASGI server the hub runs worklog.web:app under
