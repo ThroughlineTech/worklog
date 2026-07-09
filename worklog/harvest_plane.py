@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -32,16 +33,44 @@ USER_AGENT = "worklog-harvester/1.0"
 # whichever the live instance actually serves, so the harvester works on either version
 # instead of guessing (the endpoint choice is NOT catchable by a mocked-transport test).
 WORK_ITEM_SEGMENTS = ("issues", "work-items")
+# Cloudflare intermittently 403s (and can 429) under a burst of thousands of requests
+# (the per-ticket activities N+1). Retry transient statuses with backoff so one blip does
+# not abort a whole harvest. A wrong-endpoint 404 is NOT retried - it drives the segment
+# fallback in list_work_items/list_activities.
+RETRY_STATUSES = frozenset({403, 429, 500, 502, 503, 504})
+RETRY_ATTEMPTS = 5
 
 
 def _default_fetch_json(url: str, token: str | None):
-    req = urllib.request.Request(url)
-    req.add_header("Accept", "application/json")
-    req.add_header("User-Agent", USER_AGENT)
-    if token:
-        req.add_header("X-API-Key", token)
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    for attempt in range(RETRY_ATTEMPTS):
+        req = urllib.request.Request(url)
+        req.add_header("Accept", "application/json")
+        req.add_header("User-Agent", USER_AGENT)
+        if token:
+            req.add_header("X-API-Key", token)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code in RETRY_STATUSES and attempt < RETRY_ATTEMPTS - 1:
+                time.sleep(_backoff(e.headers.get("Retry-After"), attempt))
+                continue
+            raise
+        except urllib.error.URLError:
+            if attempt < RETRY_ATTEMPTS - 1:
+                time.sleep(2 ** attempt)
+                continue
+            raise
+
+
+def _backoff(retry_after: str | None, attempt: int) -> float:
+    """Honor a Retry-After header when present, else exponential 1/2/4/8s."""
+    if retry_after:
+        try:
+            return min(float(retry_after), 30.0)
+        except ValueError:
+            pass
+    return float(2 ** attempt)
 
 
 def _url(base_url: str, path: str, query: dict | None = None) -> str:

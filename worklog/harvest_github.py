@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -22,6 +23,10 @@ API_BASE = "https://api.github.com"
 SOURCE = "github"
 # GitHub's API requires a User-Agent (403s some endpoints without one); set it explicitly.
 USER_AGENT = "worklog-harvester/1.0"
+# Retry GitHub's transient statuses (secondary rate limits are 403/429; plus 5xx) with
+# backoff so a rate-limit blip does not abort a multi-repo harvest.
+RETRY_STATUSES = frozenset({403, 429, 500, 502, 503, 504})
+RETRY_ATTEMPTS = 5
 
 
 def get_highwater(conn, repo_id: str, source: str = SOURCE) -> str | None:
@@ -40,14 +45,36 @@ def set_highwater(conn, repo_id: str, last_utc: str, run_utc: str, source: str =
 
 
 def _default_fetch_json(url: str, token: str | None):
-    req = urllib.request.Request(url)
-    req.add_header("Accept", "application/vnd.github+json")
-    req.add_header("X-GitHub-Api-Version", "2022-11-28")
-    req.add_header("User-Agent", USER_AGENT)
-    if token:
-        req.add_header("Authorization", f"Bearer {token}")
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    for attempt in range(RETRY_ATTEMPTS):
+        req = urllib.request.Request(url)
+        req.add_header("Accept", "application/vnd.github+json")
+        req.add_header("X-GitHub-Api-Version", "2022-11-28")
+        req.add_header("User-Agent", USER_AGENT)
+        if token:
+            req.add_header("Authorization", f"Bearer {token}")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code in RETRY_STATUSES and attempt < RETRY_ATTEMPTS - 1:
+                time.sleep(_backoff(e.headers.get("Retry-After"), attempt))
+                continue
+            raise
+        except urllib.error.URLError:
+            if attempt < RETRY_ATTEMPTS - 1:
+                time.sleep(2 ** attempt)
+                continue
+            raise
+
+
+def _backoff(retry_after: str | None, attempt: int) -> float:
+    """Honor a Retry-After header when present, else exponential 1/2/4/8s."""
+    if retry_after:
+        try:
+            return min(float(retry_after), 30.0)
+        except ValueError:
+            pass
+    return float(2 ** attempt)
 
 
 def _url(path: str, query: dict | None = None) -> str:
