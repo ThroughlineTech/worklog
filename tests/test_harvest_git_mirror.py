@@ -220,6 +220,19 @@ def test_ensure_mirror_clones_and_refetches_with_token(tmp_path, repo_builder):
     gm.ensure_mirror(str(repo_builder.src), mirror, token="tok3n-abc")  # subsequent: fetch
 
 
+def test_auth_args_uses_basic_x_access_token():
+    # GitHub git-HTTPS rejects a `bearer` header; the PAT must go as HTTP Basic x-access-token.
+    import base64
+
+    args = gm._auth_args("super-secret-tok")
+    assert args[0] == "-c"
+    assert args[1].startswith("http.extraheader=AUTHORIZATION: basic ")
+    b64 = args[1].split("basic ", 1)[1]
+    assert base64.b64decode(b64).decode() == "x-access-token:super-secret-tok"
+    assert "bearer" not in args[1].lower()
+    assert gm._auth_args(None) == []
+
+
 def test_ensure_mirror_redacts_token_on_failure(tmp_path):
     mirror = tmp_path / "bad.git"
     bogus_url = str(tmp_path / "does-not-exist")
@@ -227,7 +240,12 @@ def test_ensure_mirror_redacts_token_on_failure(tmp_path):
     with pytest.raises(RuntimeError) as exc:
         gm.ensure_mirror(bogus_url, mirror, token="super-secret-tok")
     msg = str(exc.value)
+    # neither the raw token nor its base64 credential form may leak
+    import base64
+
+    b64 = base64.b64encode(b"x-access-token:super-secret-tok").decode()
     assert "super-secret-tok" not in msg
+    assert b64 not in msg
     assert "***" in msg
 
 
@@ -299,3 +317,51 @@ def test_main_explicit_mirror_flag_bypasses_auto_discovery(tmp_path, repo_builde
     assert rc == 0
     conn = dbmod.connect(db_path)
     assert conn.execute("SELECT subject FROM commits").fetchone()[0] == "feat one"
+
+
+def test_main_skips_a_failing_repo_and_harvests_the_rest(tmp_path, repo_builder, monkeypatch):
+    """Per-repo resilience: one repo whose clone fails is logged + skipped, not fatal - the
+    good repo still harvests and main() RETURNS (so cli.cmd_harvest records the harvest_runs row).
+    """
+    repo_builder.commit("a.txt", "one\n", *DAN, "2026-02-10T12:00:00-08:00", "feat one")
+
+    def fake_discover_repos(accounts, token, fetch_json=None):
+        return [
+            {"name": "bad", "full_name": "danrichardson/bad",
+             "clone_url": str(tmp_path / "does-not-exist"), "is_fork": 0},  # clone will fail
+            {"name": "foo", "full_name": "danrichardson/foo",
+             "clone_url": str(repo_builder.src), "is_fork": 0},             # clones fine
+        ]
+
+    monkeypatch.setattr(gm, "discover_repos", fake_discover_repos)
+    env_file = tmp_path / ".env"
+    env_file.write_text("GITHUB_TOKEN=tok3n-abc\n", encoding="utf-8")
+    db_path = tmp_path / "w.db"
+    mirrors_root = tmp_path / "mirrors"
+
+    rc = gm.main([str(db_path), "--mirrors-root", str(mirrors_root),
+                 "--env-file", str(env_file), "--since", "2026-01-01"])
+    assert rc == 0  # partial success (not every repo failed) -> not a systemic failure
+
+    conn = dbmod.connect(db_path)
+    # the good repo was harvested despite the bad one failing first
+    assert conn.execute("SELECT subject FROM commits").fetchone()[0] == "feat one"
+    assert not (mirrors_root / "danrichardson" / "bad.git" / "HEAD").exists()
+    assert (mirrors_root / "danrichardson" / "foo.git" / "HEAD").exists()
+
+
+def test_main_returns_nonzero_when_every_repo_fails(tmp_path, monkeypatch):
+    """A systemic failure (every discovered repo fails to clone) still surfaces as exit 1."""
+    def fake_discover_repos(accounts, token, fetch_json=None):
+        return [
+            {"name": "a", "full_name": "danrichardson/a", "clone_url": str(tmp_path / "nope-a")},
+            {"name": "b", "full_name": "danrichardson/b", "clone_url": str(tmp_path / "nope-b")},
+        ]
+
+    monkeypatch.setattr(gm, "discover_repos", fake_discover_repos)
+    env_file = tmp_path / ".env"
+    env_file.write_text("GITHUB_TOKEN=tok3n-abc\n", encoding="utf-8")
+
+    rc = gm.main([str(tmp_path / "w.db"), "--mirrors-root", str(tmp_path / "mirrors"),
+                 "--env-file", str(env_file), "--since", "2026-01-01"])
+    assert rc == 1

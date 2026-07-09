@@ -12,7 +12,10 @@ need the network.
 from __future__ import annotations
 
 import argparse
+import base64
+import re
 import subprocess
+import sys
 from pathlib import Path
 
 from . import config as configmod
@@ -53,17 +56,38 @@ def _run_git(args: list[str], cwd: str | Path | None = None, secret: str | None 
     return proc.stdout
 
 
+# Scrub the credential out of any `http.extraheader=AUTHORIZATION: <scheme> <value>` argument,
+# whatever the scheme, so neither the raw token nor its base64 form can leak into an exception or
+# a log line (see _run_git). Belt-and-suspenders alongside the raw-secret replace below.
+_AUTH_HEADER_RE = re.compile(
+    r"(http\.extraheader=AUTHORIZATION:\s*\S+\s+)\S+", re.IGNORECASE
+)
+
+
 def _redact(items: list[str], secret: str | None) -> list[str]:
-    if not secret:
-        return items
-    return [s.replace(secret, "***") for s in items]
+    out = []
+    for s in items:
+        if secret:
+            s = s.replace(secret, "***")
+        s = _AUTH_HEADER_RE.sub(r"\1***", s)
+        out.append(s)
+    return out
 
 
 def _auth_args(token: str | None) -> list[str]:
-    """One-shot `-c http.extraheader` override; never persisted to the mirror's git config."""
+    """One-shot `-c http.extraheader` override; never persisted to the mirror's git config.
+
+    GitHub's git-over-HTTPS smart protocol does NOT accept a `bearer <token>` Authorization
+    header - it falls through to an interactive username prompt and fails
+    (`could not read Username for github.com`). The form GitHub accepts for a PAT is HTTP Basic
+    with username `x-access-token` and the token as the password. The credential is base64 of
+    `x-access-token:<token>`; _redact() scrubs that value from any error text regardless of the
+    raw token (which never appears verbatim in the base64).
+    """
     if not token:
         return []
-    return ["-c", f"http.extraheader=AUTHORIZATION: bearer {token}"]
+    basic = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+    return ["-c", f"http.extraheader=AUTHORIZATION: basic {basic}"]
 
 
 def ensure_mirror(clone_url: str, mirror_dir: str | Path, full: bool = False,
@@ -287,17 +311,34 @@ def main(argv=None) -> int:
                 "worklog.toml's [github] accounts; pass --mirror path=url explicitly to "
                 "bypass discovery)")
         mirrors_root = Path(args.mirrors_root)
-        for repo in discover_repos(accounts, token):
+        repos = discover_repos(accounts, token)
+        attempted = failed = 0
+        for repo in repos:
             clone_url = repo.get("clone_url")
             full_name = repo.get("full_name")
             if not clone_url or not full_name:
                 continue
-            mirror_dir = mirrors_root / f"{full_name}.git"
-            ensure_mirror(clone_url, mirror_dir, full=args.full, token=token)
-            with conn:
-                total += harvest_mirror(conn, mirror_dir, clone_url, since=args.since,
-                                        until=args.until, full=args.full, tz_name=tz, meta=meta,
-                                        github_full_name=full_name, is_fork=repo.get("is_fork"))
+            attempted += 1
+            # Per-repo resilience: one repo's clone/fetch/parse failure must not abort the whole
+            # harvest (and thus skip the harvest_runs recording in cli.cmd_harvest, which only
+            # records when this main() RETURNS). Log the failure and keep going; a systemic
+            # failure (every repo fails) still surfaces as a non-zero exit below.
+            try:
+                mirror_dir = mirrors_root / f"{full_name}.git"
+                ensure_mirror(clone_url, mirror_dir, full=args.full, token=token)
+                with conn:
+                    total += harvest_mirror(conn, mirror_dir, clone_url, since=args.since,
+                                            until=args.until, full=args.full, tz_name=tz, meta=meta,
+                                            github_full_name=full_name, is_fork=repo.get("is_fork"))
+            except Exception as e:  # noqa: BLE001 - intentional per-repo isolation
+                failed += 1
+                print(f"git_mirror: SKIP {full_name}: {e}", file=sys.stderr)
+        print(f"git_mirror: {total} new commits ({attempted - failed}/{attempted} repos ok)")
+        conn.close()
+        # Non-zero only on a systemic failure (repos to do, but every one failed) so a couple of
+        # transient/inaccessible repos don't flap the whole scheduled harvest as "failed".
+        return 1 if attempted and failed == attempted else 0
+
     print(f"git_mirror: {total} new commits")
     conn.close()
     return 0
