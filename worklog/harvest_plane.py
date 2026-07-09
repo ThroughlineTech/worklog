@@ -22,6 +22,9 @@ from . import seed as seedmod
 DEFAULT_WORKSPACE = "throughline"
 DEFAULT_BASE_URL = "https://plane.example.com"
 SOURCE = "plane"
+# Plane is fronted by Cloudflare, which 403s (error 1010) the default Python-urllib
+# User-Agent. A plain identifying UA is enough to pass; verified live on the hub.
+USER_AGENT = "worklog-harvester/1.0"
 
 # Plane rebranded "Issues" -> "Work Items" in the UI; the REST path differs by deployed
 # version. `/issues/` is the long-standing public-API segment (and the segment this harvester
@@ -34,6 +37,7 @@ WORK_ITEM_SEGMENTS = ("issues", "work-items")
 def _default_fetch_json(url: str, token: str | None):
     req = urllib.request.Request(url)
     req.add_header("Accept", "application/json")
+    req.add_header("User-Agent", USER_AGENT)
     if token:
         req.add_header("X-API-Key", token)
     with urllib.request.urlopen(req, timeout=30) as resp:

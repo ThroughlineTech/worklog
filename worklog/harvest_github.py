@@ -20,6 +20,8 @@ from . import store
 
 API_BASE = "https://api.github.com"
 SOURCE = "github"
+# GitHub's API requires a User-Agent (403s some endpoints without one); set it explicitly.
+USER_AGENT = "worklog-harvester/1.0"
 
 
 def get_highwater(conn, repo_id: str, source: str = SOURCE) -> str | None:
@@ -41,6 +43,7 @@ def _default_fetch_json(url: str, token: str | None):
     req = urllib.request.Request(url)
     req.add_header("Accept", "application/vnd.github+json")
     req.add_header("X-GitHub-Api-Version", "2022-11-28")
+    req.add_header("User-Agent", USER_AGENT)
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     with urllib.request.urlopen(req, timeout=30) as resp:
