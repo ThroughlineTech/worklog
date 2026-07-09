@@ -72,16 +72,32 @@ export TUNNEL_ORIGIN_CERT="$CERT_DST"
 
 echo "=== 4. Create the named tunnel '$TUNNEL_NAME' (skips if it already exists) ==="
 tunnel_uuid_for_name() {
-  # cloudflared tunnel list -o json -> [{"id": "...", "name": "...", "deleted_at": null, ...}, ...]
+  # cloudflared tunnel list -o json -> [{"id": "...", "name": "...", "deleted_at": "...", ...}, ...]
+  # Two real bugs found live on hub (ticket 22 deploy), both fixed below:
+  # (1) cloudflared's own update-check helper can print unrelated text (e.g. a Python traceback,
+  #     on a host whose system python3 lacks a module that helper imports) to STDOUT ahead of the
+  #     JSON, which breaks a naive json.load(sys.stdin). raw_decode() from the first '[' sidesteps
+  #     this by parsing only the JSON array itself, ignoring any leading/trailing noise.
+  # (2) An UNDELETED tunnel's "deleted_at" is NOT JSON null - it is the Go zero-value timestamp
+  #     "0001-01-01T00:00:00Z", a non-empty (truthy) string. `not t.get("deleted_at")` therefore
+  #     misread EVERY tunnel, deleted or not, as deleted, so this function never matched anything
+  #     and the script always fell through to (failing) tunnel creation. Compare explicitly
+  #     against the zero-value prefix instead of relying on Python truthiness.
   cloudflared tunnel list -o json 2>/dev/null | python3 -c '
 import json, sys
 name = sys.argv[1]
+raw = sys.stdin.read()
+start = raw.find("[")
+if start == -1:
+    sys.exit(0)
 try:
-    data = json.load(sys.stdin)
+    data, _ = json.JSONDecoder().raw_decode(raw[start:])
 except ValueError:
     sys.exit(0)
 for t in data:
-    if t.get("name") == name and not t.get("deleted_at"):
+    deleted_at = t.get("deleted_at") or ""
+    is_deleted = bool(deleted_at) and not deleted_at.startswith("0001-01-01")
+    if t.get("name") == name and not is_deleted:
         print(t["id"])
         break
 ' "$1"
