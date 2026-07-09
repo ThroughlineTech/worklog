@@ -1,0 +1,433 @@
+"""3.1 - query core (docs/WORKFLOW.md Section 7): recent/project/simultaneous/hours/timeline/search.
+
+Fixtures follow the same style as tests/test_views.py and tests/test_oracle_gate.py's synthetic-db
+test: apply migrations, then hand-insert authors/repos/commits/tickets/config directly via SQL (no
+real git needed - tests/conftest.py's RepoBuilder is for the harvester tests, which this module does
+not touch).
+"""
+
+from worklog import db as dbmod
+from worklog import query
+
+
+def _insert_commit(conn, sha, repo, email, date_local, subject="", authored_utc=None,
+                    is_merge=0, ins=1, dele=0, machines=(), name=""):
+    authored_utc = authored_utc or (date_local + "T12:00:00+00:00")
+    conn.execute(
+        "INSERT INTO commits(sha, repo_id, author_email, author_name, authored_date_local, "
+        "authored_utc, subject, is_merge, insertions, deletions) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (sha, repo, email, name, date_local, authored_utc, subject, is_merge, ins, dele),
+    )
+    for m in machines:
+        conn.execute("INSERT INTO commit_machines(sha, machine) VALUES (?,?)", (sha, m))
+
+
+def _insert_ticket(conn, ticket_id, project_slug, title, completed_utc=None,
+                    updated_utc="2026-02-01T00:00:00+00:00", state="Todo"):
+    conn.execute(
+        "INSERT INTO plane_tickets(id, project, identifier, title, state, project_slug, "
+        "updated_utc, completed_utc) VALUES (?,?,?,?,?,?,?,?)",
+        (ticket_id, project_slug, ticket_id, title, state, project_slug, updated_utc, completed_utc),
+    )
+
+
+def _fixture_bucket(tmp_path):
+    """pA/pB over Feb 2026: day/week/month bucket math + hours reconciliation + cooccurrence.
+
+    pA: 7 commits over 5 active days - 02-02(x2), 02-03, 02-09, 02-10(x2), 02-11.
+        ISO weeks: 02-02/02-03 -> 2026-W06; 02-09/02-10/02-11 -> 2026-W07.
+    pB: 3 commits over 2 active days - 02-02, 02-15(x2).
+        ISO weeks: 02-02 -> 2026-W06 (shared with pA); 02-15 -> 2026-W07.
+    pX: excluded repo noise (is_excluded=1) that must never surface anywhere.
+    """
+    conn = dbmod.connect(tmp_path / "bucket.db")
+    dbmod.apply_migrations(conn)
+    conn.executescript(
+        """
+        INSERT INTO authors(email, canonical_name, is_primary) VALUES ('dan@freepdx.com','Dan',1);
+        INSERT INTO repos(repo_id, project_slug, family, is_excluded) VALUES
+          ('r_a','pA','famA',0),
+          ('r_b','pB','famB',0),
+          ('r_x','pX','famX',1);
+        INSERT INTO config(key, value) VALUES ('hours_factor.2026-02','10.0');
+        """
+    )
+    _insert_commit(conn, "a1", "r_a", "dan@freepdx.com", "2026-02-02", ins=6, machines=("dev-windows",))
+    _insert_commit(conn, "a2", "r_a", "dan@freepdx.com", "2026-02-02", ins=4)
+    _insert_commit(conn, "a3", "r_a", "dan@freepdx.com", "2026-02-03", ins=5)
+    _insert_commit(conn, "a4", "r_a", "dan@freepdx.com", "2026-02-09", ins=3, machines=("dev-mac",))
+    _insert_commit(conn, "a5", "r_a", "dan@freepdx.com", "2026-02-10", ins=5)
+    _insert_commit(conn, "a6", "r_a", "dan@freepdx.com", "2026-02-10", ins=3)
+    _insert_commit(conn, "a7", "r_a", "dan@freepdx.com", "2026-02-11", ins=2)
+    _insert_commit(conn, "b1", "r_b", "dan@freepdx.com", "2026-02-02", ins=4)
+    _insert_commit(conn, "b2", "r_b", "dan@freepdx.com", "2026-02-15", ins=3)
+    _insert_commit(conn, "b3", "r_b", "dan@freepdx.com", "2026-02-15", ins=3)
+    _insert_commit(conn, "x1", "r_x", "dan@freepdx.com", "2026-02-10", ins=99)  # excluded, must vanish
+
+    _insert_ticket(conn, "T1", "pA", "pA open ticket", completed_utc=None)
+    _insert_ticket(conn, "T2", "pA", "pA closed ticket", completed_utc="2026-02-10T00:00:00+00:00")
+    _insert_ticket(conn, "T3", "pB", "pB open ticket", completed_utc=None)
+    conn.commit()
+    return conn
+
+
+def _fixture_recent(tmp_path):
+    """pA/pB in June 2026 (+1 stale Jan commit) for recent()'s window/ranking + search()'s text match.
+
+    Dataset max authored_date_local is 2026-06-15 (pB's only commit), so recent(days=14) windows
+    to [2026-06-02, 2026-06-15]: every June commit is in-window, the 2026-01-01 commit is not.
+    """
+    conn = dbmod.connect(tmp_path / "recent.db")
+    dbmod.apply_migrations(conn)
+    conn.executescript(
+        """
+        INSERT INTO authors(email, canonical_name, is_primary) VALUES ('dan@freepdx.com','Dan',1);
+        INSERT INTO repos(repo_id, project_slug, is_excluded) VALUES ('r_a','pA',0), ('r_b','pB',0);
+        """
+    )
+    _insert_commit(conn, "c1", "r_a", "dan@freepdx.com", "2026-06-10",
+                    subject="pA: setup widget scaffolding", authored_utc="2026-06-10T09:00:00+00:00",
+                    ins=20, dele=5)
+    _insert_commit(conn, "c2", "r_a", "dan@freepdx.com", "2026-06-10",
+                    subject="pA: unrelated tweak", authored_utc="2026-06-10T15:00:00+00:00",
+                    ins=2, dele=1)
+    _insert_commit(conn, "c3", "r_a", "dan@freepdx.com", "2026-06-11",
+                    subject="pA: fix widget bug", authored_utc="2026-06-11T10:00:00+00:00",
+                    ins=10, dele=2)
+    _insert_commit(conn, "c4", "r_a", "dan@freepdx.com", "2026-06-12",
+                    subject="pA: refactor widget code", authored_utc="2026-06-12T09:00:00+00:00",
+                    ins=8, dele=3)
+    _insert_commit(conn, "c5", "r_a", "dan@freepdx.com", "2026-06-12",
+                    subject="pA: docs update", authored_utc="2026-06-12T14:00:00+00:00",
+                    ins=1, dele=0)
+    _insert_commit(conn, "c6", "r_a", "dan@freepdx.com", "2026-06-13",
+                    subject="pA: finish widget feature", authored_utc="2026-06-13T10:00:00+00:00",
+                    ins=15, dele=0)
+    _insert_commit(conn, "d1", "r_b", "dan@freepdx.com", "2026-06-15",
+                    subject="pB: unrelated work", authored_utc="2026-06-15T08:00:00+00:00", ins=5)
+    # outside the recent(days=14) window relative to the dataset's max date (2026-06-15)
+    _insert_commit(conn, "o1", "r_a", "dan@freepdx.com", "2026-01-01",
+                    subject="pA: ancient work", authored_utc="2026-01-01T00:00:00+00:00", ins=1)
+
+    _insert_ticket(conn, "T1", "pA", "Widget dashboard redesign", completed_utc=None)
+    _insert_ticket(conn, "T2", "pA", "Old widget cleanup", completed_utc="2026-05-01T00:00:00+00:00")
+    _insert_ticket(conn, "T3", "pB", "pB misc ticket", completed_utc=None)
+    conn.commit()
+    return conn
+
+
+# ------------------------------------------------------------------------------ recent()
+
+
+def test_recent_ranks_by_active_days_commits_churn(tmp_path):
+    conn = _fixture_recent(tmp_path)
+    rows = query.recent(conn, days=14)
+    assert [r["project_slug"] for r in rows] == ["pA", "pB"]  # pA: 4 active days beats pB's 1
+    pa = rows[0]
+    assert pa["active_days"] == 4
+    assert pa["commits"] == 6
+    assert pa["churn"] == 67  # sum(insertions+deletions) over c1..c6: 25+3+12+11+1+15
+    pb = rows[1]
+    assert pb["active_days"] == 1
+    assert pb["commits"] == 1
+
+
+def test_recent_excludes_commits_outside_window(tmp_path):
+    conn = _fixture_recent(tmp_path)
+    rows = query.recent(conn, days=14)
+    pa = next(r for r in rows if r["project_slug"] == "pA")
+    # o1 (2026-01-01) is outside [2026-06-02, 2026-06-15] and must not be counted
+    assert pa["commits"] == 6
+
+
+def test_recent_top_subjects_most_recent_first(tmp_path):
+    conn = _fixture_recent(tmp_path)
+    rows = query.recent(conn, days=14)
+    pa = next(r for r in rows if r["project_slug"] == "pA")
+    assert pa["top_subjects"] == [
+        "pA: finish widget feature", "pA: docs update", "pA: refactor widget code",
+    ]
+
+
+def test_recent_open_tickets_count(tmp_path):
+    conn = _fixture_recent(tmp_path)
+    rows = query.recent(conn, days=14)
+    by_slug = {r["project_slug"]: r for r in rows}
+    assert by_slug["pA"]["open_tickets"] == 1  # T1 open, T2 completed
+    assert by_slug["pB"]["open_tickets"] == 1  # T3 open
+
+
+def test_recent_narrow_window_excludes_older_project(tmp_path):
+    conn = _fixture_recent(tmp_path)
+    rows = query.recent(conn, days=1)  # window is just the dataset's max date, 2026-06-15
+    assert [r["project_slug"] for r in rows] == ["pB"]
+
+
+def test_recent_empty_db_returns_empty_list(tmp_path):
+    conn = dbmod.connect(tmp_path / "empty.db")
+    dbmod.apply_migrations(conn)
+    assert query.recent(conn) == []
+
+
+def _fixture_recent_author(tmp_path):
+    """Alex (non-primary, never seeded is_primary=1) alongside Dan in the same project, plus
+    an Alex merge commit and an Alex commit in an excluded repo - proves the generic
+    author!='dan' branch of _author_base_sql (v_active_commits, migration 0003) both
+    substring-matches email/name AND still applies the SAME is_merge/is_excluded hygiene
+    v_dan_commits applies for the primary-author case, closing the zero-coverage gap flagged
+    in the Phase 3 audit.
+    """
+    conn = dbmod.connect(tmp_path / "recent_author.db")
+    dbmod.apply_migrations(conn)
+    conn.executescript(
+        """
+        INSERT INTO authors(email, canonical_name, is_primary) VALUES ('dan@freepdx.com','Dan',1);
+        INSERT INTO repos(repo_id, project_slug, is_excluded) VALUES ('r_a','pA',0), ('r_x','pX',1);
+        """
+    )
+    _insert_commit(conn, "e1", "r_a", "collaborator@example.com", "2026-06-10",
+                    subject="pA: collab feature", authored_utc="2026-06-10T09:00:00+00:00",
+                    ins=4, name="Alex Collaborator")
+    _insert_commit(conn, "e2", "r_a", "collaborator@example.com", "2026-06-11",
+                    subject="pA: collab merge", authored_utc="2026-06-11T09:00:00+00:00",
+                    is_merge=1, ins=4, name="Alex Collaborator")  # merge - must be excluded
+    _insert_commit(conn, "e3", "r_x", "collaborator@example.com", "2026-06-11",
+                    subject="pX: collab excluded-repo", authored_utc="2026-06-11T10:00:00+00:00",
+                    ins=4, name="Alex Collaborator")  # excluded repo - must be excluded
+    _insert_commit(conn, "d1", "r_a", "dan@freepdx.com", "2026-06-10",
+                    subject="pA: dan work", authored_utc="2026-06-10T11:00:00+00:00",
+                    ins=4, name="Dan")
+    conn.commit()
+    return conn
+
+
+def test_recent_author_substring_matches_email(tmp_path):
+    conn = _fixture_recent_author(tmp_path)
+    rows = query.recent(conn, days=14, author="collaborator@example")
+    assert [r["project_slug"] for r in rows] == ["pA"]
+    assert rows[0]["commits"] == 1  # only e1 - the merge and excluded-repo commits drop out
+    assert rows[0]["top_subjects"] == ["pA: collab feature"]
+
+
+def test_recent_author_substring_matches_name_case_insensitive(tmp_path):
+    conn = _fixture_recent_author(tmp_path)
+    rows = query.recent(conn, days=14, author="COLLABORATOR")
+    assert [r["project_slug"] for r in rows] == ["pA"]
+    assert rows[0]["commits"] == 1
+
+
+def test_recent_author_does_not_pick_up_other_authors(tmp_path):
+    conn = _fixture_recent_author(tmp_path)
+    rows = query.recent(conn, days=14, author="collab")
+    assert rows[0]["commits"] == 1  # dan's d1 not counted despite same project/window
+
+
+def test_recent_author_no_match_returns_empty(tmp_path):
+    conn = _fixture_recent_author(tmp_path)
+    assert query.recent(conn, days=14, author="nobody-with-this-name") == []
+
+
+# ----------------------------------------------------------------------------- project()
+
+
+def test_project_day_bucket_math(tmp_path):
+    conn = _fixture_bucket(tmp_path)
+    result = query.project(conn, "pA", by="day")
+    by_bucket = {b["bucket"]: b for b in result["buckets"]}
+    assert by_bucket["2026-02-02"]["commits"] == 2
+    assert by_bucket["2026-02-02"]["churn"] == 10
+    assert by_bucket["2026-02-02"]["active_days"] == 1
+    assert by_bucket["2026-02-09"]["commits"] == 1
+    assert by_bucket["2026-02-09"]["churn"] == 3
+
+
+def test_project_week_bucket_math(tmp_path):
+    conn = _fixture_bucket(tmp_path)
+    result = query.project(conn, "pA", by="week")
+    by_bucket = {b["bucket"]: b for b in result["buckets"]}
+    assert by_bucket["2026-W06"] == {
+        "bucket": "2026-W06", "commits": 3, "churn": 15, "active_days": 2, "hours": None,
+    }
+    assert by_bucket["2026-W07"] == {
+        "bucket": "2026-W07", "commits": 4, "churn": 13, "active_days": 3, "hours": None,
+    }
+
+
+def test_project_month_bucket_hours_matches_v_hours(tmp_path):
+    conn = _fixture_bucket(tmp_path)
+    result = query.project(conn, "pA", by="month")
+    by_bucket = {b["bucket"]: b for b in result["buckets"]}
+    feb = by_bucket["2026-02"]
+    assert feb["commits"] == 7
+    assert feb["churn"] == 28
+    assert feb["active_days"] == 5
+    expected_hours = conn.execute(
+        "SELECT hours FROM v_hours WHERE project_slug='pA' AND month='2026-02'"
+    ).fetchone()[0]
+    assert feb["hours"] == expected_hours  # project() must read v_hours, never re-derive it
+
+
+def test_project_tickets_and_machines(tmp_path):
+    conn = _fixture_bucket(tmp_path)
+    result = query.project(conn, "pA", by="month")
+    ticket_ids = {t["id"] for t in result["tickets"]}
+    assert ticket_ids == {"T1", "T2"}  # T3 belongs to pB, must not appear
+    assert result["machines"] == ["dev-windows", "dev-mac"]
+
+
+def test_project_since_until_filters_buckets(tmp_path):
+    conn = _fixture_bucket(tmp_path)
+    result = query.project(conn, "pA", by="day", since="2026-02-09", until="2026-02-10")
+    labels = {b["bucket"] for b in result["buckets"]}
+    assert labels == {"2026-02-09", "2026-02-10"}
+
+
+def test_project_rejects_unknown_bucket_unit(tmp_path):
+    conn = _fixture_bucket(tmp_path)
+    try:
+        query.project(conn, "pA", by="fortnight")
+        assert False, "expected ValueError"
+    except ValueError:
+        pass
+
+
+# ------------------------------------------------------------------------- simultaneous()
+
+
+def test_simultaneous_month_shares(tmp_path):
+    conn = _fixture_bucket(tmp_path)
+    result = query.simultaneous(conn, by="month")
+    feb = next(b for b in result["buckets"] if b["bucket"] == "2026-02")
+    assert feb["total_commits"] == 10  # pA 7 + pB 3
+    shares = {p["project_slug"]: p["share"] for p in feb["projects"]}
+    assert abs(shares["pA"] - 0.7) < 1e-9
+    assert abs(shares["pB"] - 0.3) < 1e-9
+
+
+def test_simultaneous_week_shares(tmp_path):
+    conn = _fixture_bucket(tmp_path)
+    result = query.simultaneous(conn, by="week")
+    by_bucket = {b["bucket"]: b for b in result["buckets"]}
+    w6, w7 = by_bucket["2026-W06"], by_bucket["2026-W07"]
+    assert w6["total_commits"] == 4  # pA 3 + pB 1
+    assert w7["total_commits"] == 6  # pA 4 + pB 2
+    shares6 = {p["project_slug"]: p["share"] for p in w6["projects"]}
+    assert abs(shares6["pA"] - 0.75) < 1e-9
+    assert abs(shares6["pB"] - 0.25) < 1e-9
+
+
+def test_simultaneous_cooccurrence_matches_view_when_unfiltered(tmp_path):
+    conn = _fixture_bucket(tmp_path)
+    result = query.simultaneous(conn, by="week")
+    view_rows = {
+        (r["project_a"], r["project_b"]): r["shared_active_days"]
+        for r in conn.execute(
+            "SELECT project_a, project_b, shared_active_days FROM v_cooccurrence"
+        ).fetchall()
+    }
+    result_rows = {(r["project_a"], r["project_b"]): r["shared_active_days"] for r in result["cooccurrence"]}
+    assert result_rows == view_rows
+    assert result_rows[("pA", "pB")] == 1  # only 2026-02-02 is a shared active day
+
+
+def test_simultaneous_cooccurrence_filtered_by_window(tmp_path):
+    conn = _fixture_bucket(tmp_path)
+    whole_month = query.simultaneous(conn, by="week", since="2026-02-01", until="2026-02-28")
+    whole_rows = {(r["project_a"], r["project_b"]): r["shared_active_days"] for r in whole_month["cooccurrence"]}
+    assert whole_rows[("pA", "pB")] == 1
+
+    # narrowing the window to exclude 2026-02-02 drops the only shared day entirely
+    narrow = query.simultaneous(conn, by="week", since="2026-02-03", until="2026-02-28")
+    narrow_rows = {(r["project_a"], r["project_b"]): r["shared_active_days"] for r in narrow["cooccurrence"]}
+    assert ("pA", "pB") not in narrow_rows
+
+
+# -------------------------------------------------------------------------------- hours()
+
+
+def test_hours_by_month_reconciles_to_month_total(tmp_path):
+    conn = _fixture_bucket(tmp_path)
+    rows = query.hours(conn, by="month")
+    feb_rows = [r for r in rows if r["month"] == "2026-02"]
+    total = sum(r["hours"] for r in feb_rows)
+    assert abs(total - 60.0) < 1e-9  # 6 month_active_days (union of pA+pB dates) * factor 10.0
+
+
+def test_hours_by_month_project_filter(tmp_path):
+    conn = _fixture_bucket(tmp_path)
+    rows = query.hours(conn, by="month", project="pA")
+    assert {r["project_slug"] for r in rows} == {"pA"}
+
+
+def test_hours_by_project_rollup_reconciles(tmp_path):
+    conn = _fixture_bucket(tmp_path)
+    rows = query.hours(conn, by="project")
+    by_slug = {r["project_slug"]: r for r in rows}
+    assert abs(by_slug["pA"]["hours"] + by_slug["pB"]["hours"] - 60.0) < 1e-9
+
+
+def test_hours_rejects_unknown_by(tmp_path):
+    conn = _fixture_bucket(tmp_path)
+    try:
+        query.hours(conn, by="year")
+        assert False, "expected ValueError"
+    except ValueError:
+        pass
+
+
+def test_hours_factors_reads_config(tmp_path):
+    conn = _fixture_bucket(tmp_path)
+    assert query.hours_factors(conn) == [{"month": "2026-02", "factor": 10.0}]
+
+
+# ----------------------------------------------------------------------------- timeline()
+
+
+def test_timeline_rows_span_window(tmp_path):
+    conn = _fixture_bucket(tmp_path)
+    rows = query.timeline(conn, since="2026-02-01", until="2026-02-05")
+    buckets = {(r["project_slug"], r["bucket"]) for r in rows}
+    assert ("pA", "2026-02-02") in buckets
+    assert ("pA", "2026-02-09") not in buckets  # outside the requested window
+    assert ("pX", "2026-02-10") not in buckets  # excluded repo never appears
+
+
+def test_timeline_unbounded_includes_everything(tmp_path):
+    conn = _fixture_bucket(tmp_path)
+    rows = query.timeline(conn)
+    buckets = {(r["project_slug"], r["bucket"]) for r in rows}
+    assert ("pA", "2026-02-11") in buckets
+    assert ("pB", "2026-02-15") in buckets
+
+
+# ------------------------------------------------------------------------------- search()
+
+
+def test_search_matches_commits_and_tickets(tmp_path):
+    conn = _fixture_recent(tmp_path)
+    result = query.search(conn, "widget")
+    commit_shas = {c["sha"] for c in result["commits"]}
+    assert commit_shas == {"c1", "c3", "c4", "c6"}
+    ticket_ids = {t["id"] for t in result["tickets"]}
+    assert ticket_ids == {"T1", "T2"}
+
+
+def test_search_is_case_insensitive(tmp_path):
+    conn = _fixture_recent(tmp_path)
+    result = query.search(conn, "WIDGET")
+    assert len(result["commits"]) == 4
+    assert len(result["tickets"]) == 2
+
+
+def test_search_no_match_returns_empty_lists(tmp_path):
+    conn = _fixture_recent(tmp_path)
+    result = query.search(conn, "nonexistent-zzz")
+    assert result == {"commits": [], "tickets": []}
+
+
+# ------------------------------------------------------------------------------ narrate()
+
+
+def test_narrate_is_a_deferred_stub():
+    assert query.narrate({"anything": 1}) is None
+    assert query.narrate(None) is None

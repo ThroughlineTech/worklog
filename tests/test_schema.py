@@ -9,7 +9,7 @@ EXPECTED_TABLES = {
 }
 EXPECTED_VIEWS = {
     "v_dan_commits", "v_dan_active_days", "v_daily_project", "v_project_active_days",
-    "v_cooccurrence", "v_hours_factor", "v_hours",
+    "v_cooccurrence", "v_hours_factor", "v_hours", "v_active_commits",
 }
 
 

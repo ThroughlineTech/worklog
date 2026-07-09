@@ -405,8 +405,30 @@ Landed on branch `worklog-phase1-git-core` (tickets 1.1-1.5), `python3 -m pytest
       `[plane.project_slugs]` map was completed from the run. See [docs/PHASE2-GATE.md](PHASE2-GATE.md).
 
 ### Phase 3 - Query core + CLI
-- [ ] Implement the Section 7 query functions + hours view.
-- [ ] `worklog` CLI over the core. Golden-output tests for recent/project/simultaneous/hours.
+Landed on branch `worklog-phase3-query-cli` (tickets 3.1-3.2), `python3 -m pytest -q` green
+(126 passed, 9 pre-existing live-gate skips).
+- [x] Implement the Section 7 query functions + hours view.
+      DONE: `worklog/query.py` - recent, project, simultaneous, hours, timeline, search, plus
+      a `narrate()` stub deferred to Phase 5. CLI/web-agnostic (returns dict/list[dict], never
+      prints). hours()/simultaneous() read straight from the existing Phase 1 `v_hours` /
+      `v_cooccurrence` views rather than re-deriving the Section 5 model, so there is no second
+      copy of that math to drift.
+- [x] `worklog` CLI over the core. Golden-output tests for recent/project/simultaneous/hours.
+      DONE: `worklog/cli.py` (run as `python -m worklog.cli <verb>`, or `python -m worklog`)
+      exposes recent/project/simultaneous/hours/timeline/search (table or `--json`) and harvest
+      (`--sources git,plane,github` or explicit `git_mirror`/`git_ssh`, `--machines`, `--full`)
+      dispatching into the existing Phase 1-2 harvester `main()`s. `tests/test_cli.py` locks
+      exact-string golden output for recent/project/simultaneous/hours in both output modes.
+      Post-audit follow-up (fixed on this branch, pre-merge): `harvest_git_mirror.py`'s
+      `main()` now auto-discovers + clones every repo for `worklog.toml`'s `[github] accounts`
+      via `GITHUB_TOKEN` (hub `.env`) when no `--mirror` spec is given, so `worklog harvest
+      --sources git_mirror` actually harvests instead of being a silent no-op; explicit
+      `--mirror path=url` still works unchanged. Also closed from the same audit: the generic
+      `recent(author=<non-dan>)` path now shares its hygiene filter with `v_dan_commits` via a
+      new `v_active_commits` view (migration 0003) instead of duplicating it, and gained test
+      coverage; the CLI now warns on stderr (never stdout, so golden output is unaffected) when
+      harvested data looks stale (`recent`) or a month is missing a configured `hours_factor`
+      (`hours`).
 
 ### Phase 4 - Web API + UI
 - [ ] FastAPI app exposing the query endpoints (+ POST /api/harvest).

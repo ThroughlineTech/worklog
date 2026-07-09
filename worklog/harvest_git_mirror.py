@@ -18,6 +18,7 @@ from pathlib import Path
 from . import config as configmod
 from . import db as dbmod
 from . import harvest_github
+from . import secrets
 from . import seed as seedmod
 from . import store
 from . import timeutil
@@ -249,8 +250,12 @@ def main(argv=None) -> int:
     ap.add_argument("--since", default=DEFAULT_SINCE)
     ap.add_argument("--until", default=None)
     ap.add_argument("--full", action="store_true")
+    ap.add_argument("--env-file", default=str(secrets.DEFAULT_ENV),
+                    help="dotenv file holding GITHUB_TOKEN, used to auto-discover + clone "
+                         "repos for the configured github.accounts when --mirror is not given")
     ap.add_argument("--mirror", action="append", default=[],
-                    help="path=remote_url to harvest a single already-cloned mirror")
+                    help="path=remote_url to harvest one pre-cloned mirror directly, "
+                         "bypassing GitHub auto-discovery (may be repeated)")
     args = ap.parse_args(argv)
 
     cfg = configmod.load()
@@ -261,11 +266,38 @@ def main(argv=None) -> int:
     meta = store.repo_meta(conn)
 
     total = 0
-    for spec in args.mirror:
-        path, remote = spec.split("=", 1)
-        with conn:
-            total += harvest_mirror(conn, path, remote, since=args.since, until=args.until,
-                                    full=args.full, tz_name=tz, meta=meta)
+    if args.mirror:
+        for spec in args.mirror:
+            path, remote = spec.split("=", 1)
+            with conn:
+                total += harvest_mirror(conn, path, remote, since=args.since, until=args.until,
+                                        full=args.full, tz_name=tz, meta=meta)
+    else:
+        # No explicit --mirror specs: discover every repo for the configured GitHub
+        # accounts, ensure a local bare mirror for each under --mirrors-root, then harvest
+        # it. Without this branch `worklog harvest --sources git_mirror` was a silent
+        # no-op (flagged in the Phase 3 audit) - it never actually cloned or scanned
+        # anything.
+        accounts = (cfg.get("github", {}) or {}).get("accounts", []) or []
+        env = secrets.load_env(args.env_file)
+        token = env.get("GITHUB_TOKEN")
+        if not token:
+            raise RuntimeError(
+                "missing GITHUB_TOKEN in .env (needed to auto-discover repos for "
+                "worklog.toml's [github] accounts; pass --mirror path=url explicitly to "
+                "bypass discovery)")
+        mirrors_root = Path(args.mirrors_root)
+        for repo in discover_repos(accounts, token):
+            clone_url = repo.get("clone_url")
+            full_name = repo.get("full_name")
+            if not clone_url or not full_name:
+                continue
+            mirror_dir = mirrors_root / f"{full_name}.git"
+            ensure_mirror(clone_url, mirror_dir, full=args.full, token=token)
+            with conn:
+                total += harvest_mirror(conn, mirror_dir, clone_url, since=args.since,
+                                        until=args.until, full=args.full, tz_name=tz, meta=meta,
+                                        github_full_name=full_name, is_fork=repo.get("is_fork"))
     print(f"git_mirror: {total} new commits")
     conn.close()
     return 0

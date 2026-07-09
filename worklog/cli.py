@@ -1,0 +1,456 @@
+"""worklog CLI (ticket 18, Phase 3.2): argparse front end over worklog.query's shared core.
+
+Invocation: `python -m worklog.cli <verb> ...` (see worklog/__main__.py for the `python -m
+worklog` alias, which just delegates to this module's main()). No console-script entry point
+is registered - the repo has no pyproject.toml / setup.py / setup.cfg (checked: none exist
+at the repo root), so `python -m worklog.cli` is the simplest invocation requiring no
+packaging changes, and matches every other module in this package, which is already run as
+`python -m worklog.<module>` (oracle.py, init_db.py, the four harvesters) rather than via a
+console-script wrapper.
+
+DB path convention: every existing entrypoint in this package (harvest_git_mirror.py,
+harvest_git_ssh.py, harvest_github.py, harvest_plane.py, oracle.py, init_db.py) takes a
+`db_path` CLI argument defaulting to "worklog.db" in the current directory - there is no
+WORKLOG_DB (or similarly named) environment variable anywhere in this repo (checked via grep
+across the whole tree). This CLI follows the SAME DEFAULT ("worklog.db") but exposes it as a
+top-level `--db PATH` OPTION rather than a bare positional: several subcommands here already
+consume a positional argument of their own (`project SLUG`, `search TEXT`), so a second bare
+positional for the db path would be ambiguous/awkward to place with argparse subparsers.
+`--db` must be given before the subcommand name, e.g. `worklog --db mydb.db recent --days 14`.
+
+Table vs JSON: every query subcommand (recent/project/simultaneous/hours/timeline/search)
+takes a `--json` flag; with it, the command prints `json.dumps(result, indent=2)` of exactly
+what worklog.query returned (no reshaping). Without it, a plain ASCII table is printed (fixed-
+width columns, two-space separated, no box-drawing characters - this repo's ASCII-only rule,
+docs/WORKFLOW.md line 9 / AGENTS.md, applies to everything this CLI emits). `harvest` has no
+--json (it is an action, not a query) and always prints a short plain-text summary of what ran.
+
+This module builds strictly on top of worklog.query's public functions (recent/project/
+simultaneous/hours/timeline/search) - no SQL or query logic is duplicated here.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from datetime import date
+
+from . import db as dbmod
+from . import harvest_git_mirror
+from . import harvest_git_ssh
+from . import harvest_github
+from . import harvest_plane
+from . import query
+
+DEFAULT_DB = "worklog.db"
+
+# ------------------------------------------------------------------- harvest source mapping
+#
+# docs/WORKFLOW.md Section 7's CLI line lists exactly THREE source buckets:
+#   `worklog harvest [--full] [--sources git,plane,github] [--machines ...]`
+# but Section 3 documents FOUR harvester modules: git_mirror (3.1), git_ssh (3.2), github
+# (3.3), plane (3.4). "git" is therefore the umbrella token for BOTH git harvesters (mirror +
+# ssh) - the CLI's 3-bucket vocabulary maps onto the 4 underlying harvest_highwater `source`
+# values, with "git" expanding to two. This is the ticket's documented judgment call: the
+# aliases below also accept "git_mirror" / "git_ssh" explicitly for callers who want just one
+# of the two git harvesters, but "git" (both) is what Section 7's example line means.
+_SOURCE_MODULES = {
+    "git_mirror": harvest_git_mirror,
+    "git_ssh": harvest_git_ssh,
+    "github": harvest_github,
+    "plane": harvest_plane,
+}
+_SOURCE_ALIASES = {
+    "git": ["git_mirror", "git_ssh"],
+    "git_mirror": ["git_mirror"],
+    "git_ssh": ["git_ssh"],
+    "github": ["github"],
+    "plane": ["plane"],
+}
+ALL_SOURCES = ["git_mirror", "git_ssh", "github", "plane"]
+
+
+def _resolve_sources(sources_arg: str | None) -> list[str]:
+    """Expand a `--sources` comma-list (e.g. 'git,plane') into harvester module names.
+
+    None/empty means "everything" (ALL_SOURCES). Order-preserving, de-duplicated. Raises
+    ValueError on an unrecognized token so the CLI can report a clean usage error.
+    """
+    if not sources_arg or not sources_arg.strip():
+        return list(ALL_SOURCES)
+    out: list[str] = []
+    for tok in sources_arg.split(","):
+        tok = tok.strip().lower()
+        if not tok:
+            continue
+        if tok not in _SOURCE_ALIASES:
+            raise ValueError(
+                f"unknown harvest source: {tok!r} "
+                "(expected one of: git, git_mirror, git_ssh, github, plane)"
+            )
+        for name in _SOURCE_ALIASES[tok]:
+            if name not in out:
+                out.append(name)
+    return out
+
+
+def _build_harvest_argv(source: str, db_path: str, full: bool, machines: list[str]) -> list[str]:
+    """The argv to hand to `_SOURCE_MODULES[source].main(argv)` for one source.
+
+    NOTE: harvest_git_ssh.main() has NO --full flag (its harvest() has no full-rescan concept -
+    see worklog/harvest_git_ssh.py; unlike the other three harvesters it always just re-scans
+    since/until with no expensive per-item skip to bypass), so --full is deliberately NOT
+    forwarded to it even when `--full` was passed at the worklog CLI level - forwarding it
+    would make git_ssh's own argparse fail with "unrecognized arguments". --machines is only
+    meaningful for git_ssh (the SSH-scan harvester); the other three sources ignore it (there is
+    nothing machine-scoped about a GitHub/Plane/mirror fetch).
+    """
+    argv = [db_path]
+    if source == "git_ssh":
+        for m in machines:
+            argv += ["--machine", m]
+        return argv
+    if full:
+        argv.append("--full")
+    return argv
+
+
+# --------------------------------------------------------------------------- ASCII table
+
+def _cell(value) -> str:
+    """Render one value for table display. ASCII only; floats use %g (trims trailing zeros)
+    so golden-output tests get a stable, deterministic rendering byte-for-byte."""
+    if value is None:
+        return ""
+    if isinstance(value, float):
+        return f"{value:g}"
+    return str(value)
+
+
+def _table(rows: list[dict], columns: list[str]) -> str:
+    """Render `rows` (each a dict) as a plain fixed-width ASCII table over `columns`.
+
+    Header (uppercased column names) + a dashed rule + one line per row, columns separated by
+    two spaces. No box-drawing characters. Column width = max(len(header), len(every cell) in
+    that column). Always shows the header/rule even when `rows` is empty, so a caller wanting
+    an explicit "no rows" message prints that separately rather than getting a bare table.
+    """
+    str_rows = [{c: _cell(r.get(c)) for c in columns} for r in rows]
+    widths = {c: len(c) for c in columns}
+    for sr in str_rows:
+        for c in columns:
+            widths[c] = max(widths[c], len(sr[c]))
+    lines = ["  ".join(c.upper().ljust(widths[c]) for c in columns).rstrip()]
+    lines.append("  ".join("-" * widths[c] for c in columns).rstrip())
+    for sr in str_rows:
+        lines.append("  ".join(sr[c].ljust(widths[c]) for c in columns).rstrip())
+    return "\n".join(lines)
+
+
+# ------------------------------------------------------------------------ query commands
+
+# query.recent()'s window is anchored to the harvested data's own MAX(authored_date_local),
+# not wall-clock "now" (see worklog/query.py's recent() docstring) - a stalled harvest would
+# otherwise silently make week-old activity look "recent" with no signal to the user. This
+# stays a CLI-only warning on stderr (never stdout) so it cannot perturb the golden table/
+# JSON output, and does not change query.recent()'s locked return shape.
+_STALE_DAYS = 3
+
+
+def _warn_if_stale(conn, today: date | None = None) -> None:
+    max_date = conn.execute("SELECT MAX(authored_date_local) FROM commits").fetchone()[0]
+    if not max_date:
+        return
+    today = today or date.today()
+    age = (today - date.fromisoformat(max_date)).days
+    if age > _STALE_DAYS:
+        print(
+            f"warning: most recent harvested commit is {age} days old ({max_date}) - "
+            "`recent` windows relative to that date, not today; check the harvest is running",
+            file=sys.stderr,
+        )
+
+
+def cmd_recent(args: argparse.Namespace) -> int:
+    conn = dbmod.connect(args.db)
+    try:
+        _warn_if_stale(conn)
+        rows = query.recent(conn, days=args.days, author=args.author)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("(no active projects in window)")
+        return 0
+    flat = [
+        {
+            "project_slug": r["project_slug"],
+            "active_days": r["active_days"],
+            "commits": r["commits"],
+            "churn": r["churn"],
+            "open_tickets": r["open_tickets"],
+            "top_subjects": "; ".join(r["top_subjects"]),
+        }
+        for r in rows
+    ]
+    print(_table(flat, ["project_slug", "active_days", "commits", "churn", "open_tickets", "top_subjects"]))
+    return 0
+
+
+def cmd_project(args: argparse.Namespace) -> int:
+    conn = dbmod.connect(args.db)
+    try:
+        result = query.project(conn, args.slug, by=args.by, since=args.since, until=args.until)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    lines = [f"project: {result['project_slug']} (by={result['by']})", ""]
+    if result["buckets"]:
+        lines.append(_table(result["buckets"], ["bucket", "commits", "churn", "active_days", "hours"]))
+    else:
+        lines.append("(no activity in range)")
+    lines.append("")
+    lines.append("tickets:")
+    if result["tickets"]:
+        flat = [
+            {
+                "id": t["id"],
+                "identifier": t["identifier"],
+                "title": t["title"],
+                "state": t["state"],
+                "completed_utc": t["completed_utc"],
+            }
+            for t in result["tickets"]
+        ]
+        lines.append(_table(flat, ["id", "identifier", "title", "state", "completed_utc"]))
+    else:
+        lines.append("(no tickets)")
+    lines.append("")
+    lines.append("machines: " + (", ".join(result["machines"]) if result["machines"] else "(none)"))
+    print("\n".join(lines))
+    return 0
+
+
+def cmd_simultaneous(args: argparse.Namespace) -> int:
+    conn = dbmod.connect(args.db)
+    try:
+        result = query.simultaneous(conn, by=args.by, since=args.since, until=args.until)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    lines = [f"simultaneous (by={result['by']})", ""]
+    if result["buckets"]:
+        for b in result["buckets"]:
+            lines.append(f"bucket {b['bucket']} (total_commits={b['total_commits']})")
+            flat = [
+                {
+                    "project_slug": p["project_slug"],
+                    "commits": p["commits"],
+                    "churn": p["churn"],
+                    "active_days": p["active_days"],
+                    "share": round(p["share"], 3),
+                }
+                for p in b["projects"]
+            ]
+            lines.append(_table(flat, ["project_slug", "commits", "churn", "active_days", "share"]))
+            lines.append("")
+    else:
+        lines.append("(no buckets in range)")
+        lines.append("")
+    lines.append("cooccurrence:")
+    if result["cooccurrence"]:
+        lines.append(_table(result["cooccurrence"], ["project_a", "project_b", "shared_active_days"]))
+    else:
+        lines.append("(no overlapping projects)")
+    print("\n".join(lines))
+    return 0
+
+
+def cmd_hours(args: argparse.Namespace) -> int:
+    conn = dbmod.connect(args.db)
+    try:
+        rows = query.hours(conn, by=args.by, project=args.project)
+    finally:
+        conn.close()
+    if args.by == "month":
+        # v_hours LEFT JOINs the config-seeded factor table (worklog/migrations/0001), so a
+        # month with commits but no configured hours_factor.YYYY-MM silently carries
+        # factor=hours=None rather than erroring (Phase 3 audit follow-up). Surface it on
+        # stderr instead of leaving it silent; stdout (table/JSON) is unchanged.
+        missing = sorted({r["month"] for r in rows if r.get("factor") is None})
+        if missing:
+            print(
+                "warning: no hours_factor configured for month(s): " + ", ".join(missing) +
+                " - hours will show blank for them; add to worklog.toml [hours.factors] "
+                "and re-seed",
+                file=sys.stderr,
+            )
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("(no hours data)")
+        return 0
+    if args.by == "month":
+        cols = [
+            "month", "project_slug", "commits", "active_days", "month_active_days",
+            "factor", "month_hours", "blend", "hours",
+        ]
+    else:
+        cols = ["project_slug", "commits", "active_days", "hours"]
+    print(_table(rows, cols))
+    return 0
+
+
+def cmd_timeline(args: argparse.Namespace) -> int:
+    conn = dbmod.connect(args.db)
+    try:
+        rows = query.timeline(conn, since=args.since, until=args.until)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("(no timeline rows in range)")
+        return 0
+    print(_table(rows, ["project_slug", "bucket", "commits", "churn"]))
+    return 0
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    conn = dbmod.connect(args.db)
+    try:
+        result = query.search(conn, args.text)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    lines = ["commits:"]
+    if result["commits"]:
+        lines.append(_table(result["commits"], ["sha", "project_slug", "authored_date_local", "subject"]))
+    else:
+        lines.append("(no matching commits)")
+    lines.append("")
+    lines.append("tickets:")
+    if result["tickets"]:
+        flat = [
+            {"id": t["id"], "identifier": t["identifier"], "title": t["title"], "state": t["state"]}
+            for t in result["tickets"]
+        ]
+        lines.append(_table(flat, ["id", "identifier", "title", "state"]))
+    else:
+        lines.append("(no matching tickets)")
+    print("\n".join(lines))
+    return 0
+
+
+# ----------------------------------------------------------------------- harvest command
+
+def cmd_harvest(args: argparse.Namespace) -> int:
+    try:
+        sources = _resolve_sources(args.sources)
+    except ValueError as e:
+        print(f"error: {e}")
+        return 2
+    machines = [m.strip() for m in args.machines.split(",") if m.strip()] if args.machines else []
+
+    results: list[tuple[str, int]] = []
+    for name in sources:
+        argv = _build_harvest_argv(name, args.db, args.full, machines)
+        module = _SOURCE_MODULES[name]
+        rc = module.main(argv)
+        results.append((name, rc))
+
+    summary = "harvest: sources=" + ",".join(sources)
+    if machines:
+        summary += " machines=" + ",".join(machines)
+    if args.full:
+        summary += " full"
+    print(summary)
+    for name, rc in results:
+        print(f"  {name}: {'ok' if rc == 0 else f'FAILED (exit {rc})'}")
+    return 0 if all(rc == 0 for _, rc in results) else 1
+
+
+# ------------------------------------------------------------------------------- argparse
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="worklog", description="Throughline Worklog CLI (docs/WORKFLOW.md Section 7)."
+    )
+    ap.add_argument(
+        "--db", default=DEFAULT_DB,
+        help=f"path to the worklog SQLite db (default: {DEFAULT_DB} in the current directory)",
+    )
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    p_recent = sub.add_parser("recent", help="active projects in the last N days")
+    p_recent.add_argument("--days", type=int, default=14)
+    p_recent.add_argument("--author", default="dan")
+    p_recent.add_argument("--json", action="store_true")
+    p_recent.set_defaults(func=cmd_recent)
+
+    p_project = sub.add_parser("project", help="one project's full history")
+    p_project.add_argument("slug")
+    p_project.add_argument("--by", choices=["day", "week", "month"], default="week")
+    p_project.add_argument("--since", default=None)
+    p_project.add_argument("--until", default=None)
+    p_project.add_argument("--json", action="store_true")
+    p_project.set_defaults(func=cmd_project)
+
+    p_sim = sub.add_parser("simultaneous", help="per-bucket active projects + co-occurrence matrix")
+    p_sim.add_argument("--by", choices=["day", "week", "month"], default="week")
+    p_sim.add_argument("--since", default=None)
+    p_sim.add_argument("--until", default=None)
+    p_sim.add_argument("--json", action="store_true")
+    p_sim.set_defaults(func=cmd_simultaneous)
+
+    p_hours = sub.add_parser("hours", help="the hours model output")
+    p_hours.add_argument("--by", choices=["month", "project"], default="month")
+    p_hours.add_argument("--project", default=None)
+    p_hours.add_argument("--json", action="store_true")
+    p_hours.set_defaults(func=cmd_hours)
+
+    p_timeline = sub.add_parser("timeline", help="gantt rows: project x day intensity")
+    p_timeline.add_argument("--since", default=None)
+    p_timeline.add_argument("--until", default=None)
+    p_timeline.add_argument("--json", action="store_true")
+    p_timeline.set_defaults(func=cmd_timeline)
+
+    p_search = sub.add_parser("search", help="commits + tickets matching text")
+    p_search.add_argument("text")
+    p_search.add_argument("--json", action="store_true")
+    p_search.set_defaults(func=cmd_search)
+
+    p_harvest = sub.add_parser("harvest", help="run the configured harvesters")
+    p_harvest.add_argument("--full", action="store_true")
+    p_harvest.add_argument(
+        "--sources", default=None,
+        help="comma list: git, git_mirror, git_ssh, github, plane (default: all)",
+    )
+    p_harvest.add_argument(
+        "--machines", default=None,
+        help="comma list of machine names, passed through to git_ssh only",
+    )
+    p_harvest.set_defaults(func=cmd_harvest)
+
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
