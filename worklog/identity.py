@@ -55,20 +55,58 @@ def normalize_remote(url: str | None) -> str | None:
     return f"{host}/{path}"
 
 
-def repo_id_for(remote_url: str | None, root_commit: str | None) -> str | None:
+def _matches_shared_root(root_commit: str, shared_roots) -> bool:
+    """True if root_commit matches any configured shared-root prefix (abbrev or full sha)."""
+    r = root_commit.lower()
+    for s in shared_roots or ():
+        s = s.strip().lower()
+        if s and (r.startswith(s) or s.startswith(r)):
+            return True
+    return False
+
+
+def repo_id_for(remote_url: str | None, root_commit: str | None, *,
+                rel_path: str | None = None, shared_roots=()) -> str | None:
     """Repo identity: the normalized remote URL, else 'local:<root_commit>'.
 
     Remote-first so a repo cloned on several machines (and its unpushed commits) collapses
-    to ONE repo_id. The 'local:<root>' fallback is for repos with no remote. Ticket 1.4 adds
-    the Loomwork shared-root guard (distinct local-only repos that share root e2bd729f696b
-    must NOT collapse); until then this keys purely on the root.
+    to ONE repo_id; distinct remotes therefore NEVER collapse even if they share a root
+    commit. The 'local:<root>' fallback is for repos with no remote.
+
+    Loomwork guard (Section 4.2): the forked marketing sites share root e2bd729f696b. Repos
+    WITH remotes are already disambiguated (remote wins). For a LOCAL-only repo whose root is
+    a configured shared root, keying on root alone would wrongly collapse distinct repos, so
+    we disambiguate by the repo's short name -> 'local:<root>:<name>'. The name is the path
+    basename (machine-independent), so the same local repo still collapses across machines.
     """
     norm = normalize_remote(remote_url)
     if norm:
         return norm
     if root_commit:
+        if _matches_shared_root(root_commit, shared_roots):
+            name = canonical_name(None, fallback=rel_path) or "unknown"
+            return f"local:{root_commit}:{name}"
         return f"local:{root_commit}"
     return None
+
+
+def classify_author(email: str | None, name: str | None, *, primary_emails=(),
+                    collaborator_emails=(), exclude_authors=()) -> str:
+    """Classify a commit author: 'primary' (Dan), 'collaborator' (e.g. Alex), 'excluded'
+    (upstream-fork authors), or 'other'. Enforces Section 4.2: only 'primary' is credited to
+    Dan; the DB views additionally credit only authors seeded is_primary=1.
+    """
+    e = (email or "").strip().lower()
+    n = (name or "").strip().lower()
+    if e and e in {x.lower() for x in primary_emails}:
+        return "primary"
+    if e and e in {x.lower() for x in collaborator_emails}:
+        return "collaborator"
+    for token in exclude_authors:
+        t = token.strip().lower()
+        if t and (t == e or t == n or t in n or (e and t in e.split("@")[0])):
+            return "excluded"
+    return "other"
 
 
 def canonical_name(remote_url: str | None, fallback: str | None = None) -> str | None:

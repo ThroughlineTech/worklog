@@ -102,12 +102,22 @@ def _seed_machines(conn: sqlite3.Connection, cfg: dict) -> int:
 
 def _seed_config(conn: sqlite3.Connection, cfg: dict) -> int:
     hours = cfg.get("hours", {}) or {}
+    dedup = cfg.get("dedup", {}) or {}
     n = 0
     conn.execute(
         "INSERT OR REPLACE INTO config(key, value) VALUES ('local_tz', ?)",
         (configmod.local_tz(cfg),),
     )
     n += 1
+    # Loomwork shared-root collision guard (Section 4.2); may be a string or a list.
+    shared = dedup.get("shared_root_collision")
+    if shared:
+        if isinstance(shared, (list, tuple)):
+            shared = ",".join(str(s) for s in shared)
+        conn.execute(
+            "INSERT OR REPLACE INTO config(key, value) VALUES ('shared_root_collision', ?)",
+            (str(shared),))
+        n += 1
     for month, factor in (hours.get("factors", {}) or {}).items():
         conn.execute(
             "INSERT OR REPLACE INTO config(key, value) VALUES (?,?)",

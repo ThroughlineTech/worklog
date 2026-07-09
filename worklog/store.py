@@ -11,13 +11,18 @@ from . import identity
 from . import resolve
 
 
-def repo_meta(conn):
-    """(resolver, excludes, families) loaded from the seeded reference tables."""
-    resolver = [(p, s) for p, s in conn.execute(
-        "SELECT pattern, project_slug FROM repo_resolver")]
-    excludes = [r[0] for r in conn.execute("SELECT pattern FROM repo_exclude")]
-    families = dict(conn.execute("SELECT project_slug, family FROM projects"))
-    return resolver, excludes, families
+def repo_meta(conn) -> dict:
+    """Reference data the harvesters need to upsert a repo, loaded from seeded tables/config."""
+    shared = conn.execute(
+        "SELECT value FROM config WHERE key='shared_root_collision'").fetchone()
+    shared_roots = tuple(s.strip() for s in (shared[0].split(",") if shared else []) if s.strip())
+    return {
+        "resolver": [(p, s) for p, s in conn.execute(
+            "SELECT pattern, project_slug FROM repo_resolver")],
+        "excludes": [r[0] for r in conn.execute("SELECT pattern FROM repo_exclude")],
+        "families": dict(conn.execute("SELECT project_slug, family FROM projects")),
+        "shared_roots": shared_roots,
+    }
 
 
 def upsert_repo(conn, remote_url, root_commit=None, rel_path=None, github_full_name=None,
@@ -25,11 +30,14 @@ def upsert_repo(conn, remote_url, root_commit=None, rel_path=None, github_full_n
     """Insert/refresh a repos row and return its repo_id (remote-first, local:<root> fallback).
 
     rel_path (src-relative path on a dev machine) helps resolve/exclude LOCAL-only repos by
-    name even when they have no remote (e.g. survey-smoketest7). Enrichment columns are only
-    overwritten when a non-None value is supplied, so a later harvester never clobbers them.
+    name even when they have no remote (e.g. survey-smoketest7) and disambiguates the Loomwork
+    shared root. Enrichment columns are only overwritten when a non-None value is supplied, so
+    a later harvester never clobbers them.
     """
-    resolver, excludes, families = meta if meta is not None else repo_meta(conn)
-    repo_id = identity.repo_id_for(remote_url, root_commit)
+    meta = meta if meta is not None else repo_meta(conn)
+    resolver, excludes, families = meta["resolver"], meta["excludes"], meta["families"]
+    repo_id = identity.repo_id_for(remote_url, root_commit, rel_path=rel_path,
+                                   shared_roots=meta.get("shared_roots", ()))
     if repo_id is None:
         raise ValueError(f"cannot derive repo_id (no remote, no root): {remote_url!r}")
     name = identity.canonical_name(remote_url, fallback=rel_path)
