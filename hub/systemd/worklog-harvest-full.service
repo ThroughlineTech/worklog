@@ -1,0 +1,30 @@
+# worklog-harvest-full.service - Phase 5 / ticket 24 (5.1): the NIGHTLY full harvest.
+#
+# The heavy half of Phase 0's two-tiered cadence (see worklog-harvest.service's header): a full
+# all-source harvest - git_mirror + git_ssh (SSH-scans every configured dev machine) + plane +
+# github, with --full to force a complete rescan rather than the incremental high-water skip.
+# Offline machines fail fast and are skipped (git_ssh uses BatchMode + ConnectTimeout), so one
+# unreachable machine never hangs the nightly run. Like the hourly service this is a oneshot and
+# records a harvest_runs row on every run.
+#
+# EnvironmentFile is REQUIRED here (unlike the hourly mirror-only unit): git_ssh reads
+# WORKLOG_SSH_KEY from the PROCESS environment (worklog/harvest_git_ssh.py main()), not from the
+# .env file the way git_mirror/plane/github do. Loading /etc/worklog/.env puts WORKLOG_SSH_KEY
+# (a non-secret PATH like /root/.ssh/worklog_ed25519; the private key file itself stays 0600 on
+# disk) into the env so the nightly SSH scan can authenticate. The `-` tolerates a missing file.
+# The other .env vars loaded here are inert - plane/github/git_mirror read them from the file
+# directly, not from os.environ - so WORKLOG_SSH_KEY is the only one this unit actually consumes.
+# The .env must stay plain KEY=VALUE (docs/WORKFLOW.md Section 6) for systemd to parse it.
+[Unit]
+Description=Throughline Worklog nightly full harvest (git+ssh+plane+github, --full)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/worklog/app
+EnvironmentFile=-/etc/worklog/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/worklog/venv/bin/python -m worklog.cli --db /opt/worklog/worklog.db harvest --full
+Nice=10
+IOSchedulingClass=idle

@@ -1,0 +1,16 @@
+# worklog-harvest-full.timer - Phase 5 / ticket 24 (5.1): fire the nightly full harvest.
+#
+# 03:00 local time (the hub's timezone is set to host, see hub/provision-hub.sh's pct create),
+# a quiet hour. RandomizedDelaySec jitters the exact minute; Persistent=true catches up one
+# missed nightly run after downtime. Paired with worklog-harvest-full.service.
+[Unit]
+Description=Run the Worklog nightly full harvest
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+RandomizedDelaySec=300
+Persistent=true
+Unit=worklog-harvest-full.service
+
+[Install]
+WantedBy=timers.target

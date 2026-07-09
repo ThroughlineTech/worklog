@@ -1,0 +1,17 @@
+# worklog-harvest.timer - Phase 5 / ticket 24 (5.1): fire the hourly incremental harvest.
+#
+# OnCalendar=hourly is the top of every hour; RandomizedDelaySec spreads the actual start so a
+# reboot or a busy top-of-hour does not stampede. Persistent=true runs a missed occurrence once
+# after the hub comes back from downtime (so an offline stretch still gets one catch-up fetch
+# rather than silently skipping). Paired with worklog-harvest.service.
+[Unit]
+Description=Run the Worklog hourly incremental harvest (git_mirror fetch)
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=120
+Persistent=true
+Unit=worklog-harvest.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,42 @@
+# worklog-web.service - Phase 5 / ticket 24 (5.1): the always-on FastAPI/uvicorn web API.
+#
+# Replaces the TRANSIENT `systemd-run` unit (worklog-web-manual) that ticket 22 left behind
+# (does NOT survive a reboot) with a real, enabled, restart-on-failure service. cloudflared
+# (ticket 22) proxies worklog.example.com -> 127.0.0.1:8000, which is exactly what
+# this serves.
+#
+# Assumed hub layout (see hub/install-systemd.sh, which installs this file):
+#   /opt/worklog/app      repo checkout (contains the `worklog/` package) = WorkingDirectory
+#   /opt/worklog/venv     the venv from hub/provision-hub.sh (needs `pip install -r
+#                         requirements.txt` so fastapi+uvicorn are present; provision only
+#                         installed uvicorn)
+#   /opt/worklog/worklog.db  the SQLite dataset (WORKLOG_DB)
+#   /etc/worklog/.env     hub-only secrets, read directly by the app/harvesters (0600, root)
+#
+# --proxy-headers + --forwarded-allow-ips 127.0.0.1: cloudflared connects from localhost and
+# sets X-Forwarded-Proto: https; honoring it makes Starlette's request.url.scheme == "https",
+# which is what marks the session cookie Secure once behind the tunnel (see worklog/web.py's
+# "Cookie flags" judgment call). Plain `python -m worklog.web` would call uvicorn.run() without
+# these, so the uvicorn CLI is used here instead.
+[Unit]
+Description=Throughline Worklog web API (FastAPI/uvicorn)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/worklog/app
+# Load hub secrets so a web-triggered harvest (POST /api/harvest with sources=git_ssh or a full
+# run) has WORKLOG_SSH_KEY in the process env, which git_ssh reads from os.environ (not the .env
+# file). `-` tolerates a missing file. Listed before the explicit Environment= lines so those
+# win on any key collision (WORKLOG_DB is set here, never in .env).
+EnvironmentFile=-/etc/worklog/.env
+Environment=WORKLOG_DB=/opt/worklog/worklog.db
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/worklog/venv/bin/uvicorn worklog.web:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

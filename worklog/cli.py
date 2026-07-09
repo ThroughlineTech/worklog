@@ -41,6 +41,7 @@ from . import harvest_git_mirror
 from . import harvest_git_ssh
 from . import harvest_github
 from . import harvest_plane
+from . import harvest_run
 from . import query
 
 DEFAULT_DB = "worklog.db"
@@ -363,12 +364,30 @@ def cmd_harvest(args: argparse.Namespace) -> int:
         return 2
     machines = [m.strip() for m in args.machines.split(",") if m.strip()] if args.machines else []
 
+    # Record one harvest_runs row per invocation (ticket 24, 5.1): count commits before/after
+    # so commits_added reflects the union-by-SHA delta regardless of which sources ran. See
+    # worklog/harvest_run.py. The scheduled systemd harvest runs exactly this CLI path, which
+    # is what satisfies ticket 24's "harvest runs are recorded in harvest_runs" line.
+    before = harvest_run.count_commits(args.db)
+    started = harvest_run.utc_now()
+
     results: list[tuple[str, int]] = []
     for name in sources:
         argv = _build_harvest_argv(name, args.db, args.full, machines)
         module = _SOURCE_MODULES[name]
         rc = module.main(argv)
         results.append((name, rc))
+
+    harvest_run.record(
+        args.db,
+        sources=sources,
+        started_utc=started,
+        finished_utc=harvest_run.utc_now(),
+        commits_added=harvest_run.count_commits(args.db) - before,
+        results=results,
+        full=args.full,
+        machines=machines,
+    )
 
     summary = "harvest: sources=" + ",".join(sources)
     if machines:

@@ -493,7 +493,17 @@ Landed on branch `worklog-phase3-query-cli` (tickets 3.1-3.2), `python3 -m pytes
       needs to wait once this ticket is merged.
 
 ### Phase 5 - Ops + narration
-- [ ] systemd: `worklog-harvest.timer` (+ .service) and `worklog-web.service`.
+- [x] systemd: `worklog-harvest.timer` (+ .service) and `worklog-web.service` (ticket 24, 5.1).
+      DONE (authored + verified static; hub install is the human deploy step): unit files under
+      `hub/systemd/` - `worklog-web.service` (uvicorn `worklog.web:app` on 127.0.0.1:8000,
+      `--proxy-headers` for the Secure cookie, Restart=on-failure) and TWO harvest timer/service
+      pairs, because Phase 0's single-line cadence (hourly git_mirror fetch + nightly full
+      harvest) needs one service per command: `worklog-harvest.{service,timer}` (hourly
+      `--sources git_mirror`) and `worklog-harvest-full.{service,timer}` (nightly `--full`
+      all-source). `hub/install-systemd.sh` + `docs/DEPLOY-SYSTEMD.md` are the deploy runbook.
+      `harvest_runs` recording (the 4th AC) is code, done + tested: `worklog/harvest_run.py`
+      records one row per harvest invocation (commits_added = union-by-SHA delta), called from
+      both `cli.py`'s `cmd_harvest` and `web.py`'s `_run_harvest`.
 - [ ] Optional narration via api-router behind a toggle (data-first default).
 - [ ] Backups of `worklog.db`; simple retention/log rotation.
 

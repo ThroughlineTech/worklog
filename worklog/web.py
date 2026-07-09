@@ -145,6 +145,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from . import auth
 from . import cli
 from . import db as dbmod
+from . import harvest_run
 from . import query
 
 DEFAULT_DB = "worklog.db"
@@ -391,12 +392,29 @@ def _run_harvest(
     sources = cli._resolve_sources(sources_arg)
     machines = [m.strip() for m in machines_arg.split(",") if m.strip()] if machines_arg else []
 
+    # Record a harvest_runs row exactly as cli.py's cmd_harvest does (ticket 24, 5.1), so a
+    # web-triggered harvest is recorded identically to a scheduled/CLI one - see
+    # worklog/harvest_run.py.
+    before = harvest_run.count_commits(db_path)
+    started = harvest_run.utc_now()
+
     results = []
     for name in sources:
         argv = cli._build_harvest_argv(name, db_path, full, machines)
         module = cli._SOURCE_MODULES[name]
         rc = module.main(argv)
         results.append({"source": name, "rc": rc, "ok": rc == 0})
+
+    harvest_run.record(
+        db_path,
+        sources=sources,
+        started_utc=started,
+        finished_utc=harvest_run.utc_now(),
+        commits_added=harvest_run.count_commits(db_path) - before,
+        results=[(r["source"], r["rc"]) for r in results],
+        full=full,
+        machines=machines,
+    )
 
     return {
         "sources": sources,

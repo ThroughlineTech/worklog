@@ -1,0 +1,28 @@
+# worklog-harvest.service - Phase 5 / ticket 24 (5.1): the HOURLY incremental harvest.
+#
+# Phase 0's confirmed cadence (docs/WORKFLOW.md Section 9 "Phase 0 decisions") is two-tiered:
+#   hourly git_mirror fetch  +  nightly full SSH+Plane+GitHub harvest.
+# systemd needs one service per COMMAND (not just per time), so that single-line cadence maps
+# onto two timer+service pairs:
+#   worklog-harvest.{service,timer}       <- THIS pair: hourly, cheap `--sources git_mirror`
+#   worklog-harvest-full.{service,timer}  <- nightly, full all-source `--full` harvest
+#
+# Oneshot (not a long-running daemon): the timer starts it, it runs one harvest, exits. Every
+# run records a row in harvest_runs (worklog/harvest_run.py, via cli.py's `harvest` command),
+# which satisfies ticket 24's "harvest runs are recorded in harvest_runs" acceptance line.
+# This unit runs ONLY git_mirror, which reads GITHUB_TOKEN directly from /etc/worklog/.env via
+# its own parser, so no EnvironmentFile is needed here. (git_ssh, which instead reads
+# WORKLOG_SSH_KEY from the process env, only runs in the nightly worklog-harvest-full.service,
+# which does set EnvironmentFile - see that unit.)
+[Unit]
+Description=Throughline Worklog hourly incremental harvest (git_mirror fetch)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/worklog/app
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/worklog/venv/bin/python -m worklog.cli --db /opt/worklog/worklog.db harvest --sources git_mirror
+Nice=10
+IOSchedulingClass=idle
