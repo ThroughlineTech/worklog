@@ -19,18 +19,25 @@ def _http_404(url):
     return urllib.error.HTTPError(url, 404, "not found", {}, None)
 
 
+def _http_403(url):
+    return urllib.error.HTTPError(url, 403, "forbidden", {}, None)
+
+
 class FakePlane:
     """Fake Plane REST transport.
 
     served_segment selects which work-item path segment this instance serves ('issues' or
     'work-items'); the other 404s, so the harvester's endpoint fallback is exercised.
     activities_available=False makes the activity endpoint 404 (a token API that does not
-    expose issue history). Per-item activity fetches are counted to prove incremental skip.
+    expose issue history). forbidden_projects are the project ids whose work items 403 (the
+    token is not a member). Per-item activity fetches are counted to prove incremental skip.
     """
 
-    def __init__(self, served_segment="issues", activities_available=True):
+    def __init__(self, served_segment="issues", activities_available=True,
+                 forbidden_projects=()):
         self.served_segment = served_segment
         self.activities_available = activities_available
+        self.forbidden_projects = set(forbidden_projects)
         self.tokens = []
         self.work_item_projects = []
         self.activity_calls = {}
@@ -100,6 +107,8 @@ class FakePlane:
             return self._page(self.activities[item_id])
         if path.endswith(f"/{self.served_segment}/"):
             project_id = path.split("/")[-3]
+            if project_id in self.forbidden_projects:
+                raise _http_403(url)
             self.work_item_projects.append(project_id)
             assert qs["expand"] == ["assignees,state"]
             return self._page(self.items[project_id])
@@ -115,7 +124,7 @@ def test_plane_harvest_enumerates_projects_tickets_and_state_events(tmp_path):
     counts = hp.harvest(conn, cfg, "https://plane.example", "throughline", "token",
                         fetch_json=fake)
 
-    assert counts == {"projects": 2, "tickets": 2, "events": 1}
+    assert counts == {"projects": 2, "tickets": 2, "events": 1, "skipped_projects": 0}
     assert set(fake.work_item_projects) == {"p-lattice", "p-throughline"}
     assert set(fake.tokens) == {"token"}
 
@@ -158,7 +167,7 @@ def test_plane_harvest_falls_back_to_work_items_segment(tmp_path):
     counts = hp.harvest(conn, cfg, "https://plane.example", "throughline", "token",
                         fetch_json=fake)
 
-    assert counts == {"projects": 2, "tickets": 2, "events": 1}
+    assert counts == {"projects": 2, "tickets": 2, "events": 1, "skipped_projects": 0}
     assert set(fake.work_item_projects) == {"p-lattice", "p-throughline"}
 
 
@@ -190,3 +199,18 @@ def test_plane_incremental_skips_activities_for_unchanged_tickets(tmp_path):
                fetch_json=fake, full=True)
     assert fake.activity_calls["i-1"] == 2
     assert conn.execute("SELECT COUNT(*) FROM plane_events").fetchone()[0] == 1
+
+
+def test_plane_harvest_skips_forbidden_projects(tmp_path):
+    """A project the token is not a member of (work-items 403) is skipped, not fatal."""
+    conn, cfg = _db(tmp_path)
+    fake = FakePlane(forbidden_projects={"p-lattice"})
+
+    counts = hp.harvest(conn, cfg, "https://plane.example", "throughline", "token",
+                        fetch_json=fake)
+
+    assert counts["skipped_projects"] == 1
+    assert counts["tickets"] == 1  # only p-throughline's accessible ticket
+    assert fake.work_item_projects == ["p-throughline"]
+    idents = [r[0] for r in conn.execute("SELECT identifier FROM plane_tickets")]
+    assert idents == ["THR-8"]

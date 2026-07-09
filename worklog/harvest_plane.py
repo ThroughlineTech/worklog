@@ -33,11 +33,11 @@ USER_AGENT = "worklog-harvester/1.0"
 # whichever the live instance actually serves, so the harvester works on either version
 # instead of guessing (the endpoint choice is NOT catchable by a mocked-transport test).
 WORK_ITEM_SEGMENTS = ("issues", "work-items")
-# Cloudflare intermittently 403s (and can 429) under a burst of thousands of requests
-# (the per-ticket activities N+1). Retry transient statuses with backoff so one blip does
-# not abort a whole harvest. A wrong-endpoint 404 is NOT retried - it drives the segment
-# fallback in list_work_items/list_activities.
-RETRY_STATUSES = frozenset({403, 429, 500, 502, 503, 504})
+# Retry only genuinely transient statuses with backoff. 403 is NOT retried: on this Plane a
+# 403 means the token is not a member of that project (verified live - 10 of 32 projects),
+# which is permanent, so list_work_items/list_activities SKIP a 403 project rather than retry
+# or crash. A wrong-endpoint 404 is likewise not retried - it drives segment fallback.
+RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 RETRY_ATTEMPTS = 5
 
 
@@ -116,12 +116,13 @@ def list_projects(base_url: str, workspace_slug: str, token: str, fetch_json=Non
 
 
 def list_work_items(base_url: str, workspace_slug: str, project_id: str, token: str,
-                    fetch_json=None, segment_cache: dict | None = None) -> list[dict]:
-    """Return every work item for one project, tolerating either API segment name.
+                    fetch_json=None, segment_cache: dict | None = None) -> list[dict] | None:
+    """Return every work item for one project, or None if the token cannot read it.
 
     Tries /issues/ then /work-items/ (or just the cached winner); a 404 falls through to the
-    next candidate. Records the segment that worked in segment_cache so later projects skip
-    the probe.
+    next candidate. A 403 means the token is not a member of this project - return None so the
+    caller skips it (10 of 32 workspace projects are private to the token). Records the segment
+    that worked in segment_cache so later projects skip the probe.
     """
     fetch_json = fetch_json or _default_fetch_json
     for seg in _work_item_segments(segment_cache):
@@ -132,6 +133,8 @@ def list_work_items(base_url: str, workspace_slug: str, project_id: str, token: 
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 continue
+            if e.code == 403:
+                return None
             raise
         if segment_cache is not None:
             segment_cache["segment"] = seg
@@ -143,8 +146,9 @@ def list_activities(base_url: str, workspace_slug: str, project_id: str, work_it
                     token: str, fetch_json=None, segment_cache: dict | None = None) -> list[dict]:
     """Return every activity record for one work item, or [] if the endpoint is unavailable.
 
-    The activity/history endpoint is not exposed by every self-hosted Plane's token API; a 404
-    there must NOT crash the harvest - it just means no state events for this instance.
+    The activity/history endpoint is not exposed by every self-hosted Plane's token API (404)
+    and a work item may be in a project the token cannot read (403); neither must crash the
+    harvest - both just mean no state events for this item.
     """
     fetch_json = fetch_json or _default_fetch_json
     for seg in _work_item_segments(segment_cache):
@@ -153,7 +157,7 @@ def list_activities(base_url: str, workspace_slug: str, project_id: str, work_it
         try:
             return list(_iter_cursor(base_url, path, token, fetch_json))
         except urllib.error.HTTPError as e:
-            if e.code == 404:
+            if e.code in (403, 404):
                 continue
             raise
     return []
@@ -216,16 +220,20 @@ def harvest(conn, cfg: dict, base_url: str, workspace_slug: str, token: str,
     run_utc = run_utc or dbmod._utc_now()
     segment_cache: dict = {}
     projects = list_projects(base_url, workspace_slug, token, fetch_json)
-    counts = {"projects": len(projects), "tickets": 0, "events": 0}
+    counts = {"projects": len(projects), "tickets": 0, "events": 0, "skipped_projects": 0}
     for project in projects:
         project_id = str(project.get("id") or project.get("pk") or "")
         if not project_id:
             continue
+        items = list_work_items(base_url, workspace_slug, project_id, token, fetch_json,
+                                segment_cache)
+        if items is None:  # token has no access to this project (403) - skip it
+            counts["skipped_projects"] += 1
+            continue
         slug = project_slug_for(conn, cfg, project)
         hw = None if full else get_highwater(conn, project_id)
         max_updated = hw
-        for item in list_work_items(base_url, workspace_slug, project_id, token, fetch_json,
-                                    segment_cache):
+        for item in items:
             item_updated = _ts(item.get("updated_at") or item.get("updated_utc"))
             changed = full or hw is None or item_updated is None or item_updated > hw
             with conn:
