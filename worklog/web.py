@@ -121,6 +121,12 @@ Judgment calls (documented once here, not repeated per route):
       documented default password with no separate seed step to remember to run - belt-and-
       suspenders idempotent seeding, consistent with this schema's existing `IF NOT EXISTS`
       idempotency ethos (worklog/migrations/0001_initial.sql's comment).
+    - **Login rate limiting.** `api_login` below locks out a caller IP for a while after
+      repeated wrong-password attempts (`auth.is_login_locked_out` / `record_login_failure` /
+      `clear_login_failures`) - see worklog/auth.py's module docstring for the full judgment
+      call. Called out here too because it is the one place this module's auth handling does
+      more than "check a cookie": the documented default password plus internet exposure make
+      an unthrottled login endpoint a real brute-force target, not just a theoretical one.
 """
 
 from __future__ import annotations
@@ -256,11 +262,20 @@ def api_login(
     """Verify the single admin password and start a session. Returns a generic 401 on a wrong
     password rather than any detail about the stored hash/salt - there is only one account, so
     this is not about username enumeration, it is about never echoing hash material back to a
-    client. See the module docstring's "Auth" bullet for the CSRF-scope judgment call."""
+    client. See the module docstring's "Auth" bullet for the CSRF-scope judgment call, and its
+    "Login rate limiting" bullet for the 429 path below."""
+    client_key = request.client.host if request.client else "unknown"
+    if auth.is_login_locked_out(client_key):
+        raise HTTPException(
+            status_code=429,
+            detail="too many failed login attempts, try again later",
+        )
     auth.ensure_default_admin(conn)
     stored = auth.get_password_hash(conn)
     if not stored or not auth.verify_password(body.password, stored):
+        auth.record_login_failure(client_key)
         raise HTTPException(status_code=401, detail="invalid password")
+    auth.clear_login_failures(client_key)
     token = auth.create_session(conn)
     _set_session_cookie(response, request, token)
     return {"ok": True}

@@ -162,3 +162,52 @@ def test_delete_other_sessions_with_no_keep_token_drops_everything(tmp_path):
 
     assert not auth.validate_session(conn, a)
     assert not auth.validate_session(conn, b)
+
+
+# ---------------------------------------------------------------------- login rate limiting
+
+
+def test_is_login_locked_out_false_with_no_recorded_failures():
+    auth.reset_login_attempts()
+    assert not auth.is_login_locked_out("1.2.3.4")
+
+
+def test_lockout_triggers_at_the_limit_not_before():
+    auth.reset_login_attempts()
+    for _ in range(auth.LOGIN_ATTEMPT_LIMIT - 1):
+        auth.record_login_failure("1.2.3.4")
+    assert not auth.is_login_locked_out("1.2.3.4")
+
+    auth.record_login_failure("1.2.3.4")
+    assert auth.is_login_locked_out("1.2.3.4")
+
+
+def test_lockout_is_scoped_per_client_key():
+    auth.reset_login_attempts()
+    for _ in range(auth.LOGIN_ATTEMPT_LIMIT):
+        auth.record_login_failure("1.2.3.4")
+
+    assert auth.is_login_locked_out("1.2.3.4")
+    assert not auth.is_login_locked_out("5.6.7.8")  # a different caller is unaffected
+
+
+def test_clear_login_failures_lifts_the_lockout():
+    auth.reset_login_attempts()
+    for _ in range(auth.LOGIN_ATTEMPT_LIMIT):
+        auth.record_login_failure("1.2.3.4")
+    assert auth.is_login_locked_out("1.2.3.4")
+
+    auth.clear_login_failures("1.2.3.4")
+
+    assert not auth.is_login_locked_out("1.2.3.4")
+
+
+def test_old_failures_age_out_of_the_window():
+    """A failure recorded outside LOGIN_ATTEMPT_WINDOW must not count toward the limit."""
+    auth.reset_login_attempts()
+    from datetime import timedelta
+
+    stale = auth._utc_now() - auth.LOGIN_ATTEMPT_WINDOW - timedelta(seconds=1)
+    auth._login_failures["1.2.3.4"] = [stale] * auth.LOGIN_ATTEMPT_LIMIT
+
+    assert not auth.is_login_locked_out("1.2.3.4")

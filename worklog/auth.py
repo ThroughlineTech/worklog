@@ -29,6 +29,22 @@ readers of this module):
   Expired sessions are cleaned up lazily (deleted the moment `validate_session` notices the
   expiry) rather than via a background sweeper - a scheduled cleanup job is not worth the
   extra moving part for a single-operator tool with at most a handful of session rows ever.
+- **Login rate limiting**: the single admin credential is published to the internet via a
+  Cloudflare Tunnel and its default value (`w0rkl0gpassw0rd`) is documented in the ticket itself, so
+  PBKDF2's ~150-300ms/hash cost alone is not a sufficient brute-force deterrent for the window
+  between "tunnel goes live" and "operator changes the password". `is_login_locked_out` /
+  `record_login_failure` / `clear_login_failures` track failed `/api/login` attempts **per
+  caller IP**, in-process memory (a plain dict guarded by a lock), NOT DB-backed - deliberately
+  ephemeral, same cost/benefit judgment as session cleanup above: losing the counters on a
+  process restart just gifts an attacker a few more free guesses, which does not justify a
+  migration/table for what is fundamentally short-window bookkeeping. `LOGIN_ATTEMPT_LIMIT=5`
+  failures within `LOGIN_ATTEMPT_WINDOW=15 minutes` locks that IP out (HTTP 429) until the
+  window ages out; a successful login clears that IP's counter immediately. Per-IP (not
+  global) so one locked-out attacker cannot deny the real operator's own login. This relies on
+  `request.client.host` actually reflecting the real client IP rather than cloudflared's
+  loopback connection - true here because the hub's uvicorn keeps `proxy_headers`'s default-on
+  behavior with `forwarded_allow_ips` matching the tunnel's loopback peer (see worklog/web.py's
+  cookie-`Secure`-flag judgment call, which relies on the exact same default-config fact).
 """
 
 from __future__ import annotations
@@ -37,6 +53,7 @@ import hashlib
 import hmac
 import secrets
 import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
 
 DEFAULT_PASSWORD = "w0rkl0gpassw0rd"
@@ -48,6 +65,11 @@ _SALT_BYTES = 16
 SESSION_COOKIE_NAME = "worklog_session"
 SESSION_TTL = timedelta(days=14)
 _TOKEN_BYTES = 32
+
+LOGIN_ATTEMPT_LIMIT = 5
+LOGIN_ATTEMPT_WINDOW = timedelta(minutes=15)
+_login_failures: dict[str, list[datetime]] = {}
+_login_failures_lock = threading.Lock()
 
 
 def _utc_now() -> datetime:
@@ -176,3 +198,52 @@ def delete_other_sessions(conn: sqlite3.Connection, *, keep_token: str | None) -
             conn.execute("DELETE FROM sessions WHERE token != ?", (keep_token,))
         else:
             conn.execute("DELETE FROM sessions")
+
+
+# ------------------------------------------------------------------------- login rate limiting
+
+
+def _prune(attempts: list[datetime], now: datetime) -> list[datetime]:
+    cutoff = now - LOGIN_ATTEMPT_WINDOW
+    return [t for t in attempts if t > cutoff]
+
+
+def is_login_locked_out(client_key: str) -> bool:
+    """True iff `client_key` (the caller's IP) has LOGIN_ATTEMPT_LIMIT or more failed login
+    attempts within the last LOGIN_ATTEMPT_WINDOW. See module docstring's "Login rate limiting"
+    bullet for why this is in-memory/per-IP rather than DB-backed/global."""
+    now = _utc_now()
+    with _login_failures_lock:
+        attempts = _prune(_login_failures.get(client_key, []), now)
+        if attempts:
+            _login_failures[client_key] = attempts
+        else:
+            _login_failures.pop(client_key, None)
+        return len(attempts) >= LOGIN_ATTEMPT_LIMIT
+
+
+def record_login_failure(client_key: str) -> None:
+    """Record one failed login attempt for `client_key` (called on a wrong-password /api/login
+    only - never on a successful one, see clear_login_failures)."""
+    now = _utc_now()
+    with _login_failures_lock:
+        attempts = _prune(_login_failures.get(client_key, []), now)
+        attempts.append(now)
+        _login_failures[client_key] = attempts
+
+
+def clear_login_failures(client_key: str) -> None:
+    """Reset `client_key`'s failed-attempt counter - called on a successful login so a correct
+    password immediately lifts any partial lockout for that IP."""
+    with _login_failures_lock:
+        _login_failures.pop(client_key, None)
+
+
+def reset_login_attempts() -> None:
+    """Test-only hook: wipe ALL tracked failed-login state, every key at once. No production
+    caller uses this (real code only ever touches its own client_key via the three functions
+    above) - it exists solely so tests/test_web.py's shared TestClient identity (every
+    TestClient reports the same request.client host) does not leak failed-attempt counts across
+    otherwise-unrelated test cases; see that file's `_client()` helper."""
+    with _login_failures_lock:
+        _login_failures.clear()

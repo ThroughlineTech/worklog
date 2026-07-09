@@ -114,6 +114,7 @@ def _empty_migrated_db(path):
 
 def _client(db_path, monkeypatch):
     monkeypatch.setenv("WORKLOG_DB", str(db_path))
+    auth.reset_login_attempts()  # TestClient's fixed client identity is shared across tests
     return TestClient(web.app)
 
 
@@ -544,6 +545,57 @@ def test_login_wrong_password_is_401_and_no_cookie(tmp_path, monkeypatch):
     assert resp.status_code == 401
     assert resp.json() == {"detail": "invalid password"}
     assert auth.SESSION_COOKIE_NAME not in resp.cookies
+
+
+def test_login_locks_out_after_repeated_failures(tmp_path, monkeypatch):
+    """After auth.LOGIN_ATTEMPT_LIMIT wrong-password attempts, further attempts (even with the
+    CORRECT password) get 429, not 401/200 - see auth.py's "Login rate limiting" bullet."""
+    db_path = _empty_migrated_db(tmp_path / "auth.db")
+    client = _client(db_path, monkeypatch)
+
+    for _ in range(auth.LOGIN_ATTEMPT_LIMIT):
+        resp = client.post("/api/login", json={"password": "wrong"})
+        assert resp.status_code == 401
+
+    locked_resp = client.post("/api/login", json={"password": "wrong"})
+    assert locked_resp.status_code == 429
+
+    still_locked = client.post("/api/login", json={"password": auth.DEFAULT_PASSWORD})
+    assert still_locked.status_code == 429
+    assert auth.SESSION_COOKIE_NAME not in still_locked.cookies
+
+
+def test_login_lockout_is_scoped_to_the_failing_client_not_global(tmp_path, monkeypatch):
+    """A locked-out caller must not deny login to a DIFFERENT caller IP - see auth.py's
+    per-`client_key` (not global) design."""
+    db_path = _empty_migrated_db(tmp_path / "auth.db")
+    client = _client(db_path, monkeypatch)
+    for _ in range(auth.LOGIN_ATTEMPT_LIMIT):
+        client.post("/api/login", json={"password": "wrong"})
+    assert client.post("/api/login", json={"password": "wrong"}).status_code == 429
+
+    # directly exercise auth.py's own scoping (HTTP-level: TestClient always reports the same
+    # fixed client host, so this is verified at the auth.py unit level in tests/test_auth.py;
+    # here we just confirm clear_login_failures resets the SAME key's lockout).
+    auth.clear_login_failures("testclient")
+    resp = client.post("/api/login", json={"password": auth.DEFAULT_PASSWORD})
+    assert resp.status_code == 200
+
+
+def test_successful_login_clears_prior_failed_attempts(tmp_path, monkeypatch):
+    db_path = _empty_migrated_db(tmp_path / "auth.db")
+    client = _client(db_path, monkeypatch)
+
+    for _ in range(auth.LOGIN_ATTEMPT_LIMIT - 1):
+        assert client.post("/api/login", json={"password": "wrong"}).status_code == 401
+
+    ok = client.post("/api/login", json={"password": auth.DEFAULT_PASSWORD})
+    assert ok.status_code == 200
+
+    # the successful login above must have cleared the counter, so one more wrong guess
+    # afterwards is a plain 401, not an immediate 429
+    resp = client.post("/api/login", json={"password": "wrong"})
+    assert resp.status_code == 401
 
 
 def test_default_password_seeded_on_fresh_db(tmp_path, monkeypatch):
