@@ -431,16 +431,45 @@ Landed on branch `worklog-phase3-query-cli` (tickets 3.1-3.2), `python3 -m pytes
       (`hours`).
 
 ### Phase 4 - Web API + UI
-- [ ] FastAPI app exposing the query endpoints (+ POST /api/harvest).
-- [ ] Static SPA: dashboard, timeline/Gantt, spotlight, simultaneity, query bar (dataviz skill; light/dark).
-- [ ] Serve over Tailscale/Cloudflare Tunnel.
-      ARTIFACTS PREPARED, NOT YET EXECUTED (ticket 22): `hub/setup-cloudflare-tunnel.sh` (hub
-      setup script), `hub/cloudflared-config.yml` (routing config template), and
-      `docs/DEPLOY-TUNNEL.md` (copyable runbook) are ready for Dan to run by hand on
-      hub - this is human-assisted infra work, not agent-executed. NOT run against the
-      real hub yet. `docs/DEPLOY-TUNNEL.md` (untouched by ticket 27, per that ticket's scope)
-      still flags the sequencing gap it was written against - see the ticket 27 note directly
-      below: that gap is now closed on this branch, so the runbook can proceed once merged.
+- [x] FastAPI app exposing the query endpoints (+ POST /api/harvest) (ticket 20, Phase 4.1).
+      DONE: `worklog/web.py` - every Section 7 GET endpoint plus `POST /api/harvest` calls the
+      Phase 3 query core directly (no reimplemented SQL/logic); `ValueError` (bad bucket unit,
+      unknown harvest source) maps to HTTP 400; harvest dispatch reuses `cli.py`'s own
+      `_resolve_sources`/`_build_harvest_argv`/`_SOURCE_MODULES`. Runs under uvicorn
+      (`python -m worklog.web` or `uvicorn worklog.web:app`). `requirements.txt` gained
+      `fastapi==0.115.6`/`uvicorn==0.34.0`. `tests/test_web.py` added.
+- [x] Static SPA: dashboard, timeline/Gantt, spotlight, simultaneity, query bar (dataviz skill;
+      light/dark) (ticket 21, Phase 4.2).
+      DONE: `worklog/static/` - build-free vanilla-JS SPA (native ES modules, no build step),
+      all 5 Section 7 pages wired to the ticket 20 API. Timeline/Gantt re-buckets the API's
+      day-granularity rows into day/week/month client-side and zoom-in click-to-spotlight both
+      work; Simultaneity mirrors the API's upper-triangular `cooccurrence` list into a full
+      symmetric heatmap grid; Query bar's date-range filter is applied client-side (`search()`
+      has no server-side range param). Charts follow the dataviz skill's validated palette and
+      mark specs (table-view twin on every chart); theme is `prefers-color-scheme` plus a
+      manual toggle persisted to `localStorage`. `worklog/web.py` gained a `StaticFiles` mount;
+      a real concurrent-request bug found via live browser testing (`sqlite3.ProgrammingError`
+      across FastAPI's worker threads) was fixed via `check_same_thread=False` on the
+      per-request connection (`worklog/db.py`). `tests/test_web.py` grew regression tests for
+      both the static mount and the concurrency fix.
+- [x] Serve over Tailscale/Cloudflare Tunnel (ticket 22, Phase 4.3).
+      DONE - executed for real against hub (2026-07-09): `hub/setup-cloudflare-tunnel.sh`
+      installed cloudflared, created tunnel `worklog` (id `<tunnel-id>`),
+      added the `worklog.example.com` DNS route, and installed cloudflared as a
+      persistent systemd service (`systemctl enable --now cloudflared`, survives reboot). Found
+      and fixed two real bugs in the script's tunnel-detection idempotency check during the live
+      run: (1) cloudflared's own update-check helper can print non-JSON text to stdout ahead of
+      `tunnel list -o json`'s output on a host missing a Python module it imports, breaking a
+      naive `json.load`; (2) an UNDELETED tunnel's `deleted_at` is the Go zero-value timestamp
+      `"0001-01-01T00:00:00Z"`, a truthy non-empty string, not JSON `null` - the original
+      Python-truthiness check misread every tunnel as deleted. Verified live: the public URL
+      correctly 502'd with no app running behind it (fails safe, no data exposure), then after
+      starting the app returned the login redirect and a 401 on unauthenticated `/api/*` - see
+      the ticket 27 entry below, already landed by this point so there was no auth-gap window.
+      NOTE: the worklog web app itself is currently running as a TRANSIENT `systemd-run` unit
+      (`worklog-web-manual`, does NOT survive a reboot) against a freshly migrated but
+      UNHARVESTED `/opt/worklog/worklog.db` (reference data seeded, zero commits/tickets/PRs) -
+      a real `worklog-web.service` and an actual harvest run are still Phase 5 / ticket 24.
 - [x] Web auth: login + admin panel to change the password (ticket 27, Phase 4.4).
       DONE (this branch): `worklog/auth.py` (stdlib `hashlib.pbkdf2_hmac` password hashing,
       self-describing `pbkdf2_sha256$iterations$salt$hash` storage, DB-backed sessions);
