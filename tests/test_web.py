@@ -12,8 +12,10 @@ is wired to the fixture db via the WORKLOG_DB env var web.py's `_db_path()` read
 worklog/web.py's module docstring for why the web app is configured that way rather than argv).
 """
 
+import asyncio
 import json
 
+import httpx
 from fastapi.testclient import TestClient
 
 from worklog import cli
@@ -401,3 +403,58 @@ def test_api_harvest_json_matches_expected_shape(tmp_path, monkeypatch):
         "results": [{"source": "plane", "rc": 0, "ok": True}],
         "ok": True,
     }
+
+
+# ------------------------------------------------------------ static mount + connection sharing
+
+
+def test_static_mount_does_not_shadow_api_routes(tmp_path, monkeypatch):
+    """app.mount("/", StaticFiles(..., html=True)) is registered AFTER every /api/* route
+    (worklog/web.py's module docstring: "single additive app.mount(...) call at the bottom of
+    this module, after every /api/* route"). Hitting an /api/* route, the SPA shell, and a
+    static asset in the same TestClient session guards that ordering: StaticFiles(html=True)
+    would otherwise happily intercept /api/* paths (404, or worse, silently serve index.html)
+    if it were ever mounted first or broadened."""
+    db_path = _fixture_db(tmp_path)
+    client = _client(db_path, monkeypatch)
+
+    api_resp = client.get("/api/recent", params={"days": 14})
+    assert api_resp.status_code == 200
+    assert api_resp.headers["content-type"].startswith("application/json")
+
+    root_resp = client.get("/")
+    assert root_resp.status_code == 200
+    assert "text/html" in root_resp.headers["content-type"]
+
+    asset_resp = client.get("/js/charts.js")
+    assert asset_resp.status_code == 200
+    assert "javascript" in asset_resp.headers["content-type"]
+
+
+def test_get_conn_survives_concurrent_requests(tmp_path, monkeypatch):
+    """Regression test for the check_same_thread=False fix (worklog/db.py's connect() docstring,
+    worklog/web.py's get_conn() docstring). A sync-def route's dependency setup, route body, and
+    yield-teardown are dispatched by FastAPI/anyio as separate run_in_threadpool calls that are
+    not guaranteed to land on the same OS thread. With sqlite3's default check_same_thread=True,
+    a burst of genuinely concurrent requests intermittently 500s with sqlite3.ProgrammingError on
+    conn.close() ("created in thread X, this is thread Y") - verified by hand: temporarily
+    reverting get_conn() to drop check_same_thread=False and re-running this test reliably
+    reproduces that exact exception within the 40-request burst below. Uses httpx's ASGI
+    transport + asyncio.gather directly (not TestClient, which serializes requests) so the
+    concurrency is real, not simulated."""
+    db_path = _fixture_db(tmp_path)
+    monkeypatch.setenv("WORKLOG_DB", str(db_path))
+
+    async def _run():
+        transport = httpx.ASGITransport(app=web.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+
+            async def hit():
+                resp = await client.get("/api/recent", params={"days": 14})
+                return resp.status_code
+
+            return await asyncio.gather(*[hit() for _ in range(40)])
+
+    statuses = asyncio.run(_run())
+
+    assert statuses == [200] * 40

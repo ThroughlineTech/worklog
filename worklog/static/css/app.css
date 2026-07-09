@@ -1,0 +1,495 @@
+/* Worklog SPA chrome + component styles. Build-free vanilla CSS (no preprocessor, no build
+ * step) per AGENTS.md's locked frontend decision. Layered on top of tokens.css's custom
+ * properties so every color reference here is a role, never a raw hex. */
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--page-plane);
+  color: var(--text-primary);
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 15px;
+  line-height: 1.45;
+}
+
+a { color: var(--series-1); }
+a:visited { color: var(--series-1); }
+
+/* ---------------------------------------------------------------------- app shell */
+
+.app-header {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  padding: 12px 24px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-1);
+  position: sticky;
+  top: 0;
+  z-index: 20;
+}
+
+.app-title {
+  font-weight: 600;
+  font-size: 16px;
+  margin: 0;
+  white-space: nowrap;
+}
+
+.app-nav {
+  display: flex;
+  gap: 4px;
+  flex: 1;
+  flex-wrap: wrap;
+}
+
+.app-nav a {
+  text-decoration: none;
+  color: var(--text-secondary);
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.app-nav a:hover { background: var(--hover-wash); color: var(--text-primary); }
+.app-nav a.active { background: var(--hover-wash); color: var(--series-1); }
+
+.theme-toggle {
+  display: flex;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.theme-toggle button {
+  border: none;
+  background: var(--surface-1);
+  color: var(--text-secondary);
+  padding: 5px 9px;
+  font-size: 12px;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.theme-toggle button.active {
+  background: var(--series-1);
+  color: #fff;
+}
+
+.app-main {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 20px 24px 64px;
+}
+
+.page-title {
+  font-size: 20px;
+  font-weight: 600;
+  margin: 4px 0 4px;
+}
+
+.page-sub {
+  color: var(--text-secondary);
+  font-size: 13px;
+  margin: 0 0 18px;
+}
+
+/* ---------------------------------------------------------------------- filter row */
+/* One row, above the content it scopes - see dataviz interaction.md. */
+
+.filter-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  margin-bottom: 18px;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.filter-row label {
+  font-size: 12px;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.filter-row select,
+.filter-row input[type="text"],
+.filter-row input[type="date"],
+.filter-row input[type="number"] {
+  font-family: inherit;
+  font-size: 13px;
+  padding: 5px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--page-plane);
+  color: var(--text-primary);
+}
+
+.filter-row .preset-group {
+  display: flex;
+  gap: 2px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.filter-row .preset-group button {
+  font-family: inherit;
+  font-size: 12px;
+  border: none;
+  background: var(--surface-1);
+  color: var(--text-secondary);
+  padding: 5px 9px;
+  cursor: pointer;
+}
+
+.filter-row .preset-group button.active {
+  background: var(--series-1);
+  color: #fff;
+}
+
+.filter-row .spacer { flex: 1; }
+
+.filter-status {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* ---------------------------------------------------------------------- cards / grid */
+
+.card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 14px;
+}
+
+.stat-card {
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 16px;
+}
+
+.stat-card h3 {
+  margin: 0 0 2px;
+  font-size: 15px;
+}
+
+.stat-card h3 a { color: var(--text-primary); text-decoration: none; }
+.stat-card h3 a:hover { color: var(--series-1); }
+
+.stat-row {
+  display: flex;
+  gap: 16px;
+  margin: 10px 0 8px;
+}
+
+.stat-figure { display: flex; flex-direction: column; }
+
+.stat-figure .value {
+  font-size: 22px;
+  font-weight: 600;
+  font-variant-numeric: proportional-nums;
+}
+
+.stat-figure .label {
+  font-size: 11px;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+}
+
+.subject-list {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.subject-list li {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 0;
+}
+
+.badge {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--hover-wash);
+  color: var(--text-secondary);
+}
+
+.badge.open-tickets { color: var(--status-warning); }
+
+/* ---------------------------------------------------------------------- chart card */
+
+.chart-card {
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 16px 10px;
+  margin: 0 0 16px;
+}
+
+.chart-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+}
+
+.chart-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.chart-head .chart-caption {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-right: auto;
+  margin-left: 10px;
+}
+
+.table-toggle {
+  font-family: inherit;
+  font-size: 11px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: 5px;
+  padding: 3px 8px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.table-toggle:hover { background: var(--hover-wash); }
+
+.chart-body { width: 100%; overflow-x: auto; }
+.chart-body svg { display: block; overflow: visible; }
+.chart-table-wrap { width: 100%; overflow-x: auto; padding-top: 2px; }
+
+.chart-empty {
+  color: var(--text-muted);
+  font-size: 13px;
+  padding: 30px 0;
+  text-align: center;
+}
+
+/* ---------------------------------------------------------------------- legend */
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin: 6px 0 10px;
+}
+
+.legend .swatch {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.legend .dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+  flex: none;
+}
+
+/* ---------------------------------------------------------------------- data tables */
+
+table.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+table.data-table th {
+  text-align: left;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--gridline);
+  padding: 6px 8px;
+  font-weight: 600;
+}
+
+table.data-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--gridline);
+  color: var(--text-primary);
+  vertical-align: top;
+}
+
+table.data-table td.num,
+table.data-table th.num {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+table.data-table tbody tr:hover { background: var(--hover-wash); }
+
+/* ---------------------------------------------------------------------- tooltip */
+
+#viz-tooltip {
+  position: fixed;
+  pointer-events: none;
+  z-index: 1000;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 9px;
+  font-size: 12px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+  max-width: 260px;
+  opacity: 0;
+  transition: opacity 80ms ease;
+  transform: translate(-9999px, -9999px);
+}
+
+#viz-tooltip.visible { opacity: 1; }
+#viz-tooltip .tt-value { font-weight: 600; color: var(--text-primary); display: block; }
+#viz-tooltip .tt-row { display: flex; gap: 6px; align-items: baseline; padding: 1px 0; }
+#viz-tooltip .tt-key { width: 8px; height: 2px; border-radius: 1px; flex: none; margin-top: 6px; }
+#viz-tooltip .tt-label { color: var(--text-secondary); }
+
+/* ---------------------------------------------------------------------- misc */
+
+.empty-state {
+  color: var(--text-muted);
+  font-size: 13px;
+  text-align: center;
+  padding: 40px 0;
+}
+
+.loading-note {
+  color: var(--text-muted);
+  font-size: 12px;
+  margin: 4px 0 12px;
+}
+
+.error-note {
+  color: var(--status-critical);
+  font-size: 13px;
+  padding: 10px 12px;
+  border: 1px solid var(--status-critical);
+  border-radius: 8px;
+  margin-bottom: 14px;
+}
+
+.hint {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.two-col {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+
+@media (max-width: 760px) {
+  .two-col { grid-template-columns: 1fr; }
+  .app-header { flex-wrap: wrap; }
+}
+
+.section-heading {
+  font-size: 13px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+  color: var(--text-muted);
+  margin: 22px 0 8px;
+}
+
+.machine-badges, .ticket-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* ---------------------------------------------------------------------- heatmap grid */
+
+.heatmap-grid {
+  display: grid;
+  gap: 2px; /* 2px surface gap between touching cells */
+  align-items: stretch;
+}
+
+.heatmap-colhead,
+.heatmap-rowhead {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  padding: 2px 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.heatmap-colhead {
+  justify-content: center;
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  height: 76px;
+  align-items: flex-end;
+  justify-content: flex-start;
+  padding-bottom: 4px;
+}
+
+.heatmap-rowhead { justify-content: flex-end; text-align: right; }
+
+.heatmap-colhead.clickable,
+.heatmap-rowhead.clickable { cursor: pointer; }
+.heatmap-colhead.clickable:hover,
+.heatmap-rowhead.clickable:hover { color: var(--series-1); }
+
+.heatmap-cell {
+  min-height: 26px;
+  border-radius: 3px;
+  background: var(--gridline);
+}
+
+.heatmap-cell-na {
+  background: repeating-linear-gradient(
+    135deg,
+    var(--page-plane),
+    var(--page-plane) 3px,
+    var(--gridline) 3px,
+    var(--gridline) 4px
+  );
+}
+
+.heatmap-cell:hover,
+.heatmap-cell:focus {
+  outline: 2px solid var(--text-primary);
+  outline-offset: -2px;
+}
+
+.heatmap-cell-diag {
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.scale-legend { align-items: center; }
+

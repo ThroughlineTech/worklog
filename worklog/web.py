@@ -60,9 +60,16 @@ Judgment calls (documented once here, not repeated per route):
   are plain `def` (not `async def`), so FastAPI runs each one in a worker thread automatically;
   a slow harvest blocks only its own request/thread, not the whole ASGI event loop, so other
   query endpoints keep responding while a harvest is in flight.
-- **No auth, no CORS, no static file serving.** Deliberately out of scope: ticket 27 (Phase 4.4)
-  owns login/admin, ticket 21 (Phase 4.2) owns the SPA and whatever static/CORS wiring it needs.
-  This module is exactly the JSON API surface.
+- **No auth, no CORS.** Deliberately out of scope: ticket 27 (Phase 4.4) owns login/admin. This
+  module remains exactly the JSON API surface plus (ticket 21, Phase 4.2, added below) the
+  static-file mount that serves the build-free vanilla-JS SPA living in worklog/static/ - a
+  single additive `app.mount(...)` call at the bottom of this module, after every /api/* route
+  is registered above it. Starlette's router matches routes in registration order, so the
+  exact-path /api/* routes are always checked before the catch-all "/" mount even though the
+  mount's prefix ("/") is technically a prefix of every path; nothing about the routes above
+  changed to accommodate this. The SPA itself does its own client-side hash routing
+  (#/dashboard, #/project/<slug>, ...), so no server-side SPA-fallback route is needed here -
+  StaticFiles(html=True) serving index.html at "/" is sufficient.
 """
 
 from __future__ import annotations
@@ -70,15 +77,18 @@ from __future__ import annotations
 import argparse
 import os
 import sqlite3
+from pathlib import Path
 
 from fastapi import Depends, FastAPI
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from . import cli
 from . import db as dbmod
 from . import query
 
 DEFAULT_DB = "worklog.db"
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 app = FastAPI(
     title="Throughline Worklog API",
@@ -95,8 +105,15 @@ def _db_path() -> str:
 
 
 def get_conn():
-    """FastAPI dependency: one connection per request, closed when the request is done."""
-    conn = dbmod.connect(_db_path())
+    """FastAPI dependency: one connection per request, closed when the request is done.
+
+    `check_same_thread=False`: a sync-def route's dependency setup, route body, and
+    dependency teardown are each dispatched by FastAPI/anyio as separate `run_in_threadpool`
+    calls, not guaranteed to land on the same worker thread - see worklog/db.py's connect()
+    docstring for the concurrent-request smoke test (ticket 21) that surfaced this as a real
+    intermittent 500 (sqlite3.ProgrammingError on conn.close()), not a hypothetical.
+    """
+    conn = dbmod.connect(_db_path(), check_same_thread=False)
     try:
         yield conn
     finally:
@@ -200,6 +217,15 @@ def _run_harvest(
 @app.post("/api/harvest")
 def api_harvest(full: bool = False, sources: str | None = None, machines: str | None = None):
     return _run_harvest(_db_path(), full=full, sources_arg=sources, machines_arg=machines)
+
+
+# --------------------------------------------------------------------------------- static SPA
+# ticket 21 (Phase 4.2): the build-free vanilla-JS SPA (worklog/static/index.html + css/ + js/)
+# mounted at "/" - see the module docstring for why this is safe to add after every /api/*
+# route above without shadowing them. `html=True` makes StaticFiles serve index.html both for
+# "/" and for any other directory-style request, which is all this SPA needs since it does its
+# own client-side hash routing rather than server-side paths per route.
+app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
 
 
 # -------------------------------------------------------------------------------------- main
