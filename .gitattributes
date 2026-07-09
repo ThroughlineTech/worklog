@@ -1,3 +1,9 @@
 # Shell scripts MUST stay LF: scan.sh is piped to `bash -s` on remote mac/linux targets,
 # where a stray CR breaks parsing. Keep POSIX scripts LF regardless of platform checkout.
 *.sh text eol=lf
+
+# The pre-commit hook shim has no .sh extension but is still run under /bin/sh -
+# a CRLF-terminated shebang breaks it on a Windows checkout, so pin it (and the
+# guard it calls) to LF too. See .githooks/.
+.githooks/pre-commit     text eol=lf
+.githooks/ascii_guard.py text eol=lf

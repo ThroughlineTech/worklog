@@ -8,6 +8,11 @@ timeline/project questions through a web UI and a CLI - with no dependency on th
 
 > ASCII only in everything this project emits (plain hyphens, straight quotes). Windows + Git Bash + curl mangle
 > non-ASCII on round-trip. This is a hard rule across the whole Throughline toolchain.
+>
+> This rule is enforced by a pre-commit hook (`.githooks/pre-commit` -> `.githooks/ascii_guard.py`) that rejects
+> any NUL/control char or non-ASCII byte in staged text files. It is NOT wired up automatically; activate it once
+> per clone with `git config core.hooksPath .githooks`. (It was added after a NUL byte slipped into a committed JS
+> file undetected - the review-time ASCII check only caught codepoints >= 128, so a NUL (0) passed.)
 
 ---
 

@@ -1,0 +1,23 @@
+#!/bin/sh
+# Worklog repo pre-commit hook: runs the ASCII / control-char guard so a NUL or
+# other non-ASCII byte can never land in a tracked file silently again (see
+# .githooks/ascii_guard.py and docs/WORKFLOW.md's ASCII-only hard rule).
+#
+# Activate once per clone (this dir is not wired up automatically):
+#     git config core.hooksPath .githooks
+#
+# Picks whatever Python is on PATH - python3 on macOS/Linux, python on Windows.
+set -e
+
+hook_dir=$(dirname "$0")
+
+if command -v python3 >/dev/null 2>&1; then
+    PY=python3
+elif command -v python >/dev/null 2>&1; then
+    PY=python
+else
+    echo "pre-commit: no python/python3 on PATH; ASCII guard skipped" >&2
+    exit 0
+fi
+
+exec "$PY" "$hook_dir/ascii_guard.py"
