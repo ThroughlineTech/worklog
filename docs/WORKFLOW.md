@@ -434,6 +434,13 @@ Landed on branch `worklog-phase3-query-cli` (tickets 3.1-3.2), `python3 -m pytes
 - [ ] FastAPI app exposing the query endpoints (+ POST /api/harvest).
 - [ ] Static SPA: dashboard, timeline/Gantt, spotlight, simultaneity, query bar (dataviz skill; light/dark).
 - [ ] Serve over Tailscale/Cloudflare Tunnel.
+      ARTIFACTS PREPARED, NOT YET EXECUTED (ticket 22): `hub/setup-cloudflare-tunnel.sh` (hub
+      setup script), `hub/cloudflared-config.yml` (routing config template), and
+      `docs/DEPLOY-TUNNEL.md` (copyable runbook) are ready for Dan to run by hand on
+      hub - this is human-assisted infra work, not agent-executed. NOT run against the
+      real hub yet. `docs/DEPLOY-TUNNEL.md` flags a real sequencing gap: ticket 27 (web auth)
+      has not landed, so running the runbook now would expose the dataset publicly with no
+      login - see that doc for the wait-vs-Cloudflare-Access-stopgap decision (Dan's call).
 
 ### Phase 5 - Ops + narration
 - [ ] systemd: `worklog-harvest.timer` (+ .service) and `worklog-web.service`.

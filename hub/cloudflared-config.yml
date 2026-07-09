@@ -1,0 +1,27 @@
+# cloudflared-config.yml - Worklog Cloudflare Tunnel routing (Phase 4 / ticket 22, 4.3).
+#
+# NON-SECRET template, versioned in this repo (docs/WORKFLOW.md Section 6's "non-secret config
+# is reviewable and versioned" convention, same idea as the root worklog.toml). Deployed to
+# /etc/worklog/cloudflared/config.yml on hub by hub/setup-cloudflare-tunnel.sh (step 6),
+# which substitutes the real tunnel UUID for the <TUNNEL_ID> placeholder below.
+#
+# The credentials-file this points at IS a secret (the tunnel's private key material issued by
+# `cloudflared tunnel create`) and must NEVER be committed - only its path is recorded here,
+# same "secrets live under /etc/worklog, never in the repo" convention as /etc/worklog/.env
+# (see AGENTS.md's hub facts table and docs/WORKFLOW.md Section 6).
+
+tunnel: <TUNNEL_ID>
+credentials-file: /etc/worklog/cloudflared/<TUNNEL_ID>.json
+
+ingress:
+  # worklog.example.com -> the local uvicorn process running worklog/web.py's FastAPI
+  # app + static SPA mount. 127.0.0.1:8000 is worklog/web.py main()'s default --host/--port
+  # (see the module's main() function) - it binds loopback-only, so this tunnel is the ONLY
+  # path in from outside the hub (no other public listener to route around it).
+  - hostname: worklog.example.com
+    service: http://127.0.0.1:8000
+
+  # Required catch-all (cloudflared refuses to start without one): anything cloudflared
+  # receives that doesn't match a hostname rule above gets a plain 404 instead of an
+  # unrouted/undefined response.
+  - service: http_status:404
