@@ -33,6 +33,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
+from datetime import date
 
 from . import db as dbmod
 from . import harvest_git_mirror
@@ -148,9 +150,32 @@ def _table(rows: list[dict], columns: list[str]) -> str:
 
 # ------------------------------------------------------------------------ query commands
 
+# query.recent()'s window is anchored to the harvested data's own MAX(authored_date_local),
+# not wall-clock "now" (see worklog/query.py's recent() docstring) - a stalled harvest would
+# otherwise silently make week-old activity look "recent" with no signal to the user. This
+# stays a CLI-only warning on stderr (never stdout) so it cannot perturb the golden table/
+# JSON output, and does not change query.recent()'s locked return shape.
+_STALE_DAYS = 3
+
+
+def _warn_if_stale(conn, today: date | None = None) -> None:
+    max_date = conn.execute("SELECT MAX(authored_date_local) FROM commits").fetchone()[0]
+    if not max_date:
+        return
+    today = today or date.today()
+    age = (today - date.fromisoformat(max_date)).days
+    if age > _STALE_DAYS:
+        print(
+            f"warning: most recent harvested commit is {age} days old ({max_date}) - "
+            "`recent` windows relative to that date, not today; check the harvest is running",
+            file=sys.stderr,
+        )
+
+
 def cmd_recent(args: argparse.Namespace) -> int:
     conn = dbmod.connect(args.db)
     try:
+        _warn_if_stale(conn)
         rows = query.recent(conn, days=args.days, author=args.author)
     finally:
         conn.close()
@@ -254,6 +279,19 @@ def cmd_hours(args: argparse.Namespace) -> int:
         rows = query.hours(conn, by=args.by, project=args.project)
     finally:
         conn.close()
+    if args.by == "month":
+        # v_hours LEFT JOINs the config-seeded factor table (worklog/migrations/0001), so a
+        # month with commits but no configured hours_factor.YYYY-MM silently carries
+        # factor=hours=None rather than erroring (Phase 3 audit follow-up). Surface it on
+        # stderr instead of leaving it silent; stdout (table/JSON) is unchanged.
+        missing = sorted({r["month"] for r in rows if r.get("factor") is None})
+        if missing:
+            print(
+                "warning: no hours_factor configured for month(s): " + ", ".join(missing) +
+                " - hours will show blank for them; add to worklog.toml [hours.factors] "
+                "and re-seed",
+                file=sys.stderr,
+            )
     if args.json:
         print(json.dumps(rows, indent=2))
         return 0

@@ -419,9 +419,16 @@ Landed on branch `worklog-phase3-query-cli` (tickets 3.1-3.2), `python3 -m pytes
       (`--sources git,plane,github` or explicit `git_mirror`/`git_ssh`, `--machines`, `--full`)
       dispatching into the existing Phase 1-2 harvester `main()`s. `tests/test_cli.py` locks
       exact-string golden output for recent/project/simultaneous/hours in both output modes.
-      Known pre-existing gap (not this phase's scope): `harvest_git_mirror.py`'s `main()` has no
-      auto-discovery-from-config wiring, so `worklog harvest --sources git_mirror` is a no-op
-      without external `--mirror` specs - worth a follow-up ticket.
+      Post-audit follow-up (fixed on this branch, pre-merge): `harvest_git_mirror.py`'s
+      `main()` now auto-discovers + clones every repo for `worklog.toml`'s `[github] accounts`
+      via `GITHUB_TOKEN` (hub `.env`) when no `--mirror` spec is given, so `worklog harvest
+      --sources git_mirror` actually harvests instead of being a silent no-op; explicit
+      `--mirror path=url` still works unchanged. Also closed from the same audit: the generic
+      `recent(author=<non-dan>)` path now shares its hygiene filter with `v_dan_commits` via a
+      new `v_active_commits` view (migration 0003) instead of duplicating it, and gained test
+      coverage; the CLI now warns on stderr (never stdout, so golden output is unaffected) when
+      harvested data looks stale (`recent`) or a month is missing a configured `hours_factor`
+      (`hours`).
 
 ### Phase 4 - Web API + UI
 - [ ] FastAPI app exposing the query endpoints (+ POST /api/harvest).

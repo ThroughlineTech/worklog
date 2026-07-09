@@ -229,3 +229,73 @@ def test_ensure_mirror_redacts_token_on_failure(tmp_path):
     msg = str(exc.value)
     assert "super-secret-tok" not in msg
     assert "***" in msg
+
+
+# --------------------------------------------------------------- main() auto-discovery wiring
+#
+# Phase 3 audit follow-up: main() previously only accepted explicit --mirror path=url specs,
+# so `worklog harvest --sources git_mirror` (no --mirror flags, as the CLI always invokes it -
+# see worklog/cli.py's _build_harvest_argv) was a silent no-op. These tests exercise the fixed
+# discover_repos -> ensure_mirror -> harvest_mirror wiring end-to-end without any real network
+# call: discover_repos is monkeypatched to return one repo whose "clone_url" is a real local
+# git repo (tests/conftest.py's RepoBuilder), which `git clone --mirror` can clone same as a
+# remote URL.
+
+def test_main_auto_discovers_clones_and_harvests_when_no_mirror_given(tmp_path, repo_builder, monkeypatch):
+    repo_builder.commit("a.txt", "one\n", *DAN, "2026-02-10T12:00:00-08:00", "feat one")
+
+    def fake_discover_repos(accounts, token, fetch_json=None):
+        assert accounts == ["danrichardson", "ThroughlineTech", "collaborator-gh"]  # from worklog.toml
+        assert token == "tok3n-abc"
+        return [{
+            "name": "foo", "full_name": "danrichardson/foo",
+            "clone_url": str(repo_builder.src), "is_fork": 0, "language": "Python",
+        }]
+
+    monkeypatch.setattr(gm, "discover_repos", fake_discover_repos)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("GITHUB_TOKEN=tok3n-abc\n", encoding="utf-8")
+    db_path = tmp_path / "w.db"
+    mirrors_root = tmp_path / "mirrors"
+
+    rc = gm.main([str(db_path), "--mirrors-root", str(mirrors_root),
+                 "--env-file", str(env_file), "--since", "2026-01-01"])
+    assert rc == 0
+
+    # actually cloned (not just harvested from an already-prepared path)
+    assert (mirrors_root / "danrichardson" / "foo.git" / "HEAD").exists()
+
+    conn = dbmod.connect(db_path)
+    assert conn.execute("SELECT subject FROM commits").fetchone()[0] == "feat one"
+    assert tuple(conn.execute(
+        "SELECT github_full_name, is_fork FROM repos").fetchone()) == ("danrichardson/foo", 0)
+
+    # re-running is idempotent: fetches instead of re-cloning, adds no duplicate commits
+    rc2 = gm.main([str(db_path), "--mirrors-root", str(mirrors_root),
+                  "--env-file", str(env_file), "--since", "2026-01-01"])
+    assert rc2 == 0
+    assert conn.execute("SELECT COUNT(*) FROM commits").fetchone()[0] == 1
+
+
+def test_main_auto_discovery_requires_github_token(tmp_path, monkeypatch):
+    monkeypatch.setattr(gm, "discover_repos", lambda *a, **k: pytest.fail("should not be called"))
+    env_file = tmp_path / ".env"
+    env_file.write_text("# no token here\n", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="GITHUB_TOKEN"):
+        gm.main([str(tmp_path / "w.db"), "--env-file", str(env_file)])
+
+
+def test_main_explicit_mirror_flag_bypasses_auto_discovery(tmp_path, repo_builder, monkeypatch):
+    """--mirror still works exactly as before and never calls discover_repos."""
+    repo_builder.commit("a.txt", "one\n", *DAN, "2026-02-10T12:00:00-08:00", "feat one")
+    mirror = repo_builder.mirror(tmp_path / "m.git")
+    monkeypatch.setattr(gm, "discover_repos", lambda *a, **k: pytest.fail("should not be called"))
+
+    db_path = tmp_path / "w.db"
+    rc = gm.main([str(db_path), "--mirror", f"{mirror}=https://github.com/danrichardson/foo.git",
+                 "--since", "2026-01-01"])
+    assert rc == 0
+    conn = dbmod.connect(db_path)
+    assert conn.execute("SELECT subject FROM commits").fetchone()[0] == "feat one"

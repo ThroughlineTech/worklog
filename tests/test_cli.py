@@ -146,6 +146,47 @@ def test_recent_json_golden(tmp_path, capsys):
     assert json.loads(out) == json.loads(EXPECTED_RECENT_JSON)  # belt-and-suspenders
 
 
+def test_recent_author_flag_end_to_end(tmp_path, capsys):
+    """CLI-level coverage for the non-Dan author path (Phase 3 audit follow-up); the
+    substring-match + hygiene-filter behavior itself is unit-tested in test_query.py."""
+    db_path = _fixture_db(tmp_path)
+    conn = dbmod.connect(db_path)
+    _insert_commit(conn, "e1", "r_a", "collaborator@example.com", "2026-02-02",
+                    subject="pA: collab change", authored_utc="2026-02-02T12:00:00+00:00",
+                    ins=1, dele=0)
+    conn.commit()
+    conn.close()
+    rc, out = _run(db_path, ["recent", "--days", "14", "--author", "collab", "--json"], capsys)
+    assert rc == 0
+    data = json.loads(out)
+    assert [r["project_slug"] for r in data] == ["pA"]
+    assert data[0]["commits"] == 1
+
+
+def test_recent_warns_on_stderr_when_data_is_stale(tmp_path, capsys):
+    """Phase 3 audit follow-up: recent()'s window is anchored to the data, not wall-clock
+    now, so a stalled harvest should surface a staleness signal rather than stay silent."""
+    import datetime as _dt
+
+    db_path = _fixture_db(tmp_path)  # max authored_date_local is 2026-02-03
+    conn = dbmod.connect(db_path)
+    cli._warn_if_stale(conn, today=_dt.date(2026, 6, 1))
+    conn.close()
+    err = capsys.readouterr().err
+    assert "most recent harvested commit is" in err
+    assert "2026-02-03" in err
+
+
+def test_recent_no_stale_warning_when_data_is_fresh(tmp_path, capsys):
+    import datetime as _dt
+
+    db_path = _fixture_db(tmp_path)  # max authored_date_local is 2026-02-03
+    conn = dbmod.connect(db_path)
+    cli._warn_if_stale(conn, today=_dt.date(2026, 2, 4))  # 1 day later, under the threshold
+    conn.close()
+    assert capsys.readouterr().err == ""
+
+
 # ------------------------------------------------------------------------------ project()
 
 EXPECTED_PROJECT_TABLE = (
@@ -347,6 +388,24 @@ def test_hours_json_golden(tmp_path, capsys):
     rc, out = _run(db_path, ["hours", "--by", "month", "--json"], capsys)
     assert rc == 0
     assert out == EXPECTED_HOURS_JSON
+
+
+def test_hours_warns_on_stderr_for_month_missing_factor(tmp_path, capsys):
+    """Phase 3 audit follow-up: v_hours LEFT JOINs the factor table, so a month with
+    commits but no configured hours_factor.YYYY-MM silently carries hours=None - the CLI
+    should call that out on stderr rather than leave it silent. stdout is unaffected."""
+    db_path = _fixture_db(tmp_path)
+    conn = dbmod.connect(db_path)
+    _insert_commit(conn, "a4", "r_a", "dan@freepdx.com", "2026-03-01",
+                    subject="pA: march work", authored_utc="2026-03-01T09:00:00+00:00",
+                    ins=1, dele=0)
+    conn.commit()
+    conn.close()
+    rc = cli.main(["--db", str(db_path), "hours", "--by", "month"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "no hours_factor configured for month(s): 2026-03" in captured.err
+    assert "2026-02  pA" in captured.out  # table still renders normally, warning is stderr-only
 
 
 # ------------------------------------------------------------------------------- timeline()

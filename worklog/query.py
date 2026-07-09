@@ -80,10 +80,12 @@ def _author_base_sql(author: str | None) -> tuple[str, tuple]:
     itself does not carry subject (see migration 0001); joining back to commits by sha for
     subject is the SAME pattern tests/test_harvest_git_mirror.py already uses, so this follows
     existing precedent rather than editing the view. Any other `author` value is treated as a
-    case-insensitive substring match against author email/name, still excluding merges and
-    excluded repos (the same hygiene v_dan_commits applies), so e.g. recent(author='collab') is
-    possible even though Alex is not seeded is_primary=1. This is a judgment call: Section 7
-    only documents the 'dan' default; nothing else in the spec defines non-Dan author queries.
+    case-insensitive substring match against author email/name, over v_active_commits
+    (migration 0003) - the SAME is_merge/is_excluded-repo hygiene v_dan_commits applies,
+    factored into one shared view rather than duplicated here, so e.g. recent(author='collab')
+    is possible even though Alex is not seeded is_primary=1. This is a judgment call:
+    Section 7 only documents the 'dan' default; nothing else in the spec defines non-Dan
+    author queries.
     """
     if not author or author.strip().lower() in ("dan", "primary"):
         sql = (
@@ -95,12 +97,10 @@ def _author_base_sql(author: str | None) -> tuple[str, tuple]:
         return sql, ()
     pat = f"%{author.strip().lower()}%"
     sql = (
-        "SELECT c.sha, c.repo_id, c.author_email, c.author_name, c.authored_utc, "
-        "c.authored_local, c.authored_date_local, c.subject, c.insertions, c.deletions, "
-        "c.files_changed, r.project_slug, r.family "
-        "FROM commits c JOIN repos r ON r.repo_id = c.repo_id "
-        "WHERE c.is_merge = 0 AND r.is_excluded = 0 "
-        "AND (lower(c.author_email) LIKE ? OR lower(c.author_name) LIKE ?)"
+        "SELECT sha, repo_id, author_email, author_name, authored_utc, authored_local, "
+        "authored_date_local, subject, insertions, deletions, files_changed, project_slug, "
+        "family FROM v_active_commits "
+        "WHERE (lower(author_email) LIKE ? OR lower(author_name) LIKE ?)"
     )
     return sql, (pat, pat)
 

@@ -11,12 +11,12 @@ from worklog import query
 
 
 def _insert_commit(conn, sha, repo, email, date_local, subject="", authored_utc=None,
-                    is_merge=0, ins=1, dele=0, machines=()):
+                    is_merge=0, ins=1, dele=0, machines=(), name=""):
     authored_utc = authored_utc or (date_local + "T12:00:00+00:00")
     conn.execute(
-        "INSERT INTO commits(sha, repo_id, author_email, authored_date_local, authored_utc, "
-        "subject, is_merge, insertions, deletions) VALUES (?,?,?,?,?,?,?,?,?)",
-        (sha, repo, email, date_local, authored_utc, subject, is_merge, ins, dele),
+        "INSERT INTO commits(sha, repo_id, author_email, author_name, authored_date_local, "
+        "authored_utc, subject, is_merge, insertions, deletions) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (sha, repo, email, name, date_local, authored_utc, subject, is_merge, ins, dele),
     )
     for m in machines:
         conn.execute("INSERT INTO commit_machines(sha, machine) VALUES (?,?)", (sha, m))
@@ -167,6 +167,64 @@ def test_recent_empty_db_returns_empty_list(tmp_path):
     conn = dbmod.connect(tmp_path / "empty.db")
     dbmod.apply_migrations(conn)
     assert query.recent(conn) == []
+
+
+def _fixture_recent_author(tmp_path):
+    """Alex (non-primary, never seeded is_primary=1) alongside Dan in the same project, plus
+    an Alex merge commit and an Alex commit in an excluded repo - proves the generic
+    author!='dan' branch of _author_base_sql (v_active_commits, migration 0003) both
+    substring-matches email/name AND still applies the SAME is_merge/is_excluded hygiene
+    v_dan_commits applies for the primary-author case, closing the zero-coverage gap flagged
+    in the Phase 3 audit.
+    """
+    conn = dbmod.connect(tmp_path / "recent_author.db")
+    dbmod.apply_migrations(conn)
+    conn.executescript(
+        """
+        INSERT INTO authors(email, canonical_name, is_primary) VALUES ('dan@freepdx.com','Dan',1);
+        INSERT INTO repos(repo_id, project_slug, is_excluded) VALUES ('r_a','pA',0), ('r_x','pX',1);
+        """
+    )
+    _insert_commit(conn, "e1", "r_a", "collaborator@example.com", "2026-06-10",
+                    subject="pA: collab feature", authored_utc="2026-06-10T09:00:00+00:00",
+                    ins=4, name="Alex Collaborator")
+    _insert_commit(conn, "e2", "r_a", "collaborator@example.com", "2026-06-11",
+                    subject="pA: collab merge", authored_utc="2026-06-11T09:00:00+00:00",
+                    is_merge=1, ins=4, name="Alex Collaborator")  # merge - must be excluded
+    _insert_commit(conn, "e3", "r_x", "collaborator@example.com", "2026-06-11",
+                    subject="pX: collab excluded-repo", authored_utc="2026-06-11T10:00:00+00:00",
+                    ins=4, name="Alex Collaborator")  # excluded repo - must be excluded
+    _insert_commit(conn, "d1", "r_a", "dan@freepdx.com", "2026-06-10",
+                    subject="pA: dan work", authored_utc="2026-06-10T11:00:00+00:00",
+                    ins=4, name="Dan")
+    conn.commit()
+    return conn
+
+
+def test_recent_author_substring_matches_email(tmp_path):
+    conn = _fixture_recent_author(tmp_path)
+    rows = query.recent(conn, days=14, author="collaborator@example")
+    assert [r["project_slug"] for r in rows] == ["pA"]
+    assert rows[0]["commits"] == 1  # only e1 - the merge and excluded-repo commits drop out
+    assert rows[0]["top_subjects"] == ["pA: collab feature"]
+
+
+def test_recent_author_substring_matches_name_case_insensitive(tmp_path):
+    conn = _fixture_recent_author(tmp_path)
+    rows = query.recent(conn, days=14, author="COLLABORATOR")
+    assert [r["project_slug"] for r in rows] == ["pA"]
+    assert rows[0]["commits"] == 1
+
+
+def test_recent_author_does_not_pick_up_other_authors(tmp_path):
+    conn = _fixture_recent_author(tmp_path)
+    rows = query.recent(conn, days=14, author="collab")
+    assert rows[0]["commits"] == 1  # dan's d1 not counted despite same project/window
+
+
+def test_recent_author_no_match_returns_empty(tmp_path):
+    conn = _fixture_recent_author(tmp_path)
+    assert query.recent(conn, days=14, author="nobody-with-this-name") == []
 
 
 # ----------------------------------------------------------------------------- project()
