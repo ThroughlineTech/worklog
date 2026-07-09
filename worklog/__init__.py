@@ -5,4 +5,4 @@ union-by-SHA dedup / repo-identity core, and the Section 8 acceptance-oracle gat
 See docs/WORKFLOW.md - that spec is the source of truth.
 """
 
-__all__ = ["db", "config", "timeutil", "resolve", "seed"]
+__all__ = ["db", "config", "timeutil", "resolve", "seed", "identity"]

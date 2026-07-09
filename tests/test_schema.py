@@ -18,10 +18,15 @@ def _objects(conn, kind):
         "SELECT name FROM sqlite_master WHERE type=?", (kind,))}
 
 
+def _all_versions():
+    return [v for v, _ in dbmod.discover_migrations()]
+
+
 def test_migrations_create_all_tables_and_views(tmp_path):
     conn = dbmod.connect(tmp_path / "w.db")
     applied = dbmod.apply_migrations(conn, now_utc="2026-07-08T00:00:00+00:00")
-    assert applied == [1]
+    assert applied == _all_versions()  # every discovered migration applied, in order
+    assert 1 in applied
     assert EXPECTED_TABLES <= _objects(conn, "table")
     assert EXPECTED_VIEWS == _objects(conn, "view")
 
@@ -30,10 +35,10 @@ def test_migrations_are_idempotent(tmp_path):
     conn = dbmod.connect(tmp_path / "w.db")
     first = dbmod.apply_migrations(conn, now_utc="2026-07-08T00:00:00+00:00")
     second = dbmod.apply_migrations(conn, now_utc="2026-07-08T00:00:00+00:00")
-    assert first == [1]
+    assert first == _all_versions()
     assert second == []  # nothing new applied on the second run
-    rows = list(conn.execute("SELECT version FROM schema_migrations"))
-    assert [r[0] for r in rows] == [1]
+    rows = [r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY version")]
+    assert rows == _all_versions()
 
 
 def test_commits_sha_is_primary_key_dedup(tmp_path):
