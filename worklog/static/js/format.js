@@ -53,12 +53,6 @@ export function bucketLabel(dateStr, by) {
   throw new Error(`unsupported bucket unit: ${by}`);
 }
 
-export function escapeHtml(s) {
-  const d = document.createElement("div");
-  d.textContent = s ?? "";
-  return d.innerHTML;
-}
-
 export function fmtDate(dateStr) {
   if (!dateStr) return "-";
   return dateStr.length > 10 ? dateStr.slice(0, 10) : dateStr;
