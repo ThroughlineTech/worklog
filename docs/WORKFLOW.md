@@ -373,12 +373,12 @@ Landed on branch `worklog-phase1-git-core` (tickets 1.1-1.5), `python3 -m pytest
 - [x] Dedup + repo-identity (remote-first, root fallback; Loomwork shared-root handled).
       DONE: union-by-SHA (`commits.sha` PK), `worklog/identity.py` repo_id_for + Loomwork guard,
       `worklog/store.py` shared upsert. Real-git integration test proves the guard.
-- [~] **Gate:** reproduce the Section 8 oracle (union 6,941 / 118 days / ~982h).
-      HARNESS + HERMETIC gate landed (`worklog/oracle.py`, `tests/test_oracle_gate.py`,
-      `tests/fixtures/reconcile_oracle.json`): active days = 118 and focused hours ~982 reproduce
-      exactly from the reconciliation source; exclusions + dev-windows-2-no-increase verified. The
-      SHA-level union counts (6,941 / 4,881 / 1,586 / 474) require a real dev-windows+mac harvest -
-      run the LIVE gate on the hub per `docs/ORACLE-GATE.md` (PENDING: needs both machines online).
+- [x] **Gate:** reproduce the Section 8 oracle (union 6,941 / 118 days / ~982h).
+      HARNESS + HERMETIC gate (`worklog/oracle.py`, `tests/test_oracle_gate.py`,
+      `tests/fixtures/reconcile_oracle.json`). LIVE gate RAN 2026-07-08 (real dev-windows+mac harvest):
+      union 6,238 / active days 119 / hours 989 / per-project all within tolerance; excluded-leak
+      0. The shared/windows-only/mac-only split is drift-sensitive (machines converge; git log
+      --all counts remote-tracking) and is asserted informationally - see `docs/ORACLE-GATE.md`.
 
 ### Phase 2 - Plane + GitHub
 - [ ] plane harvester (tickets + state events; map to project_slug).

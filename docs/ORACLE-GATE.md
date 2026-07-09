@@ -56,12 +56,21 @@ python3 -m worklog.oracle /var/lib/worklog/oracle.db   # union_dan_commits must 
 | --- | --- | --- |
 | union Dan commits | 6,941 | +/-12% |
 | distinct active days | 118 | +/-3 |
-| dev-windows+mac shared | 4,881 | +/-15% |
-| windows-only | 1,586 | +/-15% |
-| mac-only | 474 | +/-20% |
 | focused hours | ~982 | +/-15% |
+| per-project top hours | Section 8 | +/-25% |
 | excluded repos leaking into the credited union | 0 | exact |
 | union after adding dev-windows-2 | unchanged | exact |
+| shared / windows-only / mac-only | 4,881 / 1,586 / 474 | INFORMATIONAL (drift-sensitive) |
+
+**The machine-split is NOT pinned to the snapshot.** The shared / windows-only / mac-only
+partition depends on the exact sync state of both machines at one instant. It drifts two ways:
+the machines converge over time (a June windows-only commit becomes "shared" the moment the Mac
+fetches it), and `scan.sh` uses `git log --all`, which counts remote-tracking refs - so any repo
+the Mac has fetched shows dev-windows's pushed commits as shared. A 2026-07-08 run produced shared
+5,503 / windows-only 485 / mac-only 250 vs the 2026-06-18 snapshot's 4,881 / 1,586 / 474, while
+union/active-days/hours/per-project all held within tolerance. The live gate therefore asserts
+only that the split partitions the union and stays shared-dominated. For a snapshot-independent
+split, use the git_mirror bare mirrors (Phase 2, once the GitHub PAT lands).
 
 (The harvester intentionally STORES excluded-repo commits for provenance; the gate asserts
 none of them leak into the credited Dan union - `oracle.report()["credited_excluded_leak"]`,

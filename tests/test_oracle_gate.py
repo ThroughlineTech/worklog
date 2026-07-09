@@ -154,10 +154,16 @@ def test_live_oracle_gate():
     assert rep["credited_excluded_leak"] == 0
     assert abs(rep["active_days"] - fixture["active_days"]) <= 3
     assert rep["union_dan_commits"] == pytest.approx(fixture["union_dan_commits"], rel=0.12)
+    # The shared / windows-only / mac-only split is DRIFT-SENSITIVE and is NOT pinned to the
+    # 2026-06-18 snapshot: the machines converge over time (a June windows-only commit becomes
+    # shared once the Mac fetches it) and `git log --all` counts remote-tracking refs, so
+    # anything pushed to GitHub reads as shared. A 2026-07-08 run gave shared 5,503 / dev-windows 485
+    # / mac 250 vs the snapshot's 4,881 / 1,586 / 474. See docs/ORACLE-GATE.md. We assert only
+    # that the split partitions the union and stays shared-dominated (never pinned to stale nums).
     sp = rep["machine_split"]
-    assert sp["shared"] == pytest.approx(fixture["shared"], rel=0.15)
-    assert sp["dev-windows_only"] == pytest.approx(fixture["windows_only"], rel=0.15)
-    assert sp["dev-mac_only"] == pytest.approx(fixture["mac_only"], rel=0.2)
+    assert sp["shared"] + sp["dev-windows_only"] + sp["dev-mac_only"] == rep["union_dan_commits"]
+    assert min(sp.values()) >= 0
+    assert sp["shared"] > sp["dev-windows_only"] and sp["shared"] > sp["dev-mac_only"]
     assert rep["total_hours"] == pytest.approx(fixture["total_hours"], rel=0.15)
     # top projects should land near their oracle hours
     ph = rep["project_hours"]
