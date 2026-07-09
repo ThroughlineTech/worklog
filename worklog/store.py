@@ -1,0 +1,56 @@
+"""Shared write helpers used by every harvester so they produce IDENTICAL repo rows.
+
+The critical invariant: the same repo (by remote, or by root when local-only) must upsert
+to the same repo_id and the same project_slug/is_excluded regardless of which harvester saw
+it, so union-by-SHA collapses clones correctly.
+"""
+
+from __future__ import annotations
+
+from . import identity
+from . import resolve
+
+
+def repo_meta(conn):
+    """(resolver, excludes, families) loaded from the seeded reference tables."""
+    resolver = [(p, s) for p, s in conn.execute(
+        "SELECT pattern, project_slug FROM repo_resolver")]
+    excludes = [r[0] for r in conn.execute("SELECT pattern FROM repo_exclude")]
+    families = dict(conn.execute("SELECT project_slug, family FROM projects"))
+    return resolver, excludes, families
+
+
+def upsert_repo(conn, remote_url, root_commit=None, rel_path=None, github_full_name=None,
+                is_fork=None, primary_language=None, meta=None) -> str:
+    """Insert/refresh a repos row and return its repo_id (remote-first, local:<root> fallback).
+
+    rel_path (src-relative path on a dev machine) helps resolve/exclude LOCAL-only repos by
+    name even when they have no remote (e.g. survey-smoketest7). Enrichment columns are only
+    overwritten when a non-None value is supplied, so a later harvester never clobbers them.
+    """
+    resolver, excludes, families = meta if meta is not None else repo_meta(conn)
+    repo_id = identity.repo_id_for(remote_url, root_commit)
+    if repo_id is None:
+        raise ValueError(f"cannot derive repo_id (no remote, no root): {remote_url!r}")
+    name = identity.canonical_name(remote_url, fallback=rel_path)
+    slug = resolve.resolve_project(name, rel_path, resolver)
+    excluded = 1 if resolve.is_excluded(name, rel_path, excludes) else 0
+    family = families.get(slug) if slug else None
+    conn.execute(
+        "INSERT INTO repos(repo_id, remote_url, root_commit, github_full_name, "
+        "canonical_name, project_slug, family, primary_language, is_fork, is_excluded) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(repo_id) DO UPDATE SET "
+        "  remote_url=COALESCE(excluded.remote_url, repos.remote_url), "
+        "  root_commit=COALESCE(excluded.root_commit, repos.root_commit), "
+        "  github_full_name=COALESCE(excluded.github_full_name, repos.github_full_name), "
+        "  canonical_name=COALESCE(excluded.canonical_name, repos.canonical_name), "
+        "  project_slug=excluded.project_slug, "
+        "  family=excluded.family, "
+        "  primary_language=COALESCE(excluded.primary_language, repos.primary_language), "
+        "  is_fork=COALESCE(excluded.is_fork, repos.is_fork), "
+        "  is_excluded=excluded.is_excluded",
+        (repo_id, remote_url, root_commit, github_full_name, name, slug, family,
+         primary_language, is_fork, excluded),
+    )
+    return repo_id

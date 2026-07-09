@@ -55,6 +55,22 @@ def normalize_remote(url: str | None) -> str | None:
     return f"{host}/{path}"
 
 
+def repo_id_for(remote_url: str | None, root_commit: str | None) -> str | None:
+    """Repo identity: the normalized remote URL, else 'local:<root_commit>'.
+
+    Remote-first so a repo cloned on several machines (and its unpushed commits) collapses
+    to ONE repo_id. The 'local:<root>' fallback is for repos with no remote. Ticket 1.4 adds
+    the Loomwork shared-root guard (distinct local-only repos that share root e2bd729f696b
+    must NOT collapse); until then this keys purely on the root.
+    """
+    norm = normalize_remote(remote_url)
+    if norm:
+        return norm
+    if root_commit:
+        return f"local:{root_commit}"
+    return None
+
+
 def canonical_name(remote_url: str | None, fallback: str | None = None) -> str | None:
     """The repo's short name: last path segment of the normalized remote (e.g. 'rejog-ios').
 

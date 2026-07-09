@@ -19,9 +19,8 @@ from pathlib import Path
 
 from . import config as configmod
 from . import db as dbmod
-from . import identity
-from . import resolve
 from . import seed as seedmod
+from . import store
 from . import timeutil
 
 SOURCE = "git_mirror"
@@ -125,50 +124,6 @@ def _log(mirror_dir, merges: bool, since: str | None) -> str:
 
 # ------------------------------------------------------------------ repos + marks
 
-def _repo_meta(conn):
-    resolver = [(p, s) for p, s in conn.execute(
-        "SELECT pattern, project_slug FROM repo_resolver")]
-    excludes = [r[0] for r in conn.execute("SELECT pattern FROM repo_exclude")]
-    families = dict(conn.execute("SELECT project_slug, family FROM projects"))
-    return resolver, excludes, families
-
-
-def upsert_repo(conn, remote_url, root_commit=None, github_full_name=None,
-                is_fork=None, primary_language=None, meta=None) -> str:
-    """Insert/refresh the repos row for a remote and return its repo_id.
-
-    project_slug/is_excluded are (re)resolved from the seeded resolver + exclusion list.
-    Enrichment columns (github_full_name/is_fork/primary_language) are only overwritten
-    when a non-None value is supplied, so the github harvester's data is not clobbered.
-    """
-    resolver, excludes, families = meta if meta is not None else _repo_meta(conn)
-    repo_id = identity.normalize_remote(remote_url)
-    if repo_id is None:
-        raise ValueError(f"un-normalizable remote: {remote_url!r}")
-    name = identity.canonical_name(remote_url)
-    slug = resolve.resolve_project(name, None, resolver)
-    excluded = 1 if resolve.is_excluded(name, None, excludes) else 0
-    family = families.get(slug) if slug else None
-    conn.execute(
-        "INSERT INTO repos(repo_id, remote_url, root_commit, github_full_name, "
-        "canonical_name, project_slug, family, primary_language, is_fork, is_excluded) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?) "
-        "ON CONFLICT(repo_id) DO UPDATE SET "
-        "  remote_url=excluded.remote_url, "
-        "  root_commit=COALESCE(excluded.root_commit, repos.root_commit), "
-        "  github_full_name=COALESCE(excluded.github_full_name, repos.github_full_name), "
-        "  canonical_name=excluded.canonical_name, "
-        "  project_slug=excluded.project_slug, "
-        "  family=excluded.family, "
-        "  primary_language=COALESCE(excluded.primary_language, repos.primary_language), "
-        "  is_fork=COALESCE(excluded.is_fork, repos.is_fork), "
-        "  is_excluded=excluded.is_excluded",
-        (repo_id, remote_url, root_commit, github_full_name, name, slug, family,
-         primary_language, is_fork, excluded),
-    )
-    return repo_id
-
-
 def get_highwater(conn, repo_id, source=SOURCE) -> str | None:
     row = conn.execute(
         "SELECT last_authored_utc FROM harvest_highwater WHERE repo_id=? AND source=?",
@@ -199,10 +154,10 @@ def harvest_mirror(conn, mirror_dir, remote_url, since=DEFAULT_SINCE, until=None
     (scheduled ops should run `--full` periodically - see AGENTS.md).
     """
     tz_name = tz_name or "America/Los_Angeles"
-    meta = meta if meta is not None else _repo_meta(conn)
+    meta = meta if meta is not None else store.repo_meta(conn)
     root = _root_commit(mirror_dir)
-    repo_id = upsert_repo(conn, remote_url, root_commit=root, meta=meta,
-                          github_full_name=github_full_name, is_fork=is_fork)
+    repo_id = store.upsert_repo(conn, remote_url, root_commit=root, meta=meta,
+                                github_full_name=github_full_name, is_fork=is_fork)
 
     git_since = None
     if not full:
@@ -302,7 +257,7 @@ def main(argv=None) -> int:
     dbmod.apply_migrations(conn)
     seedmod.seed(conn, cfg)
     tz = configmod.local_tz(cfg)
-    meta = _repo_meta(conn)
+    meta = store.repo_meta(conn)
 
     total = 0
     for spec in args.mirror:
