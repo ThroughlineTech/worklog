@@ -1,0 +1,17 @@
+# worklog-backup.timer - Phase 5 / ticket 26 (5.3): fire the daily worklog.db backup.
+#
+# 04:30 local - AFTER the nightly full harvest (worklog-harvest-full.timer at 03:00), so each
+# daily backup captures that night's completed full harvest. RandomizedDelaySec jitters the
+# exact minute; Persistent=true runs one missed backup after downtime. Paired with
+# worklog-backup.service.
+[Unit]
+Description=Run the daily Worklog database backup
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+RandomizedDelaySec=300
+Persistent=true
+Unit=worklog-backup.service
+
+[Install]
+WantedBy=timers.target

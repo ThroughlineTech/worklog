@@ -1,0 +1,19 @@
+# worklog-backup.service - Phase 5 / ticket 26 (5.3): daily backup of worklog.db.
+#
+# Runs the stdlib online-backup (worklog/backup.py): a consistent snapshot even while the web
+# app / harvest hold WAL locks, gzipped + UTC-stamped into /var/backups/worklog, retained to the
+# newest --keep. Oneshot; the timer schedules it. Output is appended to a log file so the
+# logrotate config (hub/logrotate-worklog) has something to rotate - that file plus the journald
+# retention drop-in (hub/journald-worklog.conf) are ticket 26's log-rotation half.
+[Unit]
+Description=Throughline Worklog daily worklog.db backup (+ retention)
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/worklog/app
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/worklog/venv/bin/python -m worklog.backup --db /opt/worklog/worklog.db --dir /var/backups/worklog --keep 14
+StandardOutput=append:/var/log/worklog/backup.log
+StandardError=append:/var/log/worklog/backup.log
+Nice=15
+IOSchedulingClass=idle

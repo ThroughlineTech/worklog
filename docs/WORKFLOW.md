@@ -515,7 +515,16 @@ Landed on branch `worklog-phase3-query-cli` (tickets 3.1-3.2), `python3 -m pytes
       `POST /api/narrate` + a narration panel on the dashboard, off by default, degrades to a
       "narration unavailable" note). `tests/test_narration.py` + narrate tests in
       `tests/test_web.py`.
-- [ ] Backups of `worklog.db`; simple retention/log rotation.
+- [x] Backups of `worklog.db`; simple retention/log rotation (ticket 26, 5.3).
+      DONE: `worklog/backup.py` - stdlib `sqlite3.Connection.backup()` (a consistent online
+      snapshot, safe under WAL unlike `cp`), gzipped + UTC-stamped to /var/backups/worklog,
+      integrity-checked before it is kept; retention keeps the newest --keep (14); `restore()`
+      gunzips + integrity-checks (so "backed up" == restorable). `hub/systemd/worklog-backup.
+      {service,timer}` (daily 04:30, after the nightly harvest). Log rotation:
+      `hub/logrotate-worklog` rotates /var/log/worklog/*.log (the backup log) and
+      `hub/journald-worklog.conf` bounds the journal the harvest/web services log to.
+      `hub/install-backups.sh` + `docs/DEPLOY-BACKUPS.md` are the deploy+restore runbook.
+      `tests/test_backup.py` (round-trip, WAL-consistency, retention, corrupt-restore guard, CLI).
 
 ---
 

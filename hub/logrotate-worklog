@@ -1,0 +1,18 @@
+# logrotate-worklog - Phase 5 / ticket 26 (5.3): rotate Worklog's file-based logs.
+# Installed as /etc/logrotate.d/worklog (see hub/install-backups.sh).
+#
+# Covers /var/log/worklog/*.log - today that is backup.log (worklog-backup.service appends to
+# it via StandardOutput=append:). copytruncate is used because systemd keeps the append target
+# open across runs: rotate a copy, then truncate the original in place, so the open fd keeps
+# writing to the same path instead of a now-unlinked inode. (The harvest + web services log to
+# the systemd journal, not to files - their rotation is journald's job; see
+# hub/journald-worklog.conf.)
+/var/log/worklog/*.log {
+    weekly
+    rotate 8
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}
