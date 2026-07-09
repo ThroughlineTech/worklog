@@ -107,6 +107,12 @@ export const api = {
     return getJSON("/api/search", { q });
   },
 
+  // POST /api/narrate {result} -> {narration: string|null} (ticket 25). null = api-router
+  // unconfigured/unreachable; the caller keeps its data and shows an "unavailable" note.
+  narrate(result) {
+    return postJSON("/api/narrate", { result });
+  },
+
   // POST /api/login {password} -> {ok:true} + sets the session cookie, or throws ApiError(401)
   // on a wrong password. Called only from login.html, which is not part of this SPA bundle -
   // exported here anyway for symmetry / in case a future in-SPA login form wants it.

@@ -173,6 +173,32 @@ def _warn_if_stale(conn, today: date | None = None) -> None:
         )
 
 
+def _emit_narration(args: argparse.Namespace, result) -> None:
+    """If --narrate is set, print a prose summary of `result` (Phase 5 / ticket 25, 5.2).
+
+    Off by default (data-first). In table mode the narration follows the data on stdout; in
+    --json mode it goes to STDERR so stdout stays valid JSON (and the golden-output tests, which
+    never pass --narrate, are untouched). When the api-router is unconfigured/unreachable,
+    query.narrate() returns None and we note that on stderr rather than erroring - the exact
+    graceful-degradation the ticket asks for.
+    """
+    if not getattr(args, "narrate", False):
+        return
+    text = query.narrate(result)
+    if text is None:
+        print(
+            "narration unavailable (api-router not configured or unreachable); showing data only",
+            file=sys.stderr,
+        )
+        return
+    if args.json:
+        print(text, file=sys.stderr)
+    else:
+        print()
+        print("narration:")
+        print(text)
+
+
 def cmd_recent(args: argparse.Namespace) -> int:
     conn = dbmod.connect(args.db)
     try:
@@ -182,6 +208,7 @@ def cmd_recent(args: argparse.Namespace) -> int:
         conn.close()
     if args.json:
         print(json.dumps(rows, indent=2))
+        _emit_narration(args, rows)
         return 0
     if not rows:
         print("(no active projects in window)")
@@ -198,6 +225,7 @@ def cmd_recent(args: argparse.Namespace) -> int:
         for r in rows
     ]
     print(_table(flat, ["project_slug", "active_days", "commits", "churn", "open_tickets", "top_subjects"]))
+    _emit_narration(args, rows)
     return 0
 
 
@@ -209,6 +237,7 @@ def cmd_project(args: argparse.Namespace) -> int:
         conn.close()
     if args.json:
         print(json.dumps(result, indent=2))
+        _emit_narration(args, result)
         return 0
     lines = [f"project: {result['project_slug']} (by={result['by']})", ""]
     if result["buckets"]:
@@ -234,6 +263,7 @@ def cmd_project(args: argparse.Namespace) -> int:
     lines.append("")
     lines.append("machines: " + (", ".join(result["machines"]) if result["machines"] else "(none)"))
     print("\n".join(lines))
+    _emit_narration(args, result)
     return 0
 
 
@@ -245,6 +275,7 @@ def cmd_simultaneous(args: argparse.Namespace) -> int:
         conn.close()
     if args.json:
         print(json.dumps(result, indent=2))
+        _emit_narration(args, result)
         return 0
     lines = [f"simultaneous (by={result['by']})", ""]
     if result["buckets"]:
@@ -271,6 +302,7 @@ def cmd_simultaneous(args: argparse.Namespace) -> int:
     else:
         lines.append("(no overlapping projects)")
     print("\n".join(lines))
+    _emit_narration(args, result)
     return 0
 
 
@@ -295,6 +327,7 @@ def cmd_hours(args: argparse.Namespace) -> int:
             )
     if args.json:
         print(json.dumps(rows, indent=2))
+        _emit_narration(args, rows)
         return 0
     if not rows:
         print("(no hours data)")
@@ -307,6 +340,7 @@ def cmd_hours(args: argparse.Namespace) -> int:
     else:
         cols = ["project_slug", "commits", "active_days", "hours"]
     print(_table(rows, cols))
+    _emit_narration(args, rows)
     return 0
 
 
@@ -318,11 +352,13 @@ def cmd_timeline(args: argparse.Namespace) -> int:
         conn.close()
     if args.json:
         print(json.dumps(rows, indent=2))
+        _emit_narration(args, rows)
         return 0
     if not rows:
         print("(no timeline rows in range)")
         return 0
     print(_table(rows, ["project_slug", "bucket", "commits", "churn"]))
+    _emit_narration(args, rows)
     return 0
 
 
@@ -334,6 +370,7 @@ def cmd_search(args: argparse.Namespace) -> int:
         conn.close()
     if args.json:
         print(json.dumps(result, indent=2))
+        _emit_narration(args, result)
         return 0
     lines = ["commits:"]
     if result["commits"]:
@@ -351,6 +388,7 @@ def cmd_search(args: argparse.Namespace) -> int:
     else:
         lines.append("(no matching tickets)")
     print("\n".join(lines))
+    _emit_narration(args, result)
     return 0
 
 
@@ -412,10 +450,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = ap.add_subparsers(dest="command", required=True)
 
+    # --narrate (Phase 5 / ticket 25): opt-in prose summary via the api-router, off by default;
+    # see _emit_narration. Added to every query subcommand so any of them can be narrated.
     p_recent = sub.add_parser("recent", help="active projects in the last N days")
     p_recent.add_argument("--days", type=int, default=14)
     p_recent.add_argument("--author", default="dan")
     p_recent.add_argument("--json", action="store_true")
+    p_recent.add_argument("--narrate", action="store_true", help="append an api-router prose summary")
     p_recent.set_defaults(func=cmd_recent)
 
     p_project = sub.add_parser("project", help="one project's full history")
@@ -424,6 +465,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_project.add_argument("--since", default=None)
     p_project.add_argument("--until", default=None)
     p_project.add_argument("--json", action="store_true")
+    p_project.add_argument("--narrate", action="store_true", help="append an api-router prose summary")
     p_project.set_defaults(func=cmd_project)
 
     p_sim = sub.add_parser("simultaneous", help="per-bucket active projects + co-occurrence matrix")
@@ -431,23 +473,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_sim.add_argument("--since", default=None)
     p_sim.add_argument("--until", default=None)
     p_sim.add_argument("--json", action="store_true")
+    p_sim.add_argument("--narrate", action="store_true", help="append an api-router prose summary")
     p_sim.set_defaults(func=cmd_simultaneous)
 
     p_hours = sub.add_parser("hours", help="the hours model output")
     p_hours.add_argument("--by", choices=["month", "project"], default="month")
     p_hours.add_argument("--project", default=None)
     p_hours.add_argument("--json", action="store_true")
+    p_hours.add_argument("--narrate", action="store_true", help="append an api-router prose summary")
     p_hours.set_defaults(func=cmd_hours)
 
     p_timeline = sub.add_parser("timeline", help="gantt rows: project x day intensity")
     p_timeline.add_argument("--since", default=None)
     p_timeline.add_argument("--until", default=None)
     p_timeline.add_argument("--json", action="store_true")
+    p_timeline.add_argument("--narrate", action="store_true", help="append an api-router prose summary")
     p_timeline.set_defaults(func=cmd_timeline)
 
     p_search = sub.add_parser("search", help="commits + tickets matching text")
     p_search.add_argument("text")
     p_search.add_argument("--json", action="store_true")
+    p_search.add_argument("--narrate", action="store_true", help="append an api-router prose summary")
     p_search.set_defaults(func=cmd_search)
 
     p_harvest = sub.add_parser("harvest", help="run the configured harvesters")

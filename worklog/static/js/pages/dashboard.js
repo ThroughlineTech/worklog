@@ -9,6 +9,7 @@ import { sparkline, cssVar, emptyState } from "../charts.js";
 import { selectControl, textControl } from "../filters.js";
 import { compactNumber, hoursFmt } from "../format.js";
 import { navigate } from "../router.js";
+import { renderNarration, onNarrateChange } from "../narration.js";
 
 export function renderDashboard(params, query, root) {
   let cancelled = false;
@@ -34,6 +35,17 @@ export function renderDashboard(params, query, root) {
 
   const body = document.createElement("div");
   root.appendChild(body);
+
+  // Narration (ticket 25): a slot below the data. renderNarration is a no-op while the header's
+  // "AI summary" toggle is off (the default). `lastRows` lets the toggle re-narrate the data
+  // already on screen without a reload.
+  const narrateSlot = document.createElement("div");
+  root.appendChild(narrateSlot);
+  let lastRows = null;
+  const unsubNarrate = onNarrateChange(() => {
+    if (lastRows) renderNarration(narrateSlot, lastRows);
+    else narrateSlot.textContent = "";
+  });
 
   selectControl(filterRow, {
     labelText: "Last",
@@ -64,6 +76,8 @@ export function renderDashboard(params, query, root) {
   async function load() {
     status.textContent = "Loading...";
     body.textContent = "";
+    narrateSlot.textContent = "";
+    lastRows = null;
 
     let recentRows, hoursRows, timelineRows;
     try {
@@ -91,6 +105,8 @@ export function renderDashboard(params, query, root) {
 
     if (recentRows.length === 0) {
       emptyState(body, `No activity for "${author}" in the last ${days} days.`);
+      lastRows = recentRows;
+      renderNarration(narrateSlot, recentRows);
       return;
     }
 
@@ -189,11 +205,15 @@ export function renderDashboard(params, query, root) {
 
       grid.appendChild(card);
     }
+
+    lastRows = recentRows;
+    renderNarration(narrateSlot, recentRows);
   }
 
   load();
 
   return () => {
     cancelled = true;
+    unsubNarrate();
   };
 }

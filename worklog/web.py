@@ -135,6 +135,7 @@ import argparse
 import os
 import sqlite3
 from pathlib import Path
+from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -428,6 +429,30 @@ def _run_harvest(
 @app.post("/api/harvest")
 def api_harvest(full: bool = False, sources: str | None = None, machines: str | None = None):
     return _run_harvest(_db_path(), full=full, sources_arg=sources, machines_arg=machines)
+
+
+# ------------------------------------------------------------------------------ narrate route
+# ticket 25 (Phase 5, 5.2): optional prose narration behind the UI toggle. The SPA already holds
+# the query result it rendered, so it POSTs that result back here to be narrated rather than
+# re-running the query - `query.narrate()` (delegating to worklog/narration.py) is result-shaped,
+# not query-shaped. Off by default in the UI; gated by AuthMiddleware like every other route.
+
+
+class NarrateRequest(BaseModel):
+    # The query-core result to narrate - any JSON shape the Section 7 endpoints return (a list of
+    # rows, or a dict of tagged lists). Typed as Any so a list body (e.g. /api/recent's output) is
+    # accepted as-is under the `result` key without a per-endpoint model.
+    result: Any
+
+
+@app.post("/api/narrate")
+def api_narrate(body: NarrateRequest):
+    """Return {"narration": <prose>|null}. null means the api-router is unconfigured or
+    unreachable - the SPA shows a "narration unavailable" note and keeps the data (the ticket's
+    graceful-degradation AC). This is a plain `def`, so FastAPI runs it in a worker thread and the
+    blocking urllib call in narration.py never stalls the event loop (same rationale as
+    _run_harvest above)."""
+    return {"narration": query.narrate(body.result)}
 
 
 # --------------------------------------------------------------------------------- static SPA

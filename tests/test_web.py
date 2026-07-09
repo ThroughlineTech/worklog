@@ -847,3 +847,44 @@ def test_admin_change_password_invalidates_other_sessions(tmp_path, monkeypatch)
 
     assert client_b.get("/api/recent", params={"days": 14}).status_code == 401
     assert client_a.get("/api/recent", params={"days": 14}).status_code == 200
+
+
+# ------------------------------------------------------------------------------ POST /api/narrate
+# ticket 25 (Phase 5, 5.2): optional narration. query.narrate() is stubbed so no api-router is
+# contacted - the route contract under test is "pass result through, return {narration}".
+
+
+def test_api_narrate_returns_narration(tmp_path, monkeypatch):
+    db_path = _empty_migrated_db(tmp_path / "narr.db")
+    seen = {}
+
+    def fake_narrate(result, **kwargs):
+        seen["result"] = result
+        return "You worked on pA and pB."
+
+    monkeypatch.setattr(query, "narrate", fake_narrate)
+    client = _authed_client(db_path, monkeypatch)
+
+    resp = client.post("/api/narrate", json={"result": [{"project_slug": "pA"}]})
+    assert resp.status_code == 200
+    assert resp.json() == {"narration": "You worked on pA and pB."}
+    assert seen["result"] == [{"project_slug": "pA"}]  # the posted result reached narrate()
+
+
+def test_api_narrate_null_when_unavailable(tmp_path, monkeypatch):
+    db_path = _empty_migrated_db(tmp_path / "narr.db")
+    monkeypatch.setattr(query, "narrate", lambda result, **k: None)
+    client = _authed_client(db_path, monkeypatch)
+
+    resp = client.post("/api/narrate", json={"result": {"x": 1}})
+    assert resp.status_code == 200
+    assert resp.json() == {"narration": None}
+
+
+def test_api_narrate_unauthenticated_is_401(tmp_path, monkeypatch):
+    db_path = _empty_migrated_db(tmp_path / "narr.db")
+    monkeypatch.setattr(query, "narrate", lambda result, **k: "should not run")
+    client = _client(db_path, monkeypatch)  # not logged in
+
+    resp = client.post("/api/narrate", json={"result": {"x": 1}})
+    assert resp.status_code == 401

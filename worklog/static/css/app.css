@@ -79,6 +79,55 @@ a:visited { color: var(--series-1); }
   color: #fff;
 }
 
+/* AI narration toggle (ticket 25) - single button, styled like the theme toggle. */
+.narrate-toggle button {
+  border: 1px solid var(--border);
+  background: var(--surface-1);
+  color: var(--text-secondary);
+  padding: 5px 9px;
+  font-size: 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.narrate-toggle button.active {
+  background: var(--series-1);
+  color: #fff;
+  border-color: var(--series-1);
+}
+
+/* AI narration panel (ticket 25): the prose summary that appears below a page's data. */
+.narration-panel {
+  margin: 14px 0 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--series-1);
+  border-radius: 8px;
+  background: var(--surface-1);
+}
+
+.narration-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--series-1);
+  margin-bottom: 4px;
+}
+
+.narration-text {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--text-primary);
+}
+
+.narration-panel.narration-unavailable {
+  border-left-color: var(--border);
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
 .app-main {
   max-width: 1180px;
   margin: 0 auto;

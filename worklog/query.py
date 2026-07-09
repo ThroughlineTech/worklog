@@ -446,16 +446,18 @@ def search(conn: sqlite3.Connection, text: str) -> dict:
 # -------------------------------------------------------------------------- 7. narrate()
 
 
-def narrate(result):
-    """Optional prose narration over a query-core result (Phase 5, off by default).
+def narrate(result, **kwargs):
+    """Optional prose narration over a query-core result (Phase 5 / ticket 25, off by default).
 
-    STUB ONLY - deferred to Phase 5 per the ticket body ("narrate(result) -> optional prose
-    (Phase 5, off by default)"). Real narration will call the api-router (Anthropic-shaped)
-    behind a --narrate CLI flag / UI toggle. Returns None (rather than raising) so a caller
-    that always calls narrate() when a flag is set degrades gracefully to "no narration yet"
-    instead of crashing; do not build real narration here.
+    Section 7's `narrate(result)` entry point. Delegates to `worklog.narration` (which holds the
+    Anthropic-shaped api-router request/transport, kept out of this pure-query module), behind the
+    CLI `--narrate` flag and the web UI toggle. Returns None - never raises - when the api-router
+    is unconfigured/unreachable, so the default data-first path is unaffected. `kwargs` forward
+    the narration knobs (apirouter_url, model, env_path, fetch, timeout, max_tokens) for tests.
     """
-    return None
+    from . import narration
+
+    return narration.narrate(result, **kwargs)
 
 
 # ---------------------------------------------------------------- bonus: hours_factors()

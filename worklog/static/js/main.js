@@ -4,6 +4,7 @@
 
 import { api } from "./api.js";
 import { initTheme, mountThemeToggle } from "./theme.js";
+import { mountNarrateToggle } from "./narration.js";
 import { startRouter } from "./router.js";
 import { renderDashboard } from "./pages/dashboard.js";
 import { renderTimeline } from "./pages/timeline.js";
@@ -41,6 +42,10 @@ function buildShell() {
     nav.appendChild(a);
   }
   header.appendChild(nav);
+
+  const narrateSlot = document.createElement("div");
+  header.appendChild(narrateSlot);
+  mountNarrateToggle(narrateSlot);
 
   const themeSlot = document.createElement("div");
   header.appendChild(themeSlot);
