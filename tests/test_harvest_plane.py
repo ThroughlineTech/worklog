@@ -1,0 +1,216 @@
+import urllib.error
+from urllib.parse import parse_qs, urlparse
+
+from worklog import config as configmod
+from worklog import db as dbmod
+from worklog import harvest_plane as hp
+from worklog import seed as seedmod
+
+
+def _db(tmp_path):
+    cfg = configmod.load()
+    conn = dbmod.connect(tmp_path / "w.db")
+    dbmod.apply_migrations(conn)
+    seedmod.seed(conn, cfg)
+    return conn, cfg
+
+
+def _http_404(url):
+    return urllib.error.HTTPError(url, 404, "not found", {}, None)
+
+
+def _http_403(url):
+    return urllib.error.HTTPError(url, 403, "forbidden", {}, None)
+
+
+class FakePlane:
+    """Fake Plane REST transport.
+
+    served_segment selects which work-item path segment this instance serves ('issues' or
+    'work-items'); the other 404s, so the harvester's endpoint fallback is exercised.
+    activities_available=False makes the activity endpoint 404 (a token API that does not
+    expose issue history). forbidden_projects are the project ids whose work items 403 (the
+    token is not a member). Per-item activity fetches are counted to prove incremental skip.
+    """
+
+    def __init__(self, served_segment="issues", activities_available=True,
+                 forbidden_projects=()):
+        self.served_segment = served_segment
+        self.activities_available = activities_available
+        self.forbidden_projects = set(forbidden_projects)
+        self.tokens = []
+        self.work_item_projects = []
+        self.activity_calls = {}
+        self.projects = [
+            {"id": "p-lattice", "name": "Latticeflow", "identifier": "LAT"},
+            {"id": "p-throughline", "name": "Throughline", "identifier": "THR"},
+        ]
+        self.items = {
+            "p-lattice": [
+                {
+                    "id": "i-1",
+                    "name": "Build the thing",
+                    "sequence_id": 7,
+                    "state": {"name": "In Progress"},
+                    "priority": "high",
+                    "assignees": [{"display_name": "Dan Richardson"}],
+                    "estimate_point": 3,
+                    "created_at": "2026-07-01T00:00:00Z",
+                    "updated_at": "2026-07-02T00:00:00Z",
+                    "completed_at": None,
+                },
+            ],
+            "p-throughline": [
+                {
+                    "id": "i-2",
+                    "name": "Internal worklog ticket",
+                    "sequence_id": 8,
+                    "state": {"name": "Backlog"},
+                    "priority": "medium",
+                    "assignees": [],
+                    "estimate_point": None,
+                    "created_at": "2026-07-03T00:00:00Z",
+                    "updated_at": "2026-07-03T01:00:00Z",
+                },
+            ],
+        }
+        self.activities = {
+            "i-1": [
+                {
+                    "field": "state",
+                    "old_value": {"name": "Backlog"},
+                    "new_value": {"name": "In Progress"},
+                    "actor": {"display_name": "Dan Richardson"},
+                    "created_at": "2026-07-02T00:00:00Z",
+                },
+                {"field": "priority", "old_value": "low", "new_value": "high"},
+            ],
+            "i-2": [],
+        }
+
+    def _page(self, results):
+        return {"next_page_results": False, "next_cursor": "", "results": results}
+
+    def __call__(self, url, token):
+        self.tokens.append(token)
+        parsed = urlparse(url)
+        qs = parse_qs(parsed.query)
+        path = parsed.path
+        if path == "/api/v1/workspaces/throughline/projects/":
+            assert qs["per_page"] == ["100"]
+            return self._page(self.projects)
+        if path.endswith("/activities/"):
+            if not self.activities_available:
+                raise _http_404(url)
+            item_id = path.split("/")[-3]
+            self.activity_calls[item_id] = self.activity_calls.get(item_id, 0) + 1
+            return self._page(self.activities[item_id])
+        if path.endswith(f"/{self.served_segment}/"):
+            project_id = path.split("/")[-3]
+            if project_id in self.forbidden_projects:
+                raise _http_403(url)
+            self.work_item_projects.append(project_id)
+            assert qs["expand"] == ["assignees,state"]
+            return self._page(self.items[project_id])
+        if path.endswith("/issues/") or path.endswith("/work-items/"):
+            raise _http_404(url)  # the segment this instance does NOT serve
+        raise AssertionError(f"unexpected Plane URL {url}")
+
+
+def test_plane_harvest_enumerates_projects_tickets_and_state_events(tmp_path):
+    conn, cfg = _db(tmp_path)
+    fake = FakePlane()
+
+    counts = hp.harvest(conn, cfg, "https://plane.example", "throughline", "token",
+                        fetch_json=fake)
+
+    assert counts == {"projects": 2, "tickets": 2, "events": 1, "skipped_projects": 0}
+    assert set(fake.work_item_projects) == {"p-lattice", "p-throughline"}
+    assert set(fake.tokens) == {"token"}
+
+    tickets = {r["identifier"]: r for r in conn.execute(
+        "SELECT identifier, title, state, assignee, estimate, project_slug, url "
+        "FROM plane_tickets")}
+    assert tickets["LAT-7"]["project_slug"] == "latticeflow"
+    assert tickets["LAT-7"]["state"] == "In Progress"
+    assert tickets["LAT-7"]["assignee"] == "Dan Richardson"
+    assert tickets["LAT-7"]["estimate"] == 3.0
+    assert tickets["LAT-7"]["url"].endswith("/throughline/projects/p-lattice/issues/7")
+    assert tickets["THR-8"]["project_slug"] == "throughline-misc"
+
+    event = conn.execute("SELECT * FROM plane_events").fetchone()
+    assert event["ticket_id"] == "i-1"
+    assert event["from_state"] == "Backlog"
+    assert event["to_state"] == "In Progress"
+    assert event["actor"] == "Dan Richardson"
+    assert event["at_utc"] == "2026-07-02T00:00:00+00:00"
+
+
+def test_plane_harvest_is_idempotent_for_tickets_and_events(tmp_path):
+    conn, cfg = _db(tmp_path)
+    fake = FakePlane()
+
+    hp.harvest(conn, cfg, "https://plane.example", "throughline", "token",
+               fetch_json=fake)
+    hp.harvest(conn, cfg, "https://plane.example", "throughline", "token",
+               fetch_json=fake)
+
+    assert conn.execute("SELECT COUNT(*) FROM plane_tickets").fetchone()[0] == 2
+    assert conn.execute("SELECT COUNT(*) FROM plane_events").fetchone()[0] == 1
+
+
+def test_plane_harvest_falls_back_to_work_items_segment(tmp_path):
+    """A Plane instance that only serves /work-items/ (not /issues/) still harvests."""
+    conn, cfg = _db(tmp_path)
+    fake = FakePlane(served_segment="work-items")
+
+    counts = hp.harvest(conn, cfg, "https://plane.example", "throughline", "token",
+                        fetch_json=fake)
+
+    assert counts == {"projects": 2, "tickets": 2, "events": 1, "skipped_projects": 0}
+    assert set(fake.work_item_projects) == {"p-lattice", "p-throughline"}
+
+
+def test_plane_harvest_tolerates_missing_activities_endpoint(tmp_path):
+    """A token API that 404s issue activities must not crash - events just stay empty."""
+    conn, cfg = _db(tmp_path)
+    fake = FakePlane(activities_available=False)
+
+    counts = hp.harvest(conn, cfg, "https://plane.example", "throughline", "token",
+                        fetch_json=fake)
+
+    assert counts["tickets"] == 2
+    assert counts["events"] == 0
+    assert conn.execute("SELECT COUNT(*) FROM plane_events").fetchone()[0] == 0
+
+
+def test_plane_incremental_skips_activities_for_unchanged_tickets(tmp_path):
+    conn, cfg = _db(tmp_path)
+    fake = FakePlane()
+
+    hp.harvest(conn, cfg, "https://plane.example", "throughline", "token", fetch_json=fake)
+    assert fake.activity_calls["i-1"] == 1  # fetched on first run
+
+    hp.harvest(conn, cfg, "https://plane.example", "throughline", "token", fetch_json=fake)
+    assert fake.activity_calls["i-1"] == 1  # unchanged updated_at -> activities skipped
+
+    # --full ignores the high-water and rebuilds every ticket's events.
+    hp.harvest(conn, cfg, "https://plane.example", "throughline", "token",
+               fetch_json=fake, full=True)
+    assert fake.activity_calls["i-1"] == 2
+    assert conn.execute("SELECT COUNT(*) FROM plane_events").fetchone()[0] == 1
+
+
+def test_plane_harvest_skips_forbidden_projects(tmp_path):
+    """A project the token is not a member of (work-items 403) is skipped, not fatal."""
+    conn, cfg = _db(tmp_path)
+    fake = FakePlane(forbidden_projects={"p-lattice"})
+
+    counts = hp.harvest(conn, cfg, "https://plane.example", "throughline", "token",
+                        fetch_json=fake)
+
+    assert counts["skipped_projects"] == 1
+    assert counts["tickets"] == 1  # only p-throughline's accessible ticket
+    assert fake.work_item_projects == ["p-throughline"]
+    idents = [r[0] for r in conn.execute("SELECT identifier FROM plane_tickets")]
+    assert idents == ["THR-8"]

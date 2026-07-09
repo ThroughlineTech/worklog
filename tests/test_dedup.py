@@ -2,6 +2,7 @@
 and author crediting (only Dan; Alex + upstream-fork authors kept separate)."""
 
 import subprocess
+from pathlib import Path
 
 from worklog import config as configmod
 from worklog import db as dbmod
@@ -11,6 +12,8 @@ from worklog import seed as seedmod
 from worklog import store
 
 LOOM_ROOT = "e2bd729f696b"  # abbreviated shared root from Section 4.2 / worklog.toml
+GIT_BASH = Path("C:/Program Files/Git/bin/bash.exe")
+BASH = str(GIT_BASH) if GIT_BASH.exists() else "bash"
 
 
 def _db(tmp_path):
@@ -135,7 +138,7 @@ def test_two_local_repos_sharing_a_real_root_do_not_collapse(tmp_path):
     conn.commit()
 
     def runner(target, key, remote_cmd, stdin_data, **kw):
-        p = subprocess.run(["bash", str(gs.SCAN_SH), str(src), "2026-01-01"],
+        p = subprocess.run([BASH, str(gs.SCAN_SH), str(src), "2026-01-01"],
                            stdin=subprocess.DEVNULL, capture_output=True, text=True,
                            encoding="utf-8", errors="replace")
         return p.returncode, p.stdout, p.stderr

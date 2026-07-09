@@ -381,8 +381,28 @@ Landed on branch `worklog-phase1-git-core` (tickets 1.1-1.5), `python3 -m pytest
       --all counts remote-tracking) and is asserted informationally - see `docs/ORACLE-GATE.md`.
 
 ### Phase 2 - Plane + GitHub
-- [ ] plane harvester (tickets + state events; map to project_slug).
-- [ ] github harvester (PRs, issues, repo list, languages).
+- [x] plane harvester (tickets + state events; map to project_slug).
+      DONE (code): `worklog/harvest_plane.py` enumerates all projects in the workspace, harvests
+      work items + state-change activities, reads Plane token/base URL from `/etc/worklog/.env`,
+      and maps Plane projects through `worklog.toml [plane.project_slugs]` + seeded project data.
+      Tolerates either work-item endpoint segment (`/issues/` then `/work-items/`) and a missing
+      activity endpoint (404 -> no events, no crash). Incremental: per-project high-water skips
+      the activities fetch for unchanged tickets; `--full` rebuilds. Idempotent upserts.
+- [x] github harvester (PRs, issues, repo list, languages).
+      DONE (code): `worklog/harvest_github.py` lists configured GitHub accounts/access-visible
+      repos, enriches `repos` with `github_full_name` / `is_fork` / primary language, and stores
+      PRs + non-PR issues with idempotent upserts. PAT is read from `/etc/worklog/.env`.
+      Incremental: per-repo high-water passes `since` to issues, early-stops the updated-sorted
+      PR scan, and skips the language refetch for known repos; `--full` refetches.
+- [x] **LIVE GATE (hub) - PASSED 2026-07-08.** Ran on hub (LXC 111) against live Plane
+      + GitHub. Results: Plane 32 projects (21 with tickets, 10 private-to-token skipped), 2,719
+      tickets, 6,233 state events, 0 tickets with a NULL project_slug; GitHub 63 repos enriched
+      (60 with a primary_language), 89 PRs, 1 issue. `tests/test_phase2_live.py` 6/6 pass. The
+      live run found and fixed three defects invisible to the mocked tests: (1) Plane is behind
+      Cloudflare, which 403'd (error 1010) the default urllib User-Agent - both harvesters now
+      send one; (2) 10 of 32 projects 403 (token not a member) - the harvester now skips them
+      instead of aborting; (3) transient 429/5xx now retried with backoff. The
+      `[plane.project_slugs]` map was completed from the run. See [docs/PHASE2-GATE.md](PHASE2-GATE.md).
 
 ### Phase 3 - Query core + CLI
 - [ ] Implement the Section 7 query functions + hours view.
