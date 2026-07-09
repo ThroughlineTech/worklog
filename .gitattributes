@@ -1,0 +1,3 @@
+# Shell scripts MUST stay LF: scan.sh is piped to `bash -s` on remote mac/linux targets,
+# where a stray CR breaks parsing. Keep POSIX scripts LF regardless of platform checkout.
+*.sh text eol=lf

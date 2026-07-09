@@ -75,12 +75,14 @@ def default_ssh_runner(target, key, remote_cmd, stdin_data,
                        connect_timeout=CONNECT_TIMEOUT, run_timeout=RUN_TIMEOUT):
     """Run one SSH command; return (returncode, stdout, stderr). Never raises on offline."""
     cmd = build_ssh_argv(target, key, remote_cmd, connect_timeout)
+    # Send the script as raw LF bytes: a text-mode pipe on a Windows orchestrator would
+    # translate \n -> \r\n, and the stray \r breaks POSIX `bash -s` on the remote (mac/linux).
+    payload = stdin_data.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
     try:
-        proc = subprocess.run(
-            cmd, input=stdin_data, capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=run_timeout,
-        )
-        return proc.returncode, proc.stdout, proc.stderr
+        proc = subprocess.run(cmd, input=payload, capture_output=True, timeout=run_timeout)
+        return (proc.returncode,
+                proc.stdout.decode("utf-8", "replace"),
+                proc.stderr.decode("utf-8", "replace"))
     except subprocess.TimeoutExpired:
         return 124, "", f"timeout after {run_timeout}s"
     except OSError as e:
