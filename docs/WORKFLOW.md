@@ -394,11 +394,15 @@ Landed on branch `worklog-phase1-git-core` (tickets 1.1-1.5), `python3 -m pytest
       PRs + non-PR issues with idempotent upserts. PAT is read from `/etc/worklog/.env`.
       Incremental: per-repo high-water passes `since` to issues, early-stops the updated-sorted
       PR scan, and skips the language refetch for known repos; `--full` refetches.
-- [ ] **LIVE GATE (hub) - NOT YET RUN.** The two harvesters above are proven only by hermetic
-      tests against mocked transports; a mock cannot confirm the real API contract (Plane
-      endpoint name, activity availability, project->slug coverage, PAT scope). Run the live
-      gate on the hub and complete the `[plane.project_slugs]` map before Phase 2 is truly done:
-      see [docs/PHASE2-GATE.md](PHASE2-GATE.md) and `tests/test_phase2_live.py`.
+- [x] **LIVE GATE (hub) - PASSED 2026-07-08.** Ran on hub (LXC 111) against live Plane
+      + GitHub. Results: Plane 32 projects (21 with tickets, 10 private-to-token skipped), 2,719
+      tickets, 6,233 state events, 0 tickets with a NULL project_slug; GitHub 63 repos enriched
+      (60 with a primary_language), 89 PRs, 1 issue. `tests/test_phase2_live.py` 6/6 pass. The
+      live run found and fixed three defects invisible to the mocked tests: (1) Plane is behind
+      Cloudflare, which 403'd (error 1010) the default urllib User-Agent - both harvesters now
+      send one; (2) 10 of 32 projects 403 (token not a member) - the harvester now skips them
+      instead of aborting; (3) transient 429/5xx now retried with backoff. The
+      `[plane.project_slugs]` map was completed from the run. See [docs/PHASE2-GATE.md](PHASE2-GATE.md).
 
 ### Phase 3 - Query core + CLI
 - [ ] Implement the Section 7 query functions + hours view.

@@ -80,6 +80,20 @@ The second re-run (no `--full`) is the incremental check: row counts must be unc
 run must be materially cheaper (activities/languages skipped). `--full` always forces a complete
 rescan; run it periodically so a ticket edited without a bumped `updated_at` is not missed.
 
+## Last run (2026-07-08, hub LXC 111) - PASSED
+
+- Plane: `projects=32, tickets=2719, events=6233, skipped_projects=10`; 21 projects have
+  tickets, 0 tickets with a NULL project_slug (map completed in `worklog.toml`).
+- GitHub: `repos=63, prs=89, issues=1`; 60 repos carry a primary_language.
+- `tests/test_phase2_live.py`: 6 passed.
+- Three defects the mocked tests could not catch, found and fixed on this run:
+  1. Plane is behind Cloudflare -> default urllib User-Agent 403'd (error 1010). Both
+     harvesters now send `User-Agent: worklog-harvester/1.0`.
+  2. 10 of 32 workspace projects 403 on work-items (token is not a member). The harvester
+     now skips a forbidden project (counts `skipped_projects`) instead of aborting.
+  3. Transient 429/5xx are retried with backoff (Plane 403 is NOT retried - it is the
+     permanent per-project denial in #2).
+
 ## Note on secrets
 
 The harvesters read the token/PAT ONLY from `/etc/worklog/.env` (mode 0600, git-ignored). No
