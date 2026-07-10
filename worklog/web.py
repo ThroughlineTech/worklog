@@ -398,6 +398,21 @@ def api_search(q: str, conn: sqlite3.Connection = Depends(get_conn)):
     return query.search(conn, q)
 
 
+# ticket 41 (Phase 6, 6.11): thin listing routes the Report SPA page's pickers need - the
+# group/family/project lists no other endpoint exposes. Auto-gated by AuthMiddleware like every
+# route above; plain one-line `def`s mirroring the query routes.
+
+
+@app.get("/api/groups")
+def api_groups(conn: sqlite3.Connection = Depends(get_conn)):
+    return query.groups(conn)
+
+
+@app.get("/api/projects")
+def api_projects(conn: sqlite3.Connection = Depends(get_conn)):
+    return query.project_list(conn)
+
+
 # ------------------------------------------------------------------------------- harvest route
 
 

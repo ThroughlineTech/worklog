@@ -583,3 +583,112 @@ table.data-table tbody tr:hover { background: var(--hover-wash); }
 
 .logout-btn:hover { background: var(--hover-wash); color: var(--text-primary); }
 
+/* ---------------------------------------------------------------------- report page (6.11) */
+
+.report-picker select[multiple].report-adhoc {
+  font-family: inherit;
+  font-size: 13px;
+  min-width: 220px;
+  padding: 4px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--page-plane);
+  color: var(--text-primary);
+}
+
+.report-generate { padding: 6px 14px; }
+
+.report-headline { display: inline-block; margin-bottom: 14px; }
+.report-headline .stat-row { margin: 0; }
+
+.report-actions {
+  display: flex;
+  gap: 8px;
+  margin: 0 0 16px;
+}
+
+.report-progress {
+  margin: 6px 0 14px;
+  padding-left: 18px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.report-progress li { padding: 1px 0; }
+
+/* ---------------------------------------------------------------------- markdown render (6.11) */
+/* Output of markdown.js. Colors are roles only (tokens.css), never raw hex. */
+
+.report-markdown { padding: 8px 18px 14px; }
+
+.markdown-body {
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--text-primary);
+  overflow-x: auto;
+}
+
+.markdown-body h1 { font-size: 20px; margin: 18px 0 8px; }
+.markdown-body h2 { font-size: 17px; margin: 20px 0 8px; }
+.markdown-body h3 { font-size: 15px; margin: 16px 0 6px; }
+.markdown-body h4,
+.markdown-body h5,
+.markdown-body h6 { font-size: 14px; margin: 14px 0 6px; }
+
+.markdown-body h1:first-child,
+.markdown-body h2:first-child,
+.markdown-body h3:first-child { margin-top: 4px; }
+
+.markdown-body p { margin: 8px 0; }
+
+.markdown-body ul,
+.markdown-body ol { margin: 8px 0; padding-left: 22px; }
+
+.markdown-body li { margin: 2px 0; }
+
+.markdown-body code {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  background: var(--hover-wash);
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+
+.markdown-body pre {
+  background: var(--hover-wash);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  overflow-x: auto;
+}
+
+.markdown-body pre code {
+  background: none;
+  padding: 0;
+  font-size: 12.5px;
+}
+
+.markdown-body table.md-table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 13px;
+  margin: 10px 0;
+}
+
+.markdown-body table.md-table th,
+.markdown-body table.md-table td {
+  border-bottom: 1px solid var(--gridline);
+  padding: 5px 8px;
+  text-align: left;
+}
+
+.markdown-body table.md-table th {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.markdown-body table.md-table tbody tr:hover { background: var(--hover-wash); }
+

@@ -11,6 +11,7 @@ import { renderTimeline } from "./pages/timeline.js";
 import { renderSpotlight } from "./pages/spotlight.js";
 import { renderSimultaneity } from "./pages/simultaneity.js";
 import { renderQuery } from "./pages/query.js";
+import { renderReport } from "./pages/report.js";
 import { renderAdmin } from "./pages/admin.js";
 
 initTheme();
@@ -20,6 +21,7 @@ const NAV = [
   ["/timeline", "Timeline"],
   ["/simultaneity", "Simultaneity"],
   ["/query", "Query"],
+  ["/report", "Report"],
   ["/admin", "Admin"],
 ];
 
@@ -85,6 +87,7 @@ registerRoute("/timeline", renderTimeline);
 registerRoute("/project/:slug", renderSpotlight);
 registerRoute("/simultaneity", renderSimultaneity);
 registerRoute("/query", renderQuery);
+registerRoute("/report", renderReport);
 registerRoute("/admin", renderAdmin);
 
 startRouter(root);

@@ -1016,3 +1016,76 @@ def test_api_report_unknown_job_404(tmp_path, monkeypatch):
 
     assert resp.status_code == 404
     assert resp.json()["detail"] == "unknown report job"
+
+
+# ================================================================================= ticket 41
+# 6.11 - Report SPA supporting routes: GET /api/projects + GET /api/groups feed the Report page's
+# selection pickers (the group/family/single/ad-hoc controls). Both are auto-gated by
+# AuthMiddleware like every other route; each body just calls the matching query-core function, so
+# the tests check the JSON body against query.project_list/query.groups on the same db.
+
+
+def _seed_group(db_path):
+    """Seed a report_groups registry so query.groups() has a group to return (the shared
+    _fixture_db does not touch report_groups). Ordinal order is the members' listed order."""
+    conn = dbmod.connect(db_path)
+    conn.executescript(
+        """
+        INSERT INTO report_groups(group_slug, project_slug, ordinal) VALUES
+          ('lending','pA',0),
+          ('lending','pB',1);
+        """
+    )
+    conn.commit()
+    conn.close()
+    return db_path
+
+
+def test_api_projects_matches_query_core(tmp_path, monkeypatch):
+    db_path = _seed_projects(_fixture_db(tmp_path))  # _fixture_db seeds repos, not projects
+    client = _authed_client(db_path, monkeypatch)
+
+    resp = client.get("/api/projects")
+
+    assert resp.status_code == 200
+    conn = _query_conn(db_path)
+    try:
+        expected = query.project_list(conn)
+    finally:
+        conn.close()
+    assert resp.json() == expected
+    assert {p["project_slug"] for p in resp.json()} == {"pA", "pB"}
+    # the pickers rely on exactly these fields being present on each row
+    assert set(resp.json()[0].keys()) == {
+        "project_slug", "display_name", "family", "domain", "status",
+    }
+
+
+def test_api_projects_unauthenticated_is_401(tmp_path, monkeypatch):
+    db_path = _seed_projects(_fixture_db(tmp_path))
+    client = _client(db_path, monkeypatch)  # never logged in
+
+    assert client.get("/api/projects").status_code == 401
+
+
+def test_api_groups_matches_query_core(tmp_path, monkeypatch):
+    db_path = _seed_group(_seed_projects(_fixture_db(tmp_path)))
+    client = _authed_client(db_path, monkeypatch)
+
+    resp = client.get("/api/groups")
+
+    assert resp.status_code == 200
+    conn = _query_conn(db_path)
+    try:
+        expected = query.groups(conn)
+    finally:
+        conn.close()
+    assert resp.json() == expected
+    assert resp.json() == [{"group_slug": "lending", "members": ["pA", "pB"]}]
+
+
+def test_api_groups_unauthenticated_is_401(tmp_path, monkeypatch):
+    db_path = _fixture_db(tmp_path)
+    client = _client(db_path, monkeypatch)  # never logged in
+
+    assert client.get("/api/groups").status_code == 401

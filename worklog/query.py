@@ -631,6 +631,23 @@ def groups(conn: sqlite3.Connection) -> list[dict]:
     return [{"group_slug": g, "members": m} for g, m in out.items()]
 
 
+def project_list(conn: sqlite3.Connection) -> list[dict]:
+    """All projects with the picker-relevant metadata (Section 6.11 report page).
+
+    Returns [{"project_slug", "display_name", "family", "domain", "status"}], one dict per
+    project, ORDER BY project_slug. A thin listing accessor the Report SPA page needs to build
+    its selection controls (a single project picker, an ad-hoc multi-select, and the distinct
+    `family` list) - no other query function exposes the projects registry itself. Not one of
+    the Section 7 seven functions; a small convenience accessor over the projects table (plus
+    its 0005 `domain` column), in the same spirit as hours_factors()/groups() above.
+    """
+    return _rows(
+        conn,
+        "SELECT project_slug, display_name, family, domain, status FROM projects "
+        "ORDER BY project_slug",
+    )
+
+
 def resolve_projects(
     conn: sqlite3.Connection,
     group: str | None = None,

@@ -75,6 +75,32 @@ async function postJSON(path, body) {
   return resp.json();
 }
 
+// POST with params carried as a QUERY string (not a JSON body) - the /api/report endpoint reads
+// query params, matching the CLI/other trigger routes. Redirects on 401 exactly like getJSON,
+// since (unlike postJSON's login/logout callers) these are only ever called from an
+// already-authenticated SPA page where a 401 means "session expired, bounce to login". Returns
+// the parsed JSON, or throws ApiError on any other non-2xx.
+async function postForm(path, params) {
+  const url = new URL(path, window.location.origin + BASE + "/");
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, v);
+    }
+  }
+  const resp = await fetch(url.pathname + url.search, {
+    method: "POST",
+    headers: { Accept: "application/json" },
+  });
+  if (resp.status === 401) {
+    redirectToLogin();
+    throw new ApiError(401, "not authenticated");
+  }
+  if (!resp.ok) {
+    throw new ApiError(resp.status, await parseErrorDetail(resp));
+  }
+  return resp.json();
+}
+
 export const api = {
   // GET /api/recent?days=&author= -> list[{project_slug, active_days, commits, churn,
   //   top_subjects[], open_tickets}]
@@ -105,6 +131,37 @@ export const api = {
   // GET /api/search?q= -> {commits[], tickets[]}
   search(q) {
     return getJSON("/api/search", { q });
+  },
+
+  // GET /api/groups -> list[{group_slug, members[]}] (ticket 41 report pickers)
+  groups() {
+    return getJSON("/api/groups");
+  },
+
+  // GET /api/projects -> list[{project_slug, display_name, family, domain, status}] (ticket 41)
+  projects() {
+    return getJSON("/api/projects");
+  },
+
+  // POST /api/report?since=&until=&group=&projects=&family=&narrate= -> {job_id, status:"running"}
+  // (ticket 41). Params are QUERY params (the endpoint reads them from the query string, NOT a
+  // JSON body) - see postForm. Exactly one selection axis (group | projects | family) should be
+  // passed; `projects` is a comma-joined slug list. `narrate` is sent explicitly true/false since
+  // the endpoint's own default is True but the UI defaults it OFF.
+  startReport({ since, until, group, projects, family, narrate } = {}) {
+    return postForm("/api/report", {
+      since,
+      until,
+      group,
+      projects,
+      family,
+      narrate: narrate ? "true" : "false",
+    });
+  },
+
+  // GET /api/report/{job_id} -> {status, progress[], result, detail} (ticket 41 poll)
+  reportStatus(jobId) {
+    return getJSON(`/api/report/${encodeURIComponent(jobId)}`);
   },
 
   // POST /api/narrate {result} -> {narration: string|null} (ticket 25). null = api-router
