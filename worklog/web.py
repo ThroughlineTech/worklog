@@ -147,6 +147,12 @@ Judgment calls (documented once here, not repeated per route):
       call. Called out here too because it is the one place this module's auth handling does
       more than "check a cookie": the documented default password plus internet exposure make
       an unthrottled login endpoint a real brute-force target, not just a theoretical one.
+    - **Cache-Control: no-store on every response (bugfix, 2026-07-10).** AuthMiddleware stamps
+      `Cache-Control: no-store` on everything it returns, because Cloudflare's default
+      extension-based caching both served a stale pre-deploy SPA bundle for hours after a code
+      deploy AND replayed an authenticated 200 for a gated .js asset to anonymous clients
+      (an edge-cache bypass of the login gate). Full incident writeup in the inline comment in
+      `AuthMiddleware.dispatch` below.
 """
 
 from __future__ import annotations
@@ -229,9 +235,27 @@ class AuthMiddleware(BaseHTTPMiddleware):
     this is what actually gates the mounted StaticFiles app (`/`, `/css/*`, `/js/*`) as well as
     every FastAPI route, since BaseHTTPMiddleware wraps the whole ASGI app, not just the
     router. `/login.html` and `POST /api/login` are the only two paths let through
-    unconditionally; everything else needs a valid `worklog_session` cookie."""
+    unconditionally; everything else needs a valid `worklog_session` cookie.
+
+    Every response leaving here - gated or public, 200 or 302/401 - is also stamped
+    `Cache-Control: no-store` (see dispatch below for the incident that forced this)."""
 
     async def dispatch(self, request: Request, call_next):
+        response = await self._gate(request, call_next)
+        # No shared/CDN cache may hold ANY response from this app. StaticFiles sends no
+        # Cache-Control, and Cloudflare default-caches .js/.css by extension (~4h edge TTL)
+        # when the origin is silent - which bit twice on 2026-07-10: (a) a code deploy kept
+        # serving the pre-deploy SPA bundle for hours (a browser hard refresh cannot evict an
+        # edge cache), and (b) the edge cached an *authenticated* 200 for /js/main.js and
+        # replayed it to anonymous clients, silently bypassing the login gate this middleware
+        # exists to enforce. `no-store` (not `private`/`no-cache`) because the whole SPA is a
+        # few KB served to a single operator - a blanket "never cache" is worth more here than
+        # any revalidation efficiency. setdefault so a route could still opt into caching
+        # explicitly if one ever needs to.
+        response.headers.setdefault("Cache-Control", "no-store")
+        return response
+
+    async def _gate(self, request: Request, call_next):
         path = request.url.path
         if path in _PUBLIC_PATHS:
             return await call_next(request)

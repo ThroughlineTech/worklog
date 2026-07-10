@@ -62,6 +62,20 @@ ssh root@pve.example.com 'pct exec 111 -- systemctl status worklog-web.service -
 # then browse worklog.example.com -> Report page: pick a window + group, Generate.
 ```
 
+## Cloudflare edge cache (ticket 46)
+
+Since ticket 46 the app stamps `Cache-Control: no-store` on every response (see
+`worklog/web.py`'s AuthMiddleware), so Cloudflare never edge-caches app assets and a deploy
+is visible on the very next page load - no purge, no hard refresh.
+
+Deploying code from BEFORE that fix - or the first deploy OF the fix itself - still needs a
+**one-time manual purge**, because the stale `.js`/`.css` entries already at the edge were
+cached under the old headers (4h TTL) and the edge will not revalidate them on its own:
+Cloudflare dashboard -> zone `example.com` -> Caching -> Purge Everything. A browser
+hard refresh does NOT do this - it only busts the browser's own cache, and the 2026-07-10
+incident behind ticket 46 was exactly that gap (plus the worse half: the edge replayed an
+authenticated 200 for gated assets to anonymous clients, bypassing the login gate).
+
 ## Roll back by hand (if needed later)
 
 ```sh

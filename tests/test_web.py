@@ -705,6 +705,33 @@ def test_docs_reachable_once_authenticated(tmp_path, monkeypatch):
     assert resp.status_code == 200
 
 
+def test_every_response_shape_is_cache_control_no_store(tmp_path, monkeypatch):
+    """Regression test for the 2026-07-10 Cloudflare edge-cache incident (see the inline
+    comment in worklog/web.py's AuthMiddleware.dispatch): with the origin silent on
+    Cache-Control, Cloudflare default-cached gated .js/.css - serving a stale SPA bundle for
+    hours after a deploy and replaying an authenticated 200 to anonymous clients. Every
+    response shape the app can produce must carry `Cache-Control: no-store`: an authenticated
+    static asset and API route, the public login page, and both unauthenticated rejections
+    (the 401 JSON and the 302 redirect)."""
+    db_path = _fixture_db(tmp_path)
+
+    anon = _client(db_path, monkeypatch)
+    for resp in (
+        anon.get("/login.html"),
+        anon.get("/api/recent", params={"days": 14}),
+        anon.get("/js/main.js", follow_redirects=False),
+    ):
+        assert resp.headers.get("cache-control") == "no-store"
+
+    authed = _authed_client(db_path, monkeypatch)
+    for resp in (
+        authed.get("/js/main.js"),
+        authed.get("/api/recent", params={"days": 14}),
+    ):
+        assert resp.status_code == 200
+        assert resp.headers.get("cache-control") == "no-store"
+
+
 def test_authenticated_request_with_bad_cookie_is_401(tmp_path, monkeypatch):
     """A cookie carrying a token that was never issued (garbage / forged) is treated exactly
     like "no cookie" - not a 500."""
