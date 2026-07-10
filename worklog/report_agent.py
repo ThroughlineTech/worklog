@@ -1,0 +1,541 @@
+"""Report agent - map/reduce a report slice into a marketing-skewed markdown report (ticket 6.9).
+
+`worklog.report.build_slice` (6.8) assembles one selection into a structured bundle: the
+DETERMINISTIC NUMBERS (hours by month + cumulative, per-project hours, headline commits/active
+days, the cross-reference index) plus a ranked per-project text CORPUS (docs, manifests, commit
+subjects/bodies, tickets, PRs). This module turns that bundle into the portfolio report Dan
+briefed - "a source for a company website + LinkedIn overhaul, personal-marketing-skewed but
+informational" - in the reference doc's shape: executive summary, effort and hours,
+month-by-month timeline, per-project deep dives, and a cross-reference index.
+
+The CRITICAL split from a naive "ask the model to write the whole thing":
+
+  - EVERY HARD NUMBER is rendered DETERMINISTICALLY from the slice (render_deterministic), never
+    by the model. Hours per month + cumulative, the hours x project x month matrix, per-project
+    commit/active-day counts, and the cross-reference table are all spot-checkable against the
+    slice. The model NEVER invents a number.
+  - The model writes ONLY narrative + per-project technical/feature prose, grounded ONLY in the
+    provided corpus, via a MAP (one dispatch per project) + REDUCE (one assembly dispatch) over
+    the api-router smart tier.
+
+Transport is reused wholesale from worklog.narration (the Anthropic-shaped api-router: POST
+`/v1/chat`, `x-api-key` header, a capability `tier` instead of a raw `model`, NO
+`anthropic-version` - a hard 400 there). Graceful degradation is the invariant, exactly as in
+narration: a missing/unreachable/malformed router NEVER raises - each failed dispatch simply
+yields no prose for that piece, and render_deterministic is the fallback document. `narrated`
+reports whether any AI prose actually made it in.
+
+This module is PURE over the slice: no DB, no SQL, no HTTP except the injected/narration fetch.
+ASCII only.
+"""
+
+from __future__ import annotations
+
+import logging
+import urllib.error
+
+from . import narration
+from . import secrets as secretsmod
+
+_log = logging.getLogger(__name__)
+
+DEFAULT_REPORT_TIER = "smart"
+DEFAULT_REPORT_MAX_TOKENS = 4096
+DEFAULT_PROJECT_CHAR_BUDGET = 8000
+DEFAULT_TIMEOUT = 60.0
+
+_USER_AGENT = "worklog-report/1.0"
+# Cap the assembled REDUCE payload so a portfolio-wide report (many projects, long per-project
+# prose) can't produce an unbounded request body.
+_MAX_REDUCE_CHARS = 32000
+
+_MAP_SYSTEM = (
+    "You write ONE project's deep-dive section for a software developer's personal portfolio and "
+    "LinkedIn overhaul - marketing-skewed but strictly factual. Ground every claim ONLY in the "
+    "corpus provided (project docs, manifests, and recent commit messages); never invent "
+    "features, technologies, dates, or metrics. Open with a one-sentence positioning line that "
+    "uses the project's cross-referrable name, then describe the concrete high-level features as "
+    "technical accomplishments phrased like \"worked on X involving <language/platform> and "
+    "<technology stack>\", inferring the stack from the manifests and languages in the corpus. "
+    "Do NOT state any hours, commit counts, or active-day counts - those are rendered separately "
+    "from exact data. Return markdown PROSE only: no top-level heading and no tables; a short "
+    "lead paragraph plus a few feature bullets is ideal."
+)
+
+_REDUCE_SYSTEM = (
+    "You assemble the top of a software developer's portfolio / marketing report from "
+    "deterministic figures and already-drafted per-project write-ups. Write exactly three parts, "
+    "each under a markdown H2 heading: \"## Executive Summary\" (a compelling, factual overview "
+    "of the whole body of work), \"## Month-by-Month Timeline\" (a short narrative of how the "
+    "work progressed month to month), and \"## Themes\" (cross-cutting technical themes across "
+    "projects). Marketing-skewed but factual. Use ONLY the exact numbers in the DETERMINISTIC "
+    "FIGURES block for any hours, counts, or dates - never invent or alter a figure. Do not "
+    "reproduce the tables; reference the headline numbers in prose. Return markdown only."
+)
+
+
+# --------------------------------------------------------------------- transport (reused)
+
+
+def _resolve_router(apirouter_url, apirouter_key, tier, env_path):
+    """Resolve (url, key, tier) from params, falling back to the hub .env for url/key.
+
+    Mirrors narration's resolution but defaults the tier to DEFAULT_REPORT_TIER ("smart") - the
+    report needs the strong tier regardless of the narration tier in the env. Never raises: a
+    missing/unreadable .env simply leaves url/key unset (dispatch then degrades to deterministic).
+    """
+    url = apirouter_url
+    key = apirouter_key
+    if url is None or key is None:
+        try:
+            env = secretsmod.load_env(env_path) if env_path is not None else secretsmod.load_env()
+        except (OSError, ValueError):
+            env = {}
+        if url is None:
+            url = env.get("APIROUTER_URL")
+        if key is None:
+            key = env.get("APIROUTER_KEY")
+    return url, key, (tier or DEFAULT_REPORT_TIER)
+
+
+def _dispatch(system, user_content, *, url, key, tier, fetch, timeout, max_tokens):
+    """One `/v1/chat` round-trip via narration's transport; return joined text or None.
+
+    Builds the Anthropic-shaped body ({tier, max_tokens, system, messages}) and headers
+    (Content-Type/Accept/User-Agent/x-api-key, NO anthropic-version), calls `fetch or
+    narration._default_fetch`, and parses with narration._extract_text. NEVER raises: any
+    transport/parse failure returns None so the caller degrades to the deterministic fallback.
+    """
+    if not url:
+        return None
+    body = {
+        "tier": tier,
+        "max_tokens": max_tokens,
+        "system": system,
+        "messages": [{"role": "user", "content": user_content}],
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": _USER_AGENT,
+    }
+    if key:
+        headers["x-api-key"] = key  # header-only auth; never logged
+
+    fetch = fetch or narration._default_fetch
+    try:
+        payload = fetch(url, body, headers, timeout)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+        # Log the URL + error only - never the headers (they carry the dash_ key).
+        _log.warning("report_agent: api-router call failed (%s): %s", url, e)
+        return None
+    text = narration._extract_text(payload)
+    if text is None:
+        _log.warning("report_agent: api-router returned no text content")
+    return text
+
+
+# ----------------------------------------------------------------- deterministic helpers
+
+
+def _fmt_hours(h) -> str:
+    """One-decimal hours string ('40.0'); non-numeric -> '0.0'."""
+    try:
+        return f"{float(h):.1f}"
+    except (TypeError, ValueError):
+        return "0.0"
+
+
+def _slug_display_map(slice_bundle) -> dict:
+    """slug -> display_name, from the cross-reference index (then projects as a backstop)."""
+    m: dict = {}
+    for x in slice_bundle.get("cross_reference") or []:
+        m[x["project_slug"]] = x.get("display_name") or x["project_slug"]
+    for p in slice_bundle.get("projects") or []:
+        m.setdefault(p["project_slug"], p.get("display_name") or p["project_slug"])
+    return m
+
+
+def _project_headline(project) -> tuple:
+    """(commit_count, active_days) for one project, straight from its slice corpus."""
+    commits = project.get("commits") or []
+    count = len(commits)
+    days = len({c.get("authored_date_local") for c in commits if c.get("authored_date_local")})
+    return count, days
+
+
+def _project_oneliner(project) -> str:
+    """The deterministic per-project one-liner (also the per-project fallback when no prose)."""
+    slug = project.get("project_slug")
+    name = project.get("display_name") or slug
+    domain = project.get("domain") or "unspecified"
+    status = project.get("status") or "unspecified"
+    commit_count, active_days = _project_headline(project)
+    hours = project.get("hours") or 0.0
+    langs = ", ".join(project.get("languages") or [])
+    tail = f" Languages: {langs}." if langs else ""
+    return (
+        f"{name} - {domain} - {status} - ~{_fmt_hours(hours)}h "
+        f"({commit_count} commits, {active_days} active days).{tail}"
+    )
+
+
+def _render_title(slice_bundle) -> str:
+    since = slice_bundle.get("since")
+    until = slice_bundle.get("until")
+    headline = slice_bundle.get("headline") or {}
+    commits = headline.get("commits", 0)
+    active_days = headline.get("active_days", 0)
+    total_hours = headline.get("hours", 0.0)
+    line = ""
+    if since or until:
+        line = f"Window: {since or 'start'} to {until or 'now'}. "
+    line += (
+        f"{commits} commits across {active_days} active days, "
+        f"~{_fmt_hours(total_hours)} hours total."
+    )
+    return "# Portfolio Report\n\n" + line
+
+
+def _render_exec_stub(slice_bundle) -> str:
+    """Deterministic executive-summary fallback (used when REDUCE is unavailable)."""
+    headline = slice_bundle.get("headline") or {}
+    projects = slice_bundle.get("projects") or []
+    by_project = (slice_bundle.get("hours") or {}).get("by_project") or []
+    name_map = _slug_display_map(slice_bundle)
+    top = [name_map.get(bp["project_slug"], bp["project_slug"]) for bp in by_project[:3]]
+    commits = headline.get("commits", 0)
+    active_days = headline.get("active_days", 0)
+    total_hours = _fmt_hours(headline.get("hours", 0.0))
+    s = (
+        f"Across {len(projects)} project(s), the work spans {commits} commits over "
+        f"{active_days} active days for roughly {total_hours} hours of effort."
+    )
+    if top:
+        s += f" The largest efforts by hours were {', '.join(top)}."
+    return "## Executive Summary\n\n" + s
+
+
+def _render_month_stub(slice_bundle) -> str:
+    """Deterministic month-by-month fallback: per-month hours + commit tallies from the slice."""
+    by_month = (slice_bundle.get("hours") or {}).get("by_month") or []
+    if not by_month:
+        return ""
+    commit_by_month: dict = {}
+    for r in slice_bundle.get("timeline") or []:
+        mo = (r.get("bucket") or "")[:7]
+        commit_by_month[mo] = commit_by_month.get(mo, 0) + (r.get("commits") or 0)
+    out = ["## Month-by-Month Timeline", ""]
+    for m in by_month:
+        mo = m["month"]
+        out.append(f"- {mo}: ~{_fmt_hours(m.get('hours'))}h, {commit_by_month.get(mo, 0)} commits.")
+    return "\n".join(out)
+
+
+def _render_hours_section(slice_bundle) -> str:
+    """The number-bearing effort section: total, monthly + cumulative, and the project x month
+    matrix (whose Total column is the by_project rollup). Every figure is from the slice."""
+    hours = slice_bundle.get("hours") or {}
+    by_month = hours.get("by_month") or []
+    cumulative = hours.get("cumulative") or []
+    rows = hours.get("rows") or []
+    by_project = hours.get("by_project") or []
+    total = hours.get("total", 0.0)
+
+    out = ["## Effort and Hours", "", f"Total estimated effort: ~{_fmt_hours(total)} hours."]
+
+    if by_month:
+        cum_map = {c["month"]: c.get("cumulative_hours", 0.0) for c in cumulative}
+        out += ["", "### Monthly totals", "", "| Month | Hours | Cumulative |", "| --- | ---: | ---: |"]
+        for m in by_month:
+            month = m["month"]
+            out.append(
+                f"| {month} | {_fmt_hours(m.get('hours'))} | {_fmt_hours(cum_map.get(month, 0.0))} |"
+            )
+
+    name_map = _slug_display_map(slice_bundle)
+    months = [m["month"] for m in by_month]
+    proj_order = (
+        [bp["project_slug"] for bp in by_project]
+        if by_project
+        else [p["project_slug"] for p in (slice_bundle.get("projects") or [])]
+    )
+    if months and proj_order:
+        cell = {(r["project_slug"], r["month"]): r.get("hours", 0.0) for r in rows}
+        proj_total = {bp["project_slug"]: bp.get("hours", 0.0) for bp in by_project}
+        out += ["", "### Hours by project and month", ""]
+        out.append("| Project | " + " | ".join(months) + " | Total |")
+        out.append("| --- | " + " | ".join("---:" for _ in months) + " | ---: |")
+        for slug in proj_order:
+            disp = name_map.get(slug, slug)
+            cells = [_fmt_hours(cell.get((slug, mo), 0.0)) for mo in months]
+            out.append(f"| {disp} | " + " | ".join(cells) + f" | {_fmt_hours(proj_total.get(slug, 0.0))} |")
+    return "\n".join(out)
+
+
+def _render_cross_reference(slice_bundle) -> str:
+    """The deterministic cross-reference index TABLE (cross-ref name/id, dirs, status, hrs, domain)."""
+    xref = slice_bundle.get("cross_reference") or []
+    if not xref:
+        return ""
+    out = [
+        "## Cross-Reference Index",
+        "",
+        "| Cross-Ref | Directories | Status | ~Hours | Domain |",
+        "| --- | --- | --- | ---: | --- |",
+    ]
+    for x in xref:
+        slug = x.get("project_slug")
+        name = x.get("display_name") or slug
+        dirs = ", ".join(x.get("dirs") or []) or "-"
+        status = x.get("status") or "-"
+        domain = x.get("domain") or "-"
+        out.append(f"| {name} ({slug}) | {dirs} | {status} | {_fmt_hours(x.get('hours'))} | {domain} |")
+    return "\n".join(out)
+
+
+def _render_project_dives(slice_bundle, project_prose) -> str:
+    """Per-project deep dives: each project's deterministic one-liner heading, then its MAP prose
+    (falling back to the one-liner standing alone when no prose was produced)."""
+    projects = slice_bundle.get("projects") or []
+    if not projects:
+        return ""
+    out = ["## Per-Project Deep Dives", ""]
+    for p in projects:
+        slug = p.get("project_slug")
+        name = p.get("display_name") or slug
+        out += [f"### {name}", "", "_" + _project_oneliner(p) + "_"]
+        prose = project_prose.get(slug)
+        if prose:
+            out += ["", prose.strip()]
+        out.append("")
+    return "\n".join(out).rstrip()
+
+
+def _stitch(slice_bundle, project_prose, reduce_prose) -> str:
+    """Assemble the final markdown from the deterministic sections plus whatever AI prose exists.
+
+    Order: title -> executive summary + month narrative (REDUCE prose, else deterministic stubs)
+    -> deterministic hours section -> per-project deep dives (MAP prose under each one-liner)
+    -> deterministic cross-reference index. render_deterministic() is exactly this with no prose.
+    """
+    parts = [_render_title(slice_bundle)]
+    if reduce_prose:
+        parts.append(reduce_prose.strip())
+    else:
+        parts.append(_render_exec_stub(slice_bundle))
+        parts.append(_render_month_stub(slice_bundle))
+    parts.append(_render_hours_section(slice_bundle))
+    parts.append(_render_project_dives(slice_bundle, project_prose))
+    parts.append(_render_cross_reference(slice_bundle))
+    return "\n\n".join(p for p in parts if p)
+
+
+def render_deterministic(slice_bundle) -> str:
+    """Build the number-bearing markdown report PURELY from the slice - no model, no network.
+
+    This is both the always-present skeleton (title, hours section, per-project one-liners,
+    cross-reference index) and the graceful-degradation fallback document. Every hard number in
+    it is spot-checkable against the slice.
+    """
+    return _stitch(slice_bundle, {}, None)
+
+
+# ---------------------------------------------------------------- map / reduce prompt builders
+
+
+def _build_project_corpus(project, budget) -> tuple:
+    """Return (corpus_text, dropped_or_None), corpus capped to `budget` chars.
+
+    Priority (drop the TAIL, never silently): the already-ranked repo_files (docs -> manifests
+    -> source), then commit subjects+bodies (most-recent-first). Whatever does not fit is dropped
+    and counted by kind so the caller can log it. A single first chunk larger than the whole
+    budget is hard-truncated rather than dropped, so the model still gets some grounding.
+    """
+    slug = project.get("project_slug")
+    chunks = []  # (kind, text)
+    for f in project.get("repo_files") or []:
+        path = f.get("path") or ""
+        lang = f.get("lang") or ""
+        content = f.get("content") or ""
+        chunks.append(("file", f"[file: {path} ({lang})]\n{content}"))
+    for c in project.get("commits") or []:
+        date = c.get("authored_date_local") or ""
+        subject = c.get("subject") or ""
+        body = c.get("body") or ""
+        text = f"[commit {date}] {subject}"
+        if body:
+            text += "\n" + body
+        chunks.append(("commit", text))
+
+    kept: list = []
+    used = 0
+    dropped_files = 0
+    dropped_commits = 0
+    stop = False
+    for kind, text in chunks:
+        add = len(text) + (2 if kept else 0)  # 2 = the "\n\n" join
+        if not stop and used + add <= budget:
+            kept.append(text)
+            used += add
+        else:
+            stop = True
+            if kind == "file":
+                dropped_files += 1
+            else:
+                dropped_commits += 1
+
+    if not kept and chunks:
+        # First chunk alone exceeds the budget: keep a hard-truncated head so there is grounding.
+        kind0, text0 = chunks[0]
+        kept = [text0[:budget]]
+        if kind0 == "file":
+            dropped_files -= 1
+        else:
+            dropped_commits -= 1
+
+    corpus = "\n\n".join(kept)
+    if len(corpus) > budget:
+        corpus = corpus[:budget]
+
+    dropped = None
+    if dropped_files or dropped_commits:
+        dropped = {
+            "project_slug": slug,
+            "dropped_commits": dropped_commits,
+            "dropped_files": dropped_files,
+            "note": (
+                f"corpus for {slug} exceeded the {budget}-char project budget; dropped "
+                f"{dropped_files} file(s) and {dropped_commits} commit(s) from the tail"
+            ),
+        }
+    return corpus, dropped
+
+
+def _build_map_content(project, budget) -> tuple:
+    """Build the MAP user content for one project, guaranteed <= `budget` chars.
+
+    A compact metadata header (name, cross-ref id, domain, status, languages) plus the
+    budget-bounded corpus. All the instructions live in _MAP_SYSTEM, so the user content is
+    almost entirely corpus - the header is sized out of the budget so header+corpus <= budget.
+    """
+    slug = project.get("project_slug")
+    name = project.get("display_name") or slug
+    domain = project.get("domain") or "unspecified"
+    status = project.get("status") or "unspecified"
+    langs = ", ".join(project.get("languages") or []) or "unspecified"
+    header = (
+        f"Project: {name} (cross-ref id: {slug})\n"
+        f"Domain: {domain}; Status: {status}; Languages: {langs}\n\n"
+        "Corpus (project docs, manifests, and recent commit messages - ground your write-up "
+        "ONLY in the text below):\n\n"
+    )
+    corpus, dropped = _build_project_corpus(project, max(0, budget - len(header)))
+    content = header + corpus
+    return content[:budget], dropped
+
+
+def _build_reduce_content(slice_bundle, project_prose) -> str:
+    """Build the REDUCE user content: the deterministic figures + the drafted per-project prose.
+
+    The model is told to use ONLY these numbers, and to synthesize the per-project drafts into an
+    executive summary + month-by-month narrative + theme rollups. Capped at _MAX_REDUCE_CHARS.
+    """
+    name_map = _slug_display_map(slice_bundle)
+    figures = [
+        _render_title(slice_bundle),
+        _render_hours_section(slice_bundle),
+        _render_cross_reference(slice_bundle),
+        _render_month_stub(slice_bundle),  # timeline highlights (per-month hours + commit tally)
+    ]
+    numbers_block = "\n\n".join(f for f in figures if f)
+
+    drafts = []
+    for p in slice_bundle.get("projects") or []:
+        slug = p.get("project_slug")
+        name = name_map.get(slug, slug)
+        prose = project_prose.get(slug)
+        body = prose.strip() if prose else _project_oneliner(p)
+        drafts.append(f"### {name}\n{body}")
+    drafts_block = "\n\n".join(drafts)
+
+    content = (
+        "DETERMINISTIC FIGURES (use ONLY these exact numbers for any figure you cite; never "
+        "invent counts, hours, or dates):\n\n"
+        + numbers_block
+        + "\n\nPER-PROJECT WRITE-UPS (already drafted; synthesize their themes, do not restate "
+        "each one verbatim):\n\n"
+        + drafts_block
+    )
+    return content[:_MAX_REDUCE_CHARS]
+
+
+# --------------------------------------------------------------------------- public API
+
+
+def generate_report(
+    slice_bundle,
+    *,
+    narrate: bool = True,
+    apirouter_url: str | None = None,
+    apirouter_key: str | None = None,
+    tier: str | None = None,
+    env_path=None,
+    fetch=None,
+    timeout: float = DEFAULT_TIMEOUT,
+    max_tokens: int = DEFAULT_REPORT_MAX_TOKENS,
+    project_char_budget: int = DEFAULT_PROJECT_CHAR_BUDGET,
+) -> dict:
+    """Turn a report slice (worklog.report.build_slice) into a marketing-skewed markdown report.
+
+    PURE over the slice: iterates slice_bundle["projects"] directly, no DB access. Returns
+    {"markdown": str, "narrated": bool, "dropped": [ {project_slug, dropped_commits,
+    dropped_files, note} ... ]}.
+
+    When narrate is True and an api-router is configured/reachable, runs MAP (one smart-tier
+    dispatch per project, over its budget-bounded corpus) + REDUCE (one dispatch that stitches
+    the deterministic figures and per-project prose into the summary/timeline/themes). Every hard
+    number comes from render_deterministic, never the model. NEVER raises: any dispatch that
+    fails or is unconfigured degrades to the deterministic document; `narrated` is True iff at
+    least one AI section was produced.
+    """
+    dropped: list = []
+    projects = slice_bundle.get("projects") or []
+
+    url = key = resolved_tier = None
+    if narrate:
+        url, key, resolved_tier = _resolve_router(apirouter_url, apirouter_key, tier, env_path)
+    dispatch_enabled = bool(narrate and url)
+
+    project_prose: dict = {}
+    reduce_prose = None
+    narrated = False
+
+    if dispatch_enabled:
+        # MAP: one dispatch per project over its budget-bounded corpus; log every drop.
+        for project in projects:
+            slug = project.get("project_slug")
+            content, drop = _build_map_content(project, project_char_budget)
+            if drop:
+                dropped.append(drop)
+                _log.warning("report_agent: %s", drop["note"])
+            prose = _dispatch(
+                _MAP_SYSTEM, content,
+                url=url, key=key, tier=resolved_tier,
+                fetch=fetch, timeout=timeout, max_tokens=max_tokens,
+            )
+            project_prose[slug] = prose
+            if prose:
+                narrated = True
+
+        # REDUCE: a single assembly dispatch over the deterministic figures + per-project prose.
+        reduce_prose = _dispatch(
+            _REDUCE_SYSTEM, _build_reduce_content(slice_bundle, project_prose),
+            url=url, key=key, tier=resolved_tier,
+            fetch=fetch, timeout=timeout, max_tokens=max_tokens,
+        )
+        if reduce_prose:
+            narrated = True
+
+    markdown = _stitch(slice_bundle, project_prose, reduce_prose)
+    return {"markdown": markdown, "narrated": narrated, "dropped": dropped}
