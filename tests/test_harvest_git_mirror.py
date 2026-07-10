@@ -125,6 +125,80 @@ def test_parse_log_handles_binary_and_multifile():
     assert recs[0]["files_changed"] == 2  # binary file counts, contributes 0 lines
     assert recs[0]["is_merge"] == 0
     assert recs[1]["is_merge"] == 1  # two parents
+    # no-body records still yield an empty body (not an error / not None)
+    assert recs[0]["body"] == "" and recs[1]["body"] == ""
+
+
+def test_parse_log_captures_multiline_body_and_churn():
+    # A hand-built record shaped exactly as real git emits it: multi-line body (with an
+    # internal BLANK line) first, then git's blank separator, then the numstat block last.
+    body = "why this matters\nsecond detail line\n\nfinal paragraph after a blank"
+    out = (
+        f"{gm.RS}sha9{gm.FS}2026-02-01T00:00:00-08:00{gm.FS}2026-02-01T00:00:00-08:00"
+        f"{gm.FS}dan@freepdx.com{gm.FS}Dan{gm.FS}p0{gm.FS}subject nine{gm.FS}why this matters\n"
+        "second detail line\n\nfinal paragraph after a blank\n"
+        "\n"                       # git's blank separator between body and numstat
+        "5\t2\tfile.py\n-\t-\timg.png\n"
+    )
+    recs = gm.parse_log(out)
+    assert len(recs) == 1
+    assert recs[0]["subject"] == "subject nine"       # subject untouched by body split
+    assert recs[0]["body"] == body                    # full multi-line body incl. blank line
+    assert recs[0]["insertions"] == 5 and recs[0]["deletions"] == 2  # churn parsed
+    assert recs[0]["files_changed"] == 2
+
+
+def test_harvest_captures_multiline_body_with_numstat(tmp_path, repo_builder):
+    conn = _db(tmp_path)
+    body = "why this change matters\nand a second detail line\n\nfinal paragraph after blank"
+    sha = repo_builder.commit("a.txt", "one\ntwo\nthree\n", *DAN,
+                              "2026-02-10T12:00:00-08:00", "feat with body", body=body)
+    mirror = repo_builder.mirror(tmp_path / "m.git")
+    with conn:
+        gm.harvest_mirror(conn, mirror, "https://github.com/danrichardson/foo.git",
+                          since="2026-01-01")
+    row = conn.execute(
+        "SELECT subject, body, insertions, files_changed, is_merge FROM commits WHERE sha=?",
+        (sha,)).fetchone()
+    assert row["body"] == body                       # (a) full multi-line body captured
+    assert row["subject"] == "feat with body"        # (b) subject still correct
+    assert row["is_merge"] == 0
+    assert (row["insertions"], row["files_changed"]) == (3, 1)  # (c) churn still parses
+
+
+def test_full_backfills_body_for_already_stored_commits(tmp_path, repo_builder):
+    conn = _db(tmp_path)
+    body = "detailed rationale for the change\n\nsecond paragraph of the body"
+    sha = repo_builder.commit("a.txt", "one\n", *DAN, "2026-02-10T12:00:00-08:00",
+                              "feat with body", body=body)
+    mirror = repo_builder.mirror(tmp_path / "m.git")
+    remote = "https://github.com/danrichardson/foo.git"
+    with conn:
+        added = gm.harvest_mirror(conn, mirror, remote, since="2026-01-01")
+    assert added == 1
+
+    # simulate a pre-existing body-less row (e.g. a commit stored before this migration/ticket)
+    with conn:
+        conn.execute("UPDATE commits SET body=NULL WHERE sha=?", (sha,))
+    subj_before = conn.execute(
+        "SELECT subject FROM commits WHERE sha=?", (sha,)).fetchone()[0]
+
+    # an incremental (non-full) re-run adds nothing AND does not backfill the body
+    with conn:
+        again = gm.harvest_mirror(conn, mirror, remote, since="2026-01-01", full=False)
+    assert again == 0
+    assert conn.execute("SELECT body FROM commits WHERE sha=?", (sha,)).fetchone()[0] is None
+
+    # --full backfills the body of the already-stored row WITHOUT re-inserting (added stays 0),
+    # without changing the subject, and without duplicating the row (SHA dedup holds)
+    with conn:
+        again_full = gm.harvest_mirror(conn, mirror, remote, since="2026-01-01", full=True)
+    assert again_full == 0
+    row = conn.execute(
+        "SELECT subject, body FROM commits WHERE sha=?", (sha,)).fetchone()
+    assert row["body"] == body
+    assert row["subject"] == subj_before
+    assert conn.execute("SELECT COUNT(*) FROM commits").fetchone()[0] == 1
 
 
 def _repo(full_name, **extra):

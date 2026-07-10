@@ -35,7 +35,13 @@ DEFAULT_SINCE = "2026-01-01"
 INCREMENTAL_SLACK_DAYS = 14
 RS = "\x1e"   # record separator between commits
 FS = "\x1f"   # field separator within a commit's header line
-_PRETTY = f"{RS}%H{FS}%aI{FS}%cI{FS}%ae{FS}%an{FS}%P{FS}%s"
+# %b (body-only) is LAST so the subject stays at fields[6]; the body may be multi-line and is
+# emitted by git BEFORE the --numstat block, so parse_log splits it off from churn (see below).
+_PRETTY = f"{RS}%H{FS}%aI{FS}%cI{FS}%ae{FS}%an{FS}%P{FS}%s{FS}%b"
+# A numstat line: <ins-or-dash> TAB <del-or-dash> TAB <path>. Used to find the CONTIGUOUS
+# TRAILING run of numstat lines so a multi-line commit body (emitted first) can be separated
+# from the churn block that git appends last.
+_NUMSTAT_RE = re.compile(r"^([0-9]+|-)\t([0-9]+|-)\t")
 
 
 # --------------------------------------------------------------------------- git
@@ -124,7 +130,15 @@ def _root_commit(mirror_dir: str | Path) -> str | None:
 # ----------------------------------------------------------------------- parsing
 
 def parse_log(output: str) -> list[dict]:
-    """Parse `git log --numstat --pretty=<_PRETTY>` output into commit dicts."""
+    """Parse `git log --numstat --pretty=<_PRETTY>` output into commit dicts.
+
+    _PRETTY ends in `...%s{FS}%b`, so in each RS-bounded record the header line's fields[0:7]
+    are the 7 scalar fields and fields[7:] (FS-rejoined) is the FIRST physical line of the
+    (possibly multi-line, possibly empty) commit body. git emits the whole body BEFORE the
+    numstat block, so the body runs from that first line through every line up to the
+    CONTIGUOUS TRAILING run of numstat-shaped lines; that trailing run is the churn block
+    (empty for merges / the merges pass, which carry no --numstat -> whole remainder is body).
+    """
     commits: list[dict] = []
     for chunk in output.split(RS):
         chunk = chunk.strip("\n")
@@ -135,11 +149,20 @@ def parse_log(output: str) -> list[dict]:
         if len(fields) < 7:
             continue
         sha, aI, cI, ae, an, parents, subject = fields[:7]
+        # fields[7:] FS-rejoined is the first body line; degrades to "" when there is no 8th
+        # field (e.g. the no-body synthetic parse_log record) without tightening the guard.
+        body_first = FS.join(fields[7:])
+        rest = lines[1:]
+        # numstat block = the contiguous TRAILING run of numstat lines (git puts body first,
+        # numstat last, nothing after). Edge: a body line that is itself EXACTLY two int-or-dash
+        # tab-separated fields + a path would be miscounted as numstat - a rare, accepted case.
+        cut = len(rest)
+        while cut > 0 and _NUMSTAT_RE.match(rest[cut - 1]):
+            cut -= 1
+        # everything before the numstat block is the body; strip git's trailing blank separator
+        body = "\n".join([body_first, *rest[:cut]]).rstrip("\n")
         ins = dele = files = 0
-        for ln in lines[1:]:
-            ln = ln.strip()
-            if not ln:
-                continue
+        for ln in rest[cut:]:
             parts = ln.split("\t")
             if len(parts) < 3:
                 continue
@@ -151,7 +174,8 @@ def parse_log(output: str) -> list[dict]:
             "sha": sha, "authored_iso": aI, "committed_iso": cI,
             "author_email": ae, "author_name": an,
             "is_merge": 1 if len(parents.split()) > 1 else 0,
-            "subject": subject, "insertions": ins, "deletions": dele, "files_changed": files,
+            "subject": subject, "body": body,
+            "insertions": ins, "deletions": dele, "files_changed": files,
         })
     return commits
 
@@ -223,13 +247,18 @@ def harvest_mirror(conn, mirror_dir, remote_url, since=DEFAULT_SINCE, until=None
         cur = conn.execute(
             "INSERT OR IGNORE INTO commits(sha, repo_id, author_email, author_name, "
             "authored_utc, authored_local, authored_date_local, committed_utc, subject, "
-            "insertions, deletions, files_changed, is_merge) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "body, insertions, deletions, files_changed, is_merge) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (r["sha"], repo_id, r["author_email"], r["author_name"], utc, local,
              date_local, timeutil.normalize(r["committed_iso"], tz_name)[0], r["subject"],
-             r["insertions"], r["deletions"], r["files_changed"], r["is_merge"]),
+             r["body"], r["insertions"], r["deletions"], r["files_changed"], r["is_merge"]),
         )
         added += cur.rowcount
+        # --full backfill: an already-stored commit (rowcount==0, INSERT OR IGNORE left it
+        # untouched) still has body NULL from migration 0005. UPDATE only its body - subject
+        # and all other fields are unchanged, and `added` (INSERT rowcounts only) is unaffected.
+        if full and cur.rowcount == 0:
+            conn.execute("UPDATE commits SET body=? WHERE sha=?", (r["body"], r["sha"]))
         if machine:
             conn.execute(
                 "INSERT OR IGNORE INTO commit_machines(sha, machine) VALUES (?,?)",

@@ -35,13 +35,19 @@ class RepoBuilder:
         _git(["init", "-b", "main"], self.src)
         _git(["config", "commit.gpgsign", "false"], self.src)
 
-    def commit(self, filename, content, email, name, date_iso, subject):
+    def commit(self, filename, content, email, name, date_iso, subject, body=None):
+        # A second -m becomes the commit BODY (git joins them subject\n\nbody); a single
+        # blank line inside `body` survives git's default -m cleanup, so multi-paragraph
+        # bodies round-trip. Backward-compatible: body=None commits subject-only as before.
         (self.src / filename).write_text(content, encoding="utf-8")
         _git(["add", "-A"], self.src)
         env = {"GIT_AUTHOR_DATE": date_iso, "GIT_COMMITTER_DATE": date_iso,
                "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
                "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email}
-        _git(["commit", "-m", subject], self.src, env=env)
+        args = ["commit", "-m", subject]
+        if body is not None:
+            args += ["-m", body]
+        _git(args, self.src, env=env)
         return _git(["rev-parse", "HEAD"], self.src)
 
     def merge_branch(self, base_file, email, name, date_iso):
