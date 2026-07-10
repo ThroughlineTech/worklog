@@ -294,11 +294,22 @@ Query core functions (each returns structured rows; the CLI prints tables/JSON, 
 - `search(text)` -> commits + tickets matching.
 - `narrate(result)` -> optional prose summary via api-router (behind `--narrate` / a UI toggle; off by default).
 
+Report surface (Phase 6 - report generation from the continuously-harvested corpus):
+- `hours_window(since, until, projects=None)` -> date-windowed, group-aware hours (per-(month,project) rows + per-month + cumulative). Whole-history call equals `v_hours` row-for-row; whole-month windows reconcile exactly, partial months prorate by active-days-in-window. The canonical `v_hours` / ~982h oracle is untouched (6.7).
+- `groups()` / `resolve_projects(group|projects|family)` / `project_list()` -> the report selection axes: named `[groups]` theme registry (Themes A-F), families, single/ad-hoc project sets; resolve to an ordered slug set (unknown -> ValueError -> 400) (6.6).
+- `report.build_slice(since, until, group|projects|family)` -> ONE structured bundle for a selection: the deterministic numbers (reusing the query core + `hours_window`) PLUS the corpus text (commit bodies, repo_files, ticket descriptions + comments, PR/issue bodies, tags), plus a per-project size estimate; supports a single-project slice (6.8).
+- `report_agent.generate_report(slice, narrate=True)` -> marketing-skewed markdown via the api-router smart tier (map per-project + reduce assembly), budget-bounding each project's corpus. Hard numbers are rendered deterministically from the slice (never the model); an unconfigured/unreachable api-router degrades to a numbers-only document and never raises (6.9).
+
 CLI: `worklog recent --days 14`, `worklog project rejog-ios --by week`, `worklog simultaneous --by month`,
 `worklog hours --by month`, `worklog harvest [--full] [--sources git,plane,github] [--machines ...]`.
+(Report generation is web-first per Dan; a `worklog report` subcommand is deliberately out of scope, trivial to add later on the same core.)
 
 Web endpoints mirror these: `GET /api/recent?days=`, `/api/project/{slug}?by=`, `/api/simultaneous?by=`,
 `/api/hours?by=`, `/api/timeline?since=&until=`, `/api/search?q=`, `POST /api/harvest`.
+Report endpoints (Phase 6): `POST /api/report?since=&until=&group=&projects=&family=&narrate=` starts a job
+(returns `{job_id}`; job+poll because the map-reduce agent run makes many api-router calls) and
+`GET /api/report/{job_id}` polls status/progress/result (markdown + the deterministic data sections for charts);
+`GET /api/groups`, `GET /api/projects` back the page's pickers. All behind the same AuthMiddleware.
 
 ### Web UI pages (use the `dataviz` skill for every chart; theme-aware light/dark)
 1. **Dashboard** - "last N days": active-project cards, hours, sparklines, top commits + open tickets.
@@ -310,6 +321,14 @@ Web endpoints mirror these: `GET /api/recent?days=`, `/api/project/{slug}?by=`, 
    `worklog.example.com`), so it sits behind a login; a minimal admin panel changes the password
    (default `w0rkl0gpassw0rd` until changed). Keep auth simple (single admin credential + session cookie); the
    harvest-trigger endpoints (`POST /api/harvest`) live behind it too.
+7. **Report** (added Phase 6) - arbitrary report generation over the harvested corpus, reproducing a
+   document like `~/src/PORTFOLIO_AND_TIMELINE_2026-H1.md` filtered by date window and a project / named
+   group / family / ad-hoc project set. Controls: date range + a group/family/single/ad-hoc selector + an
+   AI-narrative on/off toggle (off by default). Generate calls `POST /api/report` (job+poll with progress);
+   the result is a HYBRID - hard numbers (per-month + cumulative hours, hours x project x month, cross-ref
+   index, timeline) are deterministic from the slice and render as charts (monthly-hours bars, hours x
+   project x month heatmap, Gantt timeline, co-occurrence heatmap), while the narrative + per-project
+   deep dives are AI-generated. Export the report to markdown.
 
 ---
 
@@ -527,6 +546,45 @@ Landed on branch `worklog-phase3-query-cli` (tickets 3.1-3.2), `python3 -m pytes
       `hub/journald-worklog.conf` bounds the journal the harvest/web services log to.
       `hub/install-backups.sh` + `docs/DEPLOY-BACKUPS.md` are the deploy+restore runbook.
       `tests/test_backup.py` (round-trip, WAL-consistency, retention, corrupt-restore guard, CLI).
+
+### Phase 6 - Report generation from a continuously-harvested corpus
+Turns the deployed quantitative spine into an arbitrary report generator (epic 30). The Phases 0-5
+spine stored only titles/subjects; Phase 6 WIDENS the already-scheduled harvesters to pull the
+qualitative CORPUS into `worklog.db`, adds date/project/group SLICE queries, and adds an AGENT step
+that dispatches a scoped slice to the api-router to produce a marketing-skewed markdown report from a
+new web page. Design (locked with Dan): hybrid deterministic-numbers + AI-narrative; a named `[groups]`
+theme registry plus ad-hoc `--projects`; web-first (no CLI subcommand); everything pulled into SQLite so
+report time is DB reads + one agent dispatch with no live SSH/GitHub/Plane calls.
+- [x] 6.1 Corpus + grouping schema (migration 0005): `commits.body`, `repo_files`, `plane_tickets.description`,
+      `plane_comments`, `github_prs.body`/`github_issues.body`, `github_tags`, `report_groups`, `projects.domain`
+      (ticket 31).
+- [x] 6.2 Harvest commit message bodies (`git_mirror` `%b`) into `commits.body`; `--full` backfills existing rows (ticket 32).
+- [x] 6.3 Harvest the repo file corpus (docs + manifests + source) into `repo_files` from the hub bare mirrors -
+      mirror-first, incremental by blob_sha, junk/oversize excluded, with a per-run coverage summary (ticket 33).
+      The `git_ssh` file-fetch for the ~20 local-only repos was demoted to follow-up ticket 43 (coverage summary
+      keeps that tail visible).
+- [x] 6.4 Harvest Plane ticket descriptions + comments into `plane_tickets.description` / `plane_comments` (ticket 34).
+- [x] 6.5 Harvest GitHub PR/issue bodies + tags/releases into `github_prs`/`github_issues`.body + `github_tags` (ticket 35).
+- [x] 6.6 Grouping registry + project metadata: `worklog.toml` `[groups]` (reproducing the reference Themes A-F) +
+      per-project `display_name`/`domain`/`status`; `seed.py` persists them + populates `report_groups`;
+      `query.groups()` / `resolve_projects()` (ticket 36).
+- [x] 6.7 Date-windowed, group-aware hours (`query.hours_window`); whole-history equals `v_hours` row-for-row, partial
+      months prorate; the canonical `v_hours` / ~982h oracle path is untouched (ticket 37).
+- [x] 6.8 Report slice assembler (`report.build_slice`): one bundle of the deterministic numbers (reusing the query
+      core + `hours_window`) + the corpus text for a selection; single-project slice + size estimate (ticket 38).
+- [x] 6.9 Report agent (`report_agent.generate_report`): api-router smart-tier map(per-project)+reduce(assembly);
+      hard numbers deterministic, corpus budget-bounded (dropped logged), degrades to a numbers-only document,
+      never raises (ticket 39).
+- [x] 6.10 Web API `POST /api/report` (job+poll + progress) returning markdown + deterministic data; `narrate` toggle;
+      behind AuthMiddleware (ticket 40).
+- [x] 6.11 Report SPA page: date-range + group/family/project/ad-hoc pickers + narrative toggle; charts (dataviz,
+      theme-aware) + markdown render + `.md` export; `GET /api/groups`, `GET /api/projects` (ticket 41).
+- [ ] 6.12 Live gate + docs. DOCS DONE (this Phase 6 block + the Section 7 report surface, ticket 42). LIVE GATE
+      PENDING (human/hub, an irreversible live-infra step): run the full harvest on `hub` to populate the
+      corpus + audit mirror coverage; reconcile the H1 report's hard numbers against the Section 8 oracle (union
+      6,941 commits / 118 active days over 2026-01-01..2026-06-19; ~982 focused hours Feb 126 / Mar 264 / Apr 252 /
+      May 196 / Jun 144 over the whole-month Feb-Jun window); spot-check the generated prose vs the reference doc;
+      then deploy/restart the web service. Waiting on Dan's explicit go (see the ticket-42 live-gate runbook).
 
 ---
 
