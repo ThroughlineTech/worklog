@@ -7,6 +7,7 @@ state-change activity. Authentication is X-API-Key from the hub .env only.
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import re
 import time
@@ -163,6 +164,27 @@ def list_activities(base_url: str, workspace_slug: str, project_id: str, work_it
     return []
 
 
+def list_comments(base_url: str, workspace_slug: str, project_id: str, work_item_id: str,
+                  token: str, fetch_json=None, segment_cache: dict | None = None) -> list[dict]:
+    """Return every comment for one work item, or [] if the endpoint is unavailable.
+
+    Mirrors list_activities exactly: same /issues/ vs /work-items/ segment fallback via
+    segment_cache, the same 403 (token not a member) / 404 (endpoint not exposed) tolerance,
+    and the same cursor pagination. Either outcome just means no comments for this item.
+    """
+    fetch_json = fetch_json or _default_fetch_json
+    for seg in _work_item_segments(segment_cache):
+        path = (f"/api/v1/workspaces/{workspace_slug}/projects/{project_id}/"
+                f"{seg}/{work_item_id}/comments/")
+        try:
+            return list(_iter_cursor(base_url, path, token, fetch_json))
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 404):
+                continue
+            raise
+    return []
+
+
 def project_slug_for(conn, cfg: dict, project: dict) -> str | None:
     """Map a Plane project to Worklog's project_slug using explicit config first.
 
@@ -220,7 +242,8 @@ def harvest(conn, cfg: dict, base_url: str, workspace_slug: str, token: str,
     run_utc = run_utc or dbmod._utc_now()
     segment_cache: dict = {}
     projects = list_projects(base_url, workspace_slug, token, fetch_json)
-    counts = {"projects": len(projects), "tickets": 0, "events": 0, "skipped_projects": 0}
+    counts = {"projects": len(projects), "tickets": 0, "events": 0, "comments": 0,
+              "skipped_projects": 0}
     for project in projects:
         project_id = str(project.get("id") or project.get("pk") or "")
         if not project_id:
@@ -249,6 +272,16 @@ def harvest(conn, cfg: dict, base_url: str, workspace_slug: str, token: str,
                             continue
                         insert_event(conn, ticket_id, event)
                         counts["events"] += 1
+                    # Comments ride the SAME per-ticket expensive-fetch gate as events
+                    # (include_events + changed). Delete-and-reinsert keeps re-harvest from
+                    # duplicating rows and picks up new/edited comments whenever a ticket's
+                    # updated_at bumps it back onto the changed path - no full re-pull needed.
+                    conn.execute("DELETE FROM plane_comments WHERE ticket_id=?", (ticket_id,))
+                    for comment in list_comments(base_url, workspace_slug, project_id,
+                                                 str(item.get("id")), token, fetch_json,
+                                                 segment_cache):
+                        insert_comment(conn, ticket_id, comment_row(comment))
+                        counts["comments"] += 1
             if item_updated and (max_updated is None or item_updated > max_updated):
                 max_updated = item_updated
         if max_updated:
@@ -263,14 +296,14 @@ def upsert_ticket(conn, base_url: str, workspace_slug: str, project: dict, item:
     ticket_id = str(item.get("id") or f"{project.get('id')}:{item.get('sequence_id')}")
     conn.execute(
         "INSERT INTO plane_tickets(id, project, identifier, title, state, priority, assignee, "
-        "estimate, created_utc, updated_utc, completed_utc, url, project_slug) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
+        "estimate, created_utc, updated_utc, completed_utc, url, project_slug, description) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(id) DO UPDATE SET "
         "  project=excluded.project, identifier=excluded.identifier, title=excluded.title, "
         "  state=excluded.state, priority=excluded.priority, assignee=excluded.assignee, "
         "  estimate=excluded.estimate, created_utc=excluded.created_utc, "
         "  updated_utc=excluded.updated_utc, completed_utc=excluded.completed_utc, "
-        "  url=excluded.url, project_slug=excluded.project_slug",
+        "  url=excluded.url, project_slug=excluded.project_slug, description=excluded.description",
         (
             ticket_id,
             _project_label(project),
@@ -285,6 +318,7 @@ def upsert_ticket(conn, base_url: str, workspace_slug: str, project: dict, item:
             _ts(item.get("completed_at") or item.get("completed_utc")),
             _ticket_url(base_url, workspace_slug, project, item),
             project_slug,
+            _description(item),
         ),
     )
     return ticket_id
@@ -325,6 +359,30 @@ def insert_event(conn, ticket_id: str, event: dict) -> None:
         "VALUES (?,?,?,?,?,?)",
         (ticket_id, event["at_utc"], event["type"], event["from_state"],
          event["to_state"], event["actor"]),
+    )
+
+
+def comment_row(comment: dict) -> dict:
+    """Normalize one Plane comment into a {at_utc, actor, body} row.
+
+    Body prefers Plane's plain-text comment_stripped, else strips comment_html; actor and
+    at_utc reuse the same _scalar / _ts normalizers used for activities.
+    """
+    body = comment.get("comment_stripped")
+    body = str(body).strip() if body and str(body).strip() else _strip_html(
+        comment.get("comment_html"))
+    return {
+        "at_utc": _ts(comment.get("created_at") or comment.get("updated_at")),
+        "actor": _scalar(comment.get("actor") or comment.get("actor_detail") or
+                         comment.get("created_by")),
+        "body": body,
+    }
+
+
+def insert_comment(conn, ticket_id: str, row: dict) -> None:
+    conn.execute(
+        "INSERT INTO plane_comments(ticket_id, at_utc, actor, body) VALUES (?,?,?,?)",
+        (ticket_id, row["at_utc"], row["actor"], row["body"]),
     )
 
 
@@ -392,6 +450,24 @@ def _estimate(value) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _strip_html(value) -> str | None:
+    """Reduce an HTML fragment to collapsed plain text, or None if empty."""
+    if not value:
+        return None
+    text = re.sub(r"<[^>]+>", "", str(value))
+    text = html.unescape(text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text or None
+
+
+def _description(item: dict) -> str | None:
+    """Plain-text ticket body: prefer Plane's description_stripped, else strip description_html."""
+    stripped = item.get("description_stripped")
+    if stripped and str(stripped).strip():
+        return str(stripped).strip()
+    return _strip_html(item.get("description_html"))
 
 
 def _scalar(value) -> str | None:
