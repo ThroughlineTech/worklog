@@ -271,6 +271,274 @@ def harvest_mirror(conn, mirror_dir, remote_url, since=DEFAULT_SINCE, until=None
     return added
 
 
+# ------------------------------------------------------- file corpus snapshot (6.3)
+#
+# Snapshot each repo's TEXT files (docs + manifests + source) from the bare mirror into
+# repo_files, so the report agent (6.8/6.9) reads them as DB rows with NO live filesystem
+# access at report time. Mirror-first: the tip tree of the mirror's HEAD is read with git
+# plumbing (ls-tree + cat-file) against the bare repo - no working tree is ever checked out.
+
+# Any file larger than this is skipped (a doc/manifest/source file this big is almost always
+# generated/vendored/minified, not hand-authored narrative material worth storing).
+SIZE_CAP = 262144  # 256 KB
+
+# Extension (with dot, lowercased) -> language label. Membership here also drives inclusion:
+# a file whose extension maps to a language is prose/config/source we want. Unknown ext -> None.
+_LANG_BY_EXT = {
+    # source
+    ".py": "Python",
+    ".js": "JavaScript", ".mjs": "JavaScript", ".cjs": "JavaScript", ".jsx": "JavaScript",
+    ".ts": "TypeScript", ".tsx": "TypeScript",
+    ".go": "Go",
+    ".rs": "Rust",
+    ".java": "Java",
+    ".kt": "Kotlin", ".kts": "Kotlin",
+    ".swift": "Swift",
+    ".rb": "Ruby",
+    ".c": "C", ".h": "C",
+    ".cpp": "C++", ".cc": "C++", ".cxx": "C++", ".hpp": "C++", ".hh": "C++",
+    ".cs": "C#",
+    ".sh": "Shell", ".bash": "Shell",
+    ".css": "CSS", ".scss": "SCSS", ".sass": "Sass", ".less": "Less",
+    ".html": "HTML", ".htm": "HTML",
+    ".sql": "SQL",
+    ".php": "PHP",
+    ".pl": "Perl", ".pm": "Perl",
+    ".lua": "Lua",
+    ".r": "R",
+    ".m": "Objective-C", ".mm": "Objective-C++",
+    ".vue": "Vue", ".svelte": "Svelte",
+    ".proto": "Protocol Buffers",
+    ".gradle": "Gradle",
+    # config / manifests
+    ".toml": "TOML",
+    ".yml": "YAML", ".yaml": "YAML",
+    ".json": "JSON",
+    ".xml": "XML",
+    ".csproj": "MSBuild",
+    ".ini": "INI", ".cfg": "INI",
+    # prose / docs
+    ".md": "Markdown", ".mdx": "Markdown",
+    ".rst": "reStructuredText",
+    ".adoc": "AsciiDoc",
+    ".txt": "Text",
+}
+
+# Extensions counted as prose/docs (set is_doc=True). README* and anything under docs/ are
+# ALSO treated as docs regardless of extension (handled in classify_file).
+_DOC_EXTS = {".md", ".mdx", ".rst", ".adoc", ".txt"}
+
+# Extension-less (or non-mapped) filenames that are still worth storing as manifests.
+_INCLUDE_FILENAMES = {
+    "dockerfile", "makefile", "gnumakefile", "rakefile", "gemfile", "procfile",
+    "go.mod", "package.swift", "cmakelists.txt", "requirements.txt",
+}
+
+# Directory segments whose entire subtree is junk (deps, build output, vcs internals).
+_EXCLUDE_DIRS = {
+    "node_modules", "dist", "build", "out", ".next", "target", ".git",
+    "vendor", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache",
+}
+
+# Lockfiles: machine-generated, huge, no narrative value. Also any *.lock by suffix.
+_LOCKFILE_NAMES = {
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock",
+    "cargo.lock", "gemfile.lock", "composer.lock",
+}
+
+# Binary / media / compiled artifacts by extension - never text worth decoding.
+_BINARY_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".bmp", ".tiff", ".webp",
+    ".pdf", ".zip", ".gz", ".tar", ".tgz", ".bz2", ".xz", ".7z", ".rar",
+    ".mp4", ".mov", ".avi", ".mkv", ".webm", ".mp3", ".wav", ".flac", ".ogg",
+    ".woff", ".woff2", ".ttf", ".eot", ".otf",
+    ".class", ".jar", ".war", ".exe", ".dll", ".so", ".dylib", ".wasm",
+    ".o", ".a", ".obj", ".bin", ".dat", ".db", ".sqlite", ".pyc", ".pyo", ".map",
+}
+
+
+def classify_file(path, size):
+    """Pure, unit-testable classifier. Returns (include: bool, is_doc: bool, lang: str|None).
+
+    No git or DB access - decides purely from the path and size. EXCLUDE (junk dirs,
+    lockfiles, binaries/media, oversize) takes priority over INCLUDE so a lockfile or an
+    image never slips in on its extension.
+    """
+    lower = path.replace("\\", "/").lower()
+    segs = lower.split("/")
+    base = segs[-1]
+
+    # junk directories anywhere in the path (node_modules/, dist/, .git/, ...)
+    if any(seg in _EXCLUDE_DIRS for seg in segs[:-1]):
+        return (False, False, None)
+    # size cap (checked before lockfile/binary so an oversize source file is still excluded)
+    if size is not None and size > SIZE_CAP:
+        return (False, False, None)
+    # lockfiles (before the manifest-by-extension include below can catch e.g. *-lock.json)
+    if base in _LOCKFILE_NAMES or base.endswith(".lock"):
+        return (False, False, None)
+
+    dot = base.rfind(".")
+    ext = base[dot:] if dot > 0 else ""  # dot>0 so leading-dot dotfiles have no "extension"
+
+    # binaries / media / compiled artifacts
+    if ext in _BINARY_EXTS:
+        return (False, False, None)
+
+    lang = _LANG_BY_EXT.get(ext)
+    in_docs_dir = "docs" in segs[:-1]
+    is_readme = base.startswith("readme")
+    is_doc = bool(ext in _DOC_EXTS or in_docs_dir or is_readme)
+
+    include = (
+        lang is not None            # any known source/config/doc extension
+        or in_docs_dir              # op-docs / ADRs under docs/** regardless of extension
+        or is_readme                # README, README.md, readme.txt, ...
+        or base in _INCLUDE_FILENAMES  # Dockerfile, Makefile, go.mod, Package.swift, ...
+    )
+    if not include:
+        return (False, False, None)
+    return (True, is_doc, lang)
+
+
+def _resolve_head(mirror_dir) -> str | None:
+    """The HEAD commit SHA of the bare mirror, or None if HEAD is unresolvable (empty repo)."""
+    try:
+        return _run_git(["rev-parse", "--verify", "HEAD"], cwd=mirror_dir).strip() or None
+    except RuntimeError:
+        return None
+
+
+def _ls_tree(mirror_dir, ref) -> list[tuple[str, int | None, str]]:
+    """Recursive blob listing of `ref`'s tree from the BARE mirror (no working tree).
+
+    Uses `ls-tree -r -l -z`: -r recurses (blobs only, no tree rows), -l adds the blob size,
+    -z NUL-terminates records AND disables path quoting. Returns [(blob_sha, size, path)].
+    """
+    out = _run_git(["ls-tree", "-r", "-l", "-z", ref], cwd=mirror_dir)
+    entries: list[tuple[str, int | None, str]] = []
+    for rec in out.split("\x00"):
+        if not rec:
+            continue
+        meta, _, fpath = rec.partition("\t")
+        fields = meta.split()
+        if len(fields) < 4 or not fpath:
+            continue
+        _mode, typ, blob_sha, size = fields[0], fields[1], fields[2], fields[3]
+        if typ != "blob":  # skip gitlinks (submodules, type "commit") and any tree rows
+            continue
+        try:
+            sz: int | None = int(size)
+        except ValueError:
+            sz = None
+        entries.append((blob_sha, sz, fpath))
+    return entries
+
+
+def _cat_blob(mirror_dir, blob_sha) -> bytes | None:
+    """Raw blob bytes from the bare mirror, or None on failure. Bytes (not _run_git's text
+    mode) so the caller can strict-decode UTF-8 itself and detect binary content."""
+    proc = subprocess.run(
+        ["git", "cat-file", "blob", blob_sha],
+        cwd=str(mirror_dir), stdin=subprocess.DEVNULL, capture_output=True,
+    )
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def snapshot_repo_files(conn, mirror_dir, remote_url, *, meta=None, full=False,
+                        github_full_name=None, run_utc=None) -> dict:
+    """Snapshot one bare mirror's text corpus into repo_files. Returns a coverage dict.
+
+    Mirror-first (v1, the only blocking scope): reads the tip tree of the mirror's HEAD via
+    git plumbing - no checkout, no working tree. Incremental: a (repo_id, path) whose stored
+    blob_sha already matches the ls-tree blob_sha is left untouched (no cat-file, no rewrite).
+    Excluded (fork/vendored) repos are skipped entirely. `full` is accepted for signature
+    symmetry with harvest_mirror; the blob_sha comparison already makes every run incremental.
+
+    Coverage dict: {repo_id, covered, excluded, files_stored, files_unchanged,
+    files_excluded, oversize, binary} (oversize/binary are diagnostic subsets of the files
+    NOT stored). updated_utc is stamped with the harvest run time (run_utc), not each file's
+    last-commit date - per-file dating would cost an extra git call per file (out of scope).
+    """
+    meta = meta if meta is not None else store.repo_meta(conn)
+    root = _root_commit(mirror_dir)
+    repo_id = store.upsert_repo(conn, remote_url, root_commit=root, meta=meta,
+                                github_full_name=github_full_name)
+    cov = {"repo_id": repo_id, "covered": False, "excluded": False,
+           "files_stored": 0, "files_unchanged": 0, "files_excluded": 0,
+           "oversize": 0, "binary": 0}
+
+    row = conn.execute("SELECT is_excluded FROM repos WHERE repo_id=?", (repo_id,)).fetchone()
+    if row and row[0]:
+        cov["excluded"] = True
+        return cov  # never snapshot excluded/fork-vendored repos (AC: "every non-excluded repo")
+
+    head = _resolve_head(mirror_dir)
+    if not head:
+        cov["covered"] = True  # mirror reachable but empty (no HEAD) - 0 files, not an error
+        return cov
+
+    run_utc = run_utc or dbmod._utc_now()
+    for blob_sha, size, fpath in _ls_tree(mirror_dir, head):
+        include, is_doc, lang = classify_file(fpath, size)
+        if not include:
+            cov["files_excluded"] += 1
+            if size is not None and size > SIZE_CAP:
+                cov["oversize"] += 1
+            continue
+        # incremental skip: unchanged blob -> do not cat-file, do not rewrite the row
+        prev = conn.execute(
+            "SELECT blob_sha FROM repo_files WHERE repo_id=? AND path=?",
+            (repo_id, fpath)).fetchone()
+        if prev and prev[0] == blob_sha:
+            cov["files_unchanged"] += 1
+            continue
+        raw = _cat_blob(mirror_dir, blob_sha)
+        if raw is None or b"\x00" in raw:  # unreadable or contains NUL -> binary, skip
+            cov["binary"] += 1
+            continue
+        try:
+            content = raw.decode("utf-8")
+        except UnicodeDecodeError:  # not valid UTF-8 text -> binary, skip
+            cov["binary"] += 1
+            continue
+        conn.execute(
+            "INSERT INTO repo_files(repo_id, path, blob_sha, size, lang, content, "
+            "is_doc, updated_utc) VALUES (?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(repo_id, path) DO UPDATE SET "
+            "blob_sha=excluded.blob_sha, size=excluded.size, lang=excluded.lang, "
+            "content=excluded.content, is_doc=excluded.is_doc, updated_utc=excluded.updated_utc",
+            (repo_id, fpath, blob_sha, size, lang, content, 1 if is_doc else 0, run_utc),
+        )
+        cov["files_stored"] += 1
+
+    cov["covered"] = True
+    return cov
+
+
+def _print_coverage_summary(conn, coverage) -> None:
+    """One or two lines summarizing repo_files coverage, in the git_mirror: N ... style.
+
+    Distinguishes mirror-covered vs excluded repos, and MAKES THE LOCAL-ONLY TAIL VISIBLE by
+    reporting local-only repos (repo_id LIKE 'local:%') that have commits but no repo_files -
+    the SSH file-fetch follow-up (demoted out of this ticket's blocking scope).
+    """
+    covered = sum(1 for c in coverage if c.get("covered"))
+    excluded = sum(1 for c in coverage if c.get("excluded"))
+    files_stored = sum(c.get("files_stored", 0) for c in coverage)
+    files_unchanged = sum(c.get("files_unchanged", 0) for c in coverage)
+    print(f"repo_files: mirror-covered {covered} repos "
+          f"({files_stored} files stored, {files_unchanged} unchanged), "
+          f"excluded {excluded} repos")
+    pending = conn.execute(
+        "SELECT COUNT(*) FROM repos r WHERE r.repo_id LIKE 'local:%' AND r.is_excluded = 0 "
+        "AND EXISTS (SELECT 1 FROM commits c WHERE c.repo_id = r.repo_id) "
+        "AND NOT EXISTS (SELECT 1 FROM repo_files f WHERE f.repo_id = r.repo_id)"
+    ).fetchone()[0]
+    if pending:
+        print(f"repo_files: SSH file-fetch pending for {pending} local-only repos (follow-up)")
+
+
 # --------------------------------------------------------------- GitHub discovery
 
 def discover_repos(accounts, token, fetch_json=None) -> list[dict]:
@@ -317,6 +585,8 @@ def main(argv=None) -> int:
     seedmod.seed(conn, cfg)
     tz = configmod.local_tz(cfg)
     meta = store.repo_meta(conn)
+    run_utc = dbmod._utc_now()
+    coverage: list[dict] = []  # per-repo repo_files snapshot records for the coverage summary
 
     total = 0
     if args.mirror:
@@ -325,6 +595,14 @@ def main(argv=None) -> int:
             with conn:
                 total += harvest_mirror(conn, path, remote, since=args.since, until=args.until,
                                         full=args.full, tz_name=tz, meta=meta)
+            # 6.3 file corpus snapshot, isolated in its own transaction + try so a snapshot
+            # failure logs and skips THIS repo without rolling back its harvested commits.
+            try:
+                with conn:
+                    coverage.append(snapshot_repo_files(conn, path, remote, meta=meta,
+                                                        full=args.full, run_utc=run_utc))
+            except Exception as e:  # noqa: BLE001 - per-repo snapshot isolation
+                print(f"git_mirror: SKIP snapshot {remote}: {e}", file=sys.stderr)
     else:
         # No explicit --mirror specs: discover every repo for the configured GitHub
         # accounts, ensure a local bare mirror for each under --mirrors-root, then harvest
@@ -359,16 +637,28 @@ def main(argv=None) -> int:
                     total += harvest_mirror(conn, mirror_dir, clone_url, since=args.since,
                                             until=args.until, full=args.full, tz_name=tz, meta=meta,
                                             github_full_name=full_name, is_fork=repo.get("is_fork"))
+                # 6.3 file corpus snapshot AFTER commits are harvested, in its own transaction
+                # + try so a snapshot failure logs and skips only THIS repo's snapshot without
+                # rolling back its commits or flipping the repo to "failed".
+                try:
+                    with conn:
+                        coverage.append(snapshot_repo_files(
+                            conn, mirror_dir, clone_url, meta=meta, full=args.full,
+                            github_full_name=full_name, run_utc=run_utc))
+                except Exception as e:  # noqa: BLE001 - per-repo snapshot isolation
+                    print(f"git_mirror: SKIP snapshot {full_name}: {e}", file=sys.stderr)
             except Exception as e:  # noqa: BLE001 - intentional per-repo isolation
                 failed += 1
                 print(f"git_mirror: SKIP {full_name}: {e}", file=sys.stderr)
         print(f"git_mirror: {total} new commits ({attempted - failed}/{attempted} repos ok)")
+        _print_coverage_summary(conn, coverage)
         conn.close()
         # Non-zero only on a systemic failure (repos to do, but every one failed) so a couple of
         # transient/inaccessible repos don't flap the whole scheduled harvest as "failed".
         return 1 if attempted and failed == attempted else 0
 
     print(f"git_mirror: {total} new commits")
+    _print_coverage_summary(conn, coverage)
     conn.close()
     return 0
 

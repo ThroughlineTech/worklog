@@ -39,7 +39,9 @@ class RepoBuilder:
         # A second -m becomes the commit BODY (git joins them subject\n\nbody); a single
         # blank line inside `body` survives git's default -m cleanup, so multi-paragraph
         # bodies round-trip. Backward-compatible: body=None commits subject-only as before.
-        (self.src / filename).write_text(content, encoding="utf-8")
+        dest = self.src / filename
+        dest.parent.mkdir(parents=True, exist_ok=True)  # allow nested paths (src/app.py, docs/x.md)
+        dest.write_text(content, encoding="utf-8")
         _git(["add", "-A"], self.src)
         env = {"GIT_AUTHOR_DATE": date_iso, "GIT_COMMITTER_DATE": date_iso,
                "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,

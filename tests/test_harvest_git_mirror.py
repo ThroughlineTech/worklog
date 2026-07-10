@@ -439,3 +439,125 @@ def test_main_returns_nonzero_when_every_repo_fails(tmp_path, monkeypatch):
     rc = gm.main([str(tmp_path / "w.db"), "--mirrors-root", str(tmp_path / "mirrors"),
                  "--env-file", str(env_file), "--since", "2026-01-01"])
     assert rc == 1
+
+
+# --------------------------------------------------------------- 6.3 repo_files snapshot
+#
+# Snapshot each bare mirror's text corpus (docs + manifests + source) into repo_files with NO
+# working tree checked out, so the report agent reads it as DB rows. classify_file is a pure
+# unit-testable include/exclude/size-cap/is_doc/lang decision; snapshot_repo_files walks the
+# mirror HEAD tree via git plumbing, is incremental by (repo_id, path, blob_sha), and skips
+# excluded repos entirely.
+
+def test_classify_file_include_exclude_size_cap():
+    # a Markdown doc: included, flagged is_doc, lang Markdown
+    assert gm.classify_file("README.md", 100) == (True, True, "Markdown")
+    # python source: included, NOT a doc, lang Python
+    assert gm.classify_file("src/app.py", 100) == (True, False, "Python")
+    # node_modules subtree: excluded
+    assert gm.classify_file("node_modules/left-pad/index.js", 100)[0] is False
+    # lockfile: excluded (despite .json extension)
+    assert gm.classify_file("package-lock.json", 100)[0] is False
+    # image: excluded by extension
+    assert gm.classify_file("assets/logo.png", 100)[0] is False
+    # an ADR under docs/: included AND is_doc even though it is a nested markdown
+    inc, is_doc, lang = gm.classify_file("docs/adr/0001-choose-sqlite.md", 100)
+    assert (inc, is_doc, lang) == (True, True, "Markdown")
+    # a manifest (has a known ext) is included but not a doc
+    assert gm.classify_file("pyproject.toml", 100) == (True, False, "TOML")
+    # a Dockerfile (no extension) is still stored as a manifest
+    assert gm.classify_file("Dockerfile", 100) == (True, False, None)
+    # over the size cap: excluded even though .py would otherwise be included
+    assert gm.classify_file("src/generated.py", gm.SIZE_CAP + 1)[0] is False
+
+
+def _snap_repo(repo_builder):
+    """A repo with a doc, a source file, and three files that must all be excluded."""
+    repo_builder.commit("README.md", "# Title\n\nsome prose\n", *DAN,
+                        "2026-02-10T12:00:00-08:00", "docs")
+    repo_builder.commit("src/app.py", "print('hi')\n", *DAN,
+                        "2026-02-11T12:00:00-08:00", "code")
+    repo_builder.commit("node_modules/dep.js", "module.exports = {}\n", *DAN,
+                        "2026-02-12T12:00:00-08:00", "dep")            # junk dir
+    repo_builder.commit("package-lock.json", '{"lockfileVersion": 3}\n', *DAN,
+                        "2026-02-13T12:00:00-08:00", "lock")           # lockfile
+    repo_builder.commit("big.py", "# " + ("a" * (gm.SIZE_CAP + 10)) + "\n", *DAN,
+                        "2026-02-14T12:00:00-08:00", "oversize")       # over the cap
+
+
+def test_snapshot_stores_docs_and_source_excludes_junk(tmp_path, repo_builder):
+    conn = _db(tmp_path)
+    _snap_repo(repo_builder)
+    mirror = repo_builder.mirror(tmp_path / "m.git")
+    remote = "https://github.com/danrichardson/foo.git"
+
+    with conn:
+        cov = gm.snapshot_repo_files(conn, mirror, remote)
+
+    rows = {r["path"]: r for r in conn.execute(
+        "SELECT path, blob_sha, size, lang, content, is_doc FROM repo_files")}
+    # EXACTLY the doc + the source file are stored; junk/lockfile/oversize are absent
+    assert set(rows) == {"README.md", "src/app.py"}
+    assert rows["README.md"]["is_doc"] == 1
+    assert rows["README.md"]["lang"] == "Markdown"
+    # content stored faithfully from the blob (normalize newlines: Windows write_text -> CRLF)
+    assert rows["README.md"]["content"].replace("\r\n", "\n") == "# Title\n\nsome prose\n"
+    assert rows["src/app.py"]["is_doc"] == 0
+    assert rows["src/app.py"]["lang"] == "Python"
+    assert rows["src/app.py"]["content"].replace("\r\n", "\n") == "print('hi')\n"
+    # coverage record
+    assert cov["covered"] is True and cov["excluded"] is False
+    assert cov["files_stored"] == 2
+    assert cov["oversize"] >= 1  # big.py counted as oversize (a subset of files_excluded)
+
+
+def test_snapshot_incremental_skips_unchanged_updates_changed(tmp_path, repo_builder):
+    conn = _db(tmp_path)
+    repo_builder.commit("README.md", "# One\n", *DAN, "2026-02-10T12:00:00-08:00", "a")
+    repo_builder.commit("src/app.py", "print(1)\n", *DAN, "2026-02-11T12:00:00-08:00", "b")
+    mirror = repo_builder.mirror(tmp_path / "m.git")
+    remote = "https://github.com/danrichardson/foo.git"
+
+    with conn:
+        first = gm.snapshot_repo_files(conn, mirror, remote, run_utc="2026-06-01T00:00:00+00:00")
+    assert first["files_stored"] == 2 and first["files_unchanged"] == 0
+    before = {r["path"]: (r["blob_sha"], r["content"], r["updated_utc"]) for r in
+              conn.execute("SELECT path, blob_sha, content, updated_utc FROM repo_files")}
+
+    # second identical snapshot: nothing re-read or rewritten, everything unchanged
+    with conn:
+        second = gm.snapshot_repo_files(conn, mirror, remote, run_utc="2099-01-01T00:00:00+00:00")
+    assert second["files_stored"] == 0 and second["files_unchanged"] == 2
+    after = {r["path"]: (r["blob_sha"], r["content"], r["updated_utc"]) for r in
+             conn.execute("SELECT path, blob_sha, content, updated_utc FROM repo_files")}
+    assert after == before  # rows untouched INCLUDING updated_utc (no rewrite of unchanged)
+
+    # change one file, re-mirror, snapshot: only that row updates
+    repo_builder.commit("src/app.py", "print(2)\n", *DAN, "2026-03-01T12:00:00-08:00", "c")
+    gm.ensure_mirror(str(repo_builder.src), mirror)  # fetch --all --prune
+    with conn:
+        third = gm.snapshot_repo_files(conn, mirror, remote, run_utc="2099-02-02T00:00:00+00:00")
+    assert third["files_stored"] == 1 and third["files_unchanged"] == 1
+
+    app = conn.execute(
+        "SELECT blob_sha, content, updated_utc FROM repo_files WHERE path='src/app.py'").fetchone()
+    assert app["content"].replace("\r\n", "\n") == "print(2)\n"   # new content stored
+    assert app["blob_sha"] != before["src/app.py"][0]     # new blob sha
+    assert app["updated_utc"] == "2099-02-02T00:00:00+00:00"
+    readme = conn.execute(
+        "SELECT content, updated_utc FROM repo_files WHERE path='README.md'").fetchone()
+    assert readme["content"].replace("\r\n", "\n") == "# One\n"   # untouched
+    assert readme["updated_utc"] == before["README.md"][2]
+
+
+def test_snapshot_excluded_repo_stores_zero_files(tmp_path, repo_builder):
+    conn = _db(tmp_path)
+    repo_builder.commit("README.md", "# x\n", *DAN, "2026-02-10T12:00:00-08:00", "a")
+    repo_builder.commit("src/app.py", "print(1)\n", *DAN, "2026-02-11T12:00:00-08:00", "b")
+    mirror = repo_builder.mirror(tmp_path / "m.git")
+    # 'signoz' is on the exclusion list -> repo flagged is_excluded=1 -> snapshot stores nothing
+    with conn:
+        cov = gm.snapshot_repo_files(conn, mirror, "https://github.com/danrichardson/signoz.git")
+    assert cov["excluded"] is True
+    assert cov["files_stored"] == 0
+    assert conn.execute("SELECT COUNT(*) FROM repo_files").fetchone()[0] == 0
