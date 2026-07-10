@@ -148,7 +148,7 @@ def harvest(conn, cfg: dict, token: str, fetch_json=None, accounts: list[str] | 
     accounts = accounts or ((cfg.get("github", {}) or {}).get("accounts", []) or [])
     meta = store.repo_meta(conn)
     run_utc = run_utc or dbmod._utc_now()
-    counts = {"repos": 0, "prs": 0, "issues": 0}
+    counts = {"repos": 0, "prs": 0, "issues": 0, "tags": 0}
     for repo in discover_repos(accounts, token, fetch_json):
         full_name = repo["full_name"]
         clone_url = repo.get("clone_url") or f"https://github.com/{full_name}.git"
@@ -165,8 +165,13 @@ def harvest(conn, cfg: dict, token: str, fetch_json=None, accounts: list[str] | 
             counts["repos"] += 1
             prs, pr_max = harvest_prs(conn, repo_id, full_name, token, fetch_json, since=hw)
             issues, iss_max = harvest_issues(conn, repo_id, full_name, token, fetch_json, since=hw)
+            # Fetch tags/releases every run (not gated on first-seen/--full): unlike a repo's
+            # language, releases get published after the first harvest and the endpoints are
+            # cheap. The (repo_id, name) upsert keeps re-runs idempotent.
+            tags = harvest_tags(conn, repo_id, full_name, token, fetch_json)
             counts["prs"] += prs
             counts["issues"] += issues
+            counts["tags"] += tags
             new_hw = max((u for u in (hw, pr_max, iss_max) if u), default=None)
             if new_hw:
                 set_highwater(conn, repo_id, new_hw, run_utc)
@@ -187,15 +192,15 @@ def harvest_prs(conn, repo_id: str, full_name: str, token: str, fetch_json,
         pr_id = f"{repo_id}:pr:{pr.get('number')}"
         conn.execute(
             "INSERT INTO github_prs(id, repo_id, number, title, author, state, "
-            "created_utc, merged_utc, closed_utc, url) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?) "
+            "created_utc, merged_utc, closed_utc, url, body) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(id) DO UPDATE SET "
             "  title=excluded.title, author=excluded.author, state=excluded.state, "
             "  created_utc=excluded.created_utc, merged_utc=excluded.merged_utc, "
-            "  closed_utc=excluded.closed_utc, url=excluded.url",
+            "  closed_utc=excluded.closed_utc, url=excluded.url, body=excluded.body",
             (pr_id, repo_id, pr.get("number"), pr.get("title"), _login(pr.get("user")),
              pr.get("state"), _ts(pr.get("created_at")), _ts(pr.get("merged_at")),
-             _ts(pr.get("closed_at")), pr.get("html_url") or pr.get("url")),
+             _ts(pr.get("closed_at")), pr.get("html_url") or pr.get("url"), pr.get("body")),
         )
         n += 1
         if updated and (max_updated is None or updated > max_updated):
@@ -222,20 +227,67 @@ def harvest_issues(conn, repo_id: str, full_name: str, token: str, fetch_json,
         issue_id = f"{repo_id}:issue:{issue.get('number')}"
         conn.execute(
             "INSERT INTO github_issues(id, repo_id, number, title, author, state, "
-            "created_utc, closed_utc, url) "
-            "VALUES (?,?,?,?,?,?,?,?,?) "
+            "created_utc, closed_utc, url, body) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(id) DO UPDATE SET "
             "  title=excluded.title, author=excluded.author, state=excluded.state, "
             "  created_utc=excluded.created_utc, closed_utc=excluded.closed_utc, "
-            "  url=excluded.url",
+            "  url=excluded.url, body=excluded.body",
             (issue_id, repo_id, issue.get("number"), issue.get("title"),
              _login(issue.get("user")), issue.get("state"), _ts(issue.get("created_at")),
-             _ts(issue.get("closed_at")), issue.get("html_url") or issue.get("url")),
+             _ts(issue.get("closed_at")), issue.get("html_url") or issue.get("url"),
+             issue.get("body")),
         )
         n += 1
         if updated and (max_updated is None or updated > max_updated):
             max_updated = updated
     return n, max_updated
+
+
+def harvest_tags(conn, repo_id: str, full_name: str, token: str, fetch_json) -> int:
+    """Upsert this repo's tags and releases into github_tags; return rows processed.
+
+    Merges onto the (repo_id, name) PK so a tag and the release sharing its name collapse
+    onto ONE row. Tags run first (is_release=0, only sets target_sha); releases run second
+    (is_release=1) and overlay the release fields. The scoped DO UPDATE clauses guarantee a
+    tag insert never resets is_release or clobbers release fields, and a release-only
+    tag_name still lands. Idempotent by the PK - a re-run rewrites the same rows.
+    """
+    n = 0
+    # Lightweight tags carry no cheap authored date, so created_utc stays NULL here; the
+    # release row (if any) supplies it via published_at/created_at.
+    for tag in _safe_pages(f"/repos/{full_name}/tags", token, fetch_json):
+        name = tag.get("name")
+        if not name:
+            continue
+        target_sha = (tag.get("commit") or {}).get("sha")
+        conn.execute(
+            "INSERT INTO github_tags(repo_id, name, target_sha, created_utc, is_release, "
+            "release_name, release_body, url) "
+            "VALUES (?,?,?,?,0,NULL,NULL,?) "
+            "ON CONFLICT(repo_id, name) DO UPDATE SET "
+            "  target_sha=COALESCE(excluded.target_sha, github_tags.target_sha)",
+            (repo_id, name, target_sha, None, tag.get("html_url") or tag.get("url")),
+        )
+        n += 1
+    for rel in _safe_pages(f"/repos/{full_name}/releases", token, fetch_json):
+        name = rel.get("tag_name")
+        if not name:
+            continue
+        created = _ts(rel.get("published_at") or rel.get("created_at"))
+        conn.execute(
+            "INSERT INTO github_tags(repo_id, name, target_sha, created_utc, is_release, "
+            "release_name, release_body, url) "
+            "VALUES (?,?,NULL,?,1,?,?,?) "
+            "ON CONFLICT(repo_id, name) DO UPDATE SET "
+            "  is_release=1, release_name=excluded.release_name, "
+            "  release_body=excluded.release_body, "
+            "  created_utc=COALESCE(excluded.created_utc, github_tags.created_utc), "
+            "  url=COALESCE(excluded.url, github_tags.url)",
+            (repo_id, name, created, rel.get("name"), rel.get("body"), rel.get("html_url")),
+        )
+        n += 1
+    return n
 
 
 def primary_language(full_name: str, token: str, fetch_json) -> str | None:
