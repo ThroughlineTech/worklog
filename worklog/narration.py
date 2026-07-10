@@ -5,15 +5,17 @@ docs/WORKFLOW.md Section 7: `narrate(result) -> optional prose summary via api-r
 output); narration is a thin, opt-in prose layer over a query-core result.
 
 Design (kept stdlib-first, matching the harvesters rather than adding the `anthropic` SDK):
-- The api-router is a self-hosted, *Anthropic-shaped* endpoint whose URL lives in the hub-only
-  /etc/worklog/.env as `APIROUTER_URL` (Section 6). We POST a minimal Anthropic Messages-API
-  request (model + max_tokens + system + one user message) with urllib - the same transport the
-  four harvesters use - and read the text out of the `content` blocks. No `temperature`/`top_p`
-  (removed on current Claude models; a minimal body is the most compatible), no streaming.
-- Secrets stay in .env: `APIROUTER_URL` (required for narration) and optional `APIROUTER_MODEL`
-  (which model the router should route to; the router's catalog is a deployment concern, so it is
-  configured alongside the URL rather than hardcoded). Absent URL -> narration is simply off.
-- Graceful degradation is the invariant (ticket AC): a missing/unreachable/malformed api-router
+- The api-router (claude-dash) is a capability-first gateway: `POST /v1/chat`, auth header
+  `x-api-key: dash_...`, and a body that is Anthropic Messages shape PLUS a `tier`
+  (quick|balanced|smart) instead of a raw `model`. Its response is genuine Anthropic-shaped
+  (`content: [{type:"text", text}]`), so parsing is the standard content-block join. We POST it
+  with urllib - the same transport the four harvesters use. `anthropic-version` is a hard 400 on
+  this router, so it is never sent (we do not send it anyway).
+- Secrets/config live in the hub-only /etc/worklog/.env (Section 6): `APIROUTER_URL` (the full
+  `.../v1/chat` endpoint - required for narration), `APIROUTER_KEY` (the `dash_...` key, sent as
+  the `x-api-key` header, header-only and never logged), and optional `APIROUTER_TIER` (default
+  `quick` - the free/cheap path, enough for a 2-4 sentence summary). Absent URL -> narration off.
+- Graceful degradation is the invariant (ticket AC): a missing/unreachable/malformed/401 router
   returns None, never raises, so a caller that always calls narrate() when its flag is set falls
   back to data-only output instead of erroring.
 
@@ -32,7 +34,7 @@ from . import secrets as secretsmod
 
 _log = logging.getLogger(__name__)
 
-DEFAULT_MODEL = "claude-opus-4-8"
+DEFAULT_TIER = "quick"
 DEFAULT_MAX_TOKENS = 1024
 DEFAULT_TIMEOUT = 20.0
 # Cap the serialized result fed to the model so a large timeline/hours dump can't blow up the
@@ -48,23 +50,14 @@ _SYSTEM = (
 )
 
 
-def _default_fetch(url: str, body: dict, timeout: float) -> dict:
-    """POST an Anthropic-shaped Messages request to the api-router; return the parsed JSON.
+def _default_fetch(url: str, body: dict, headers: dict, timeout: float) -> dict:
+    """POST a /v1/chat request to the api-router; return the parsed JSON.
 
     Isolated so tests inject a fake `fetch` and never touch the network. Mirrors the harvesters'
-    urllib usage (explicit User-Agent, JSON in/out).
+    urllib usage (explicit headers, JSON in/out). `headers` carries the x-api-key auth.
     """
     data = json.dumps(body).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "User-Agent": _USER_AGENT,
-        },
-    )
+    req = urllib.request.Request(url, data=data, method="POST", headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 (trusted hub URL)
         return json.loads(resp.read().decode("utf-8"))
 
@@ -94,7 +87,8 @@ def narrate(
     result,
     *,
     apirouter_url: str | None = None,
-    model: str | None = None,
+    apirouter_key: str | None = None,
+    tier: str | None = None,
     env_path=None,
     fetch=None,
     timeout: float = DEFAULT_TIMEOUT,
@@ -102,28 +96,34 @@ def narrate(
 ) -> str | None:
     """Return a prose summary of a query-core `result`, or None if narration is unavailable.
 
-    `apirouter_url`/`model` default to `APIROUTER_URL`/`APIROUTER_MODEL` from the hub .env (or the
-    `env_path` a test points at). `fetch` is injectable for testing. Never raises: any failure to
-    reach or parse the api-router returns None (data-first degradation, the ticket's AC).
+    `apirouter_url`/`apirouter_key`/`tier` default to `APIROUTER_URL`/`APIROUTER_KEY`/
+    `APIROUTER_TIER` from the hub .env (or the `env_path` a test points at). `fetch` is injectable
+    for testing. Never raises: any failure to reach or parse the api-router returns None
+    (data-first degradation, the ticket's AC).
     """
     url = apirouter_url
-    resolved_model = model
-    if url is None or resolved_model is None:
+    key = apirouter_key
+    resolved_tier = tier
+    if url is None or key is None or resolved_tier is None:
         try:
             env = secretsmod.load_env(env_path) if env_path is not None else secretsmod.load_env()
-        except OSError:
+        except (OSError, ValueError):
+            # OSError = missing/unreadable .env; ValueError = e.g. a non-UTF-8 file
+            # (UnicodeDecodeError). Either way narration is simply off, never a raise (AC).
             env = {}
         if url is None:
             url = env.get("APIROUTER_URL")
-        if resolved_model is None:
-            resolved_model = env.get("APIROUTER_MODEL") or DEFAULT_MODEL
+        if key is None:
+            key = env.get("APIROUTER_KEY")
+        if resolved_tier is None:
+            resolved_tier = env.get("APIROUTER_TIER") or DEFAULT_TIER
 
     if not url:
         # No api-router configured -> narration is simply off (not an error).
         return None
 
     body = {
-        "model": resolved_model,
+        "tier": resolved_tier,
         "max_tokens": max_tokens,
         "system": _SYSTEM,
         "messages": [
@@ -134,11 +134,20 @@ def narrate(
             }
         ],
     }
+    # Auth via x-api-key (header-only, never logged). No anthropic-version (a hard 400 here).
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": _USER_AGENT,
+    }
+    if key:
+        headers["x-api-key"] = key
 
     fetch = fetch or _default_fetch
     try:
-        payload = fetch(url, body, timeout)
+        payload = fetch(url, body, headers, timeout)
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+        # Log the URL + error only - never the headers (they carry the dash_ key).
         _log.warning("narrate: api-router call failed (%s): %s", url, e)
         return None
 

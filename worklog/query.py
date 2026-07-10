@@ -450,10 +450,11 @@ def narrate(result, **kwargs):
     """Optional prose narration over a query-core result (Phase 5 / ticket 25, off by default).
 
     Section 7's `narrate(result)` entry point. Delegates to `worklog.narration` (which holds the
-    Anthropic-shaped api-router request/transport, kept out of this pure-query module), behind the
+    api-router `/v1/chat` request/transport, kept out of this pure-query module), behind the
     CLI `--narrate` flag and the web UI toggle. Returns None - never raises - when the api-router
     is unconfigured/unreachable, so the default data-first path is unaffected. `kwargs` forward
-    the narration knobs (apirouter_url, model, env_path, fetch, timeout, max_tokens) for tests.
+    the narration knobs (apirouter_url, apirouter_key, tier, env_path, fetch, timeout, max_tokens)
+    for tests.
     """
     from . import narration
 

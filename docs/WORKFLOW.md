@@ -504,11 +504,13 @@ Landed on branch `worklog-phase3-query-cli` (tickets 3.1-3.2), `python3 -m pytes
       `harvest_runs` recording (the 4th AC) is code, done + tested: `worklog/harvest_run.py`
       records one row per harvest invocation (commits_added = union-by-SHA delta), called from
       both `cli.py`'s `cmd_harvest` and `web.py`'s `_run_harvest`.
-- [x] Optional narration via api-router behind a toggle (data-first default) (ticket 25, 5.2).
-      DONE: `worklog/narration.py` - `narrate(result)` POSTs a minimal Anthropic Messages-shaped
-      request (stdlib urllib, no `anthropic` SDK; matches the harvesters) to `APIROUTER_URL` from
-      /etc/worklog/.env (optional `APIROUTER_MODEL`; default `claude-opus-4-8`) and returns the
-      joined text, or None if the api-router is unconfigured/unreachable (never raises).
+- [x] Optional narration via api-router behind a toggle (data-first default) (ticket 25, 5.2;
+      wired to the real router contract in ticket 29). DONE: `worklog/narration.py` -
+      `narrate(result)` POSTs (stdlib urllib, no `anthropic` SDK; matches the harvesters) to the
+      api-router's `/v1/chat` (`APIROUTER_URL` from /etc/worklog/.env) with an `x-api-key` header
+      (`APIROUTER_KEY`) and a capability `tier` (`APIROUTER_TIER`, default `quick`) - Anthropic
+      Messages body shape, no `anthropic-version` (a hard 400 there) - and returns the joined
+      text, or None if the api-router is unconfigured/unreachable (never raises).
       `query.narrate()` is the Section 7 entry point delegating to it. Exposed as CLI `--narrate`
       on every query subcommand (stdout in table mode, stderr in --json mode; off by default so
       the golden output is unchanged) and a web UI "AI summary" toggle (header toggle +

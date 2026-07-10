@@ -1,6 +1,6 @@
 """Phase 5 / ticket 25 (5.2): optional narration via the Anthropic-shaped api-router.
 
-Covers worklog/narration.py (URL/model resolution, Anthropic-shaped request body, text
+Covers worklog/narration.py (URL/key/tier resolution, /v1/chat request body, text
 extraction, graceful degradation) with an injected `fetch` so no network is touched, plus the
 CLI `--narrate` wiring in worklog/cli.py (off by default; stdout in table mode, stderr in JSON
 mode; "unavailable" note when the api-router returns None). The web POST /api/narrate route is
@@ -34,80 +34,88 @@ def test_narrate_no_url_returns_none(tmp_path):
     assert narration.narrate({"projects": 3}, env_path=env) is None
 
 
-def test_narrate_builds_anthropic_body_and_returns_text():
+def test_narrate_builds_chat_body_with_tier_and_apikey():
     captured = {}
 
-    def fake_fetch(url, body, timeout):
+    def fake_fetch(url, body, headers, timeout):
         captured["url"] = url
         captured["body"] = body
+        captured["headers"] = headers
         captured["timeout"] = timeout
         return _messages_reply("You worked mostly on pA.")
 
     out = narration.narrate(
         [{"project_slug": "pA", "commits": 5}],
-        apirouter_url="http://router.local/v1/messages",
-        model="claude-opus-4-8",
+        apirouter_url="http://router.local/v1/chat",
+        apirouter_key="dash_test",
+        tier="quick",
         fetch=fake_fetch,
     )
     assert out == "You worked mostly on pA."
-    assert captured["url"] == "http://router.local/v1/messages"
+    assert captured["url"] == "http://router.local/v1/chat"
     body = captured["body"]
-    assert body["model"] == "claude-opus-4-8"
+    # tier (capability-first), NOT a raw model, is what the router expects
+    assert body["tier"] == "quick"
+    assert "model" not in body
     assert isinstance(body["max_tokens"], int) and body["max_tokens"] > 0
     assert body["system"]  # a system prompt is sent
     assert body["messages"][0]["role"] == "user"
-    # the serialized result is embedded in the user message
-    assert "pA" in body["messages"][0]["content"]
-    # no sampling params (removed on current Claude models) - minimal, compatible body
+    assert "pA" in body["messages"][0]["content"]  # the serialized result is embedded
     assert "temperature" not in body and "top_p" not in body
+    # auth header present; forbidden anthropic-version header never sent
+    h = captured["headers"]
+    assert h["x-api-key"] == "dash_test"
+    assert not any(k.lower() == "anthropic-version" for k in h)
 
 
-def test_narrate_reads_url_and_model_from_env(tmp_path):
+def test_narrate_reads_url_key_tier_from_env(tmp_path):
     env = _write_env(
         tmp_path,
-        "APIROUTER_URL=http://hub-router/v1/messages\nAPIROUTER_MODEL=claude-haiku-4-5\n",
+        "APIROUTER_URL=http://hub-router/v1/chat\nAPIROUTER_KEY=dash_env\nAPIROUTER_TIER=balanced\n",
     )
     captured = {}
 
-    def fake_fetch(url, body, timeout):
+    def fake_fetch(url, body, headers, timeout):
         captured["url"] = url
-        captured["model"] = body["model"]
+        captured["tier"] = body["tier"]
+        captured["key"] = headers.get("x-api-key")
         return _messages_reply("ok")
 
     out = narration.narrate({"x": 1}, env_path=env, fetch=fake_fetch)
     assert out == "ok"
-    assert captured["url"] == "http://hub-router/v1/messages"
-    assert captured["model"] == "claude-haiku-4-5"
+    assert captured["url"] == "http://hub-router/v1/chat"
+    assert captured["tier"] == "balanced"
+    assert captured["key"] == "dash_env"
 
 
-def test_narrate_defaults_model_when_env_lacks_it(tmp_path):
-    env = _write_env(tmp_path, "APIROUTER_URL=http://hub-router/v1/messages\n")
+def test_narrate_defaults_tier_when_env_lacks_it(tmp_path):
+    env = _write_env(tmp_path, "APIROUTER_URL=http://hub-router/v1/chat\nAPIROUTER_KEY=dash_env\n")
     captured = {}
 
-    def fake_fetch(url, body, timeout):
-        captured["model"] = body["model"]
+    def fake_fetch(url, body, headers, timeout):
+        captured["tier"] = body["tier"]
         return _messages_reply("ok")
 
     narration.narrate({"x": 1}, env_path=env, fetch=fake_fetch)
-    assert captured["model"] == narration.DEFAULT_MODEL
+    assert captured["tier"] == narration.DEFAULT_TIER
 
 
 def test_narrate_fetch_error_returns_none():
-    def boom(url, body, timeout):
+    def boom(url, body, headers, timeout):
         raise urllib.error.URLError("connection refused")
 
     assert narration.narrate({"x": 1}, apirouter_url="http://x", fetch=boom) is None
 
 
 def test_narrate_malformed_response_returns_none():
-    def bad(url, body, timeout):
+    def bad(url, body, headers, timeout):
         return {"error": {"message": "nope"}}  # no content list
 
     assert narration.narrate({"x": 1}, apirouter_url="http://x", fetch=bad) is None
 
 
 def test_narrate_empty_text_returns_none():
-    def empty(url, body, timeout):
+    def empty(url, body, headers, timeout):
         return {"content": [{"type": "text", "text": "   "}]}
 
     assert narration.narrate({"x": 1}, apirouter_url="http://x", fetch=empty) is None
@@ -115,7 +123,7 @@ def test_narrate_empty_text_returns_none():
 
 def test_query_narrate_delegates():
     # query.narrate is the Section 7 entry point; it must forward kwargs to worklog.narration.
-    def fake_fetch(url, body, timeout):
+    def fake_fetch(url, body, headers, timeout):
         return _messages_reply("delegated")
 
     assert query.narrate({"x": 1}, apirouter_url="http://x", fetch=fake_fetch) == "delegated"
