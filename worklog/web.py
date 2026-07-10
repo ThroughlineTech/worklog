@@ -15,6 +15,8 @@ Endpoints (docs/WORKFLOW.md Section 7's "Web endpoints mirror these" line):
   GET  /api/timeline?since=&until=
   GET  /api/search?q=
   POST /api/harvest?full=&sources=&machines=
+  POST /api/report?since=&until=&group=&projects=&family=&narrate=  (starts a job)
+  GET  /api/report/{job_id}                                          (polls that job)
 
 Judgment calls (documented once here, not repeated per route):
 
@@ -60,6 +62,24 @@ Judgment calls (documented once here, not repeated per route):
   are plain `def` (not `async def`), so FastAPI runs each one in a worker thread automatically;
   a slow harvest blocks only its own request/thread, not the whole ASGI event loop, so other
   query endpoints keep responding while a harvest is in flight.
+- **Report generation (6.10): job+poll, NOT synchronous.** Unlike POST /api/harvest above,
+  POST /api/report does NOT block the request for the whole run: the report agent's map-reduce
+  makes MANY api-router calls (one MAP dispatch per project + one REDUCE), so a portfolio-wide
+  narrated run can take minutes - long enough that a single blocking request would time out at a
+  proxy/browser and give the operator no visibility while it runs. So this endpoint departs from
+  the synchronous-harvest stance: it VALIDATES the selection synchronously (resolve_projects +
+  the since>until window check, so bad input is still an immediate 400 via the ValueError handler
+  above, never a deferred job error), then spawns a daemon `threading.Thread` running
+  `_run_report_job`, stores the job under a uuid in the module-level `_REPORT_JOBS` dict, and
+  returns `{job_id, status:"running"}` at once; the client polls GET /api/report/{job_id} for
+  `progress`/`result`/`detail`. The worker thread opens its OWN db connection (the request's
+  get_conn connection is closed at request end, so the thread must not touch it) and its whole
+  build_slice/agent body is wrapped in try/except so a crash becomes a pollable
+  `status:"error"`+`detail`, not a silent hang. `_REPORT_JOBS` is a plain in-process dict, which
+  is fine here because the hub runs a SINGLE uvicorn worker (systemd unit, Phase 5) - there is no
+  second process that would need to see the job; a multi-worker deployment would need a shared
+  store instead, called out here rather than built. The `progress` list is fed by the optional
+  `progress` callback report_agent.generate_report grows for exactly this (a no-op when unused).
 - **Static mount ordering.** The static-file mount (ticket 21, Phase 4.2, added below) that
   serves the build-free vanilla-JS SPA living in worklog/static/ is a single additive
   `app.mount(...)` call at the bottom of this module, after every /api/* route is registered
@@ -134,6 +154,8 @@ from __future__ import annotations
 import argparse
 import os
 import sqlite3
+import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -148,6 +170,8 @@ from . import cli
 from . import db as dbmod
 from . import harvest_run
 from . import query
+from . import report
+from . import report_agent
 
 DEFAULT_DB = "worklog.db"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -453,6 +477,99 @@ def api_narrate(body: NarrateRequest):
     blocking urllib call in narration.py never stalls the event loop (same rationale as
     _run_harvest above)."""
     return {"narration": query.narrate(body.result)}
+
+
+# ------------------------------------------------------------------------------- report routes
+# ticket 40 (Phase 6, 6.10): report generation over HTTP as a job+poll pair (not synchronous -
+# see the module docstring's "Report generation" bullet for why the map-reduce agent run is
+# backgrounded while every OTHER route stays synchronous). _REPORT_JOBS is an in-process dict
+# (single uvicorn worker on the hub); each job is {"status","progress","result","detail"}.
+
+_REPORT_JOBS: dict[str, dict] = {}
+
+
+def _run_report_job(job_id, db_path, since, until, group, projects_list, family, narrate):
+    """Worker-thread body for one POST /api/report job. Opens its OWN connection (the request's
+    get_conn conn is already closed by the time this runs), builds the slice, runs the agent, and
+    records the outcome under `job_id` in _REPORT_JOBS. Wrapped in try/except so any build_slice/
+    DB failure becomes a pollable status:"error"+detail rather than an unobserved thread crash -
+    report_agent.generate_report itself never raises (its graceful-degradation invariant), but the
+    DB/slice path around it is guarded here."""
+    conn = dbmod.connect(db_path, check_same_thread=False)
+    try:
+        slice_bundle = report.build_slice(
+            conn, since, until, group=group, projects=projects_list, family=family
+        )
+        data = {
+            k: slice_bundle[k]
+            for k in ("headline", "hours", "timeline", "cooccurrence", "cross_reference")
+        }
+        rep = report_agent.generate_report(
+            slice_bundle,
+            narrate=narrate,
+            progress=lambda m: _REPORT_JOBS[job_id]["progress"].append(m),
+        )
+        _REPORT_JOBS[job_id]["result"] = {
+            "markdown": rep["markdown"],
+            "narrated": rep["narrated"],
+            "dropped": rep.get("dropped", []),
+            "data": data,
+        }
+        _REPORT_JOBS[job_id]["status"] = "done"
+    except Exception as e:  # noqa: BLE001 - a thread crash must become a pollable error, not a hang
+        _REPORT_JOBS[job_id]["status"] = "error"
+        _REPORT_JOBS[job_id]["detail"] = str(e)
+    finally:
+        conn.close()
+
+
+@app.post("/api/report")
+def api_report(
+    since: str | None = None,
+    until: str | None = None,
+    group: str | None = None,
+    projects: str | None = None,
+    family: str | None = None,
+    narrate: bool = True,
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    """Start a report-generation job and return {"job_id", "status":"running"}. The selection is
+    validated SYNCHRONOUSLY here (resolve_projects raises ValueError -> 400 on an unknown
+    group/slug/family; a since>until window is likewise a 400) so bad input fails immediately via
+    the module's ValueError handler, BEFORE any thread is spawned - only a valid request ever
+    becomes a background job. See the module docstring's "Report generation" bullet for the
+    job+poll rationale."""
+    projects_list = [p.strip() for p in projects.split(",") if p.strip()] if projects else None
+
+    # Validate up front so unknown selection / bad window is an immediate 400, not a deferred job
+    # error (the resolved list itself is not needed here - the worker re-resolves via build_slice).
+    query.resolve_projects(conn, group=group, projects=projects_list, family=family)
+    if since and until and since > until:
+        raise ValueError(f"since ({since}) is after until ({until})")
+
+    job_id = uuid.uuid4().hex
+    _REPORT_JOBS[job_id] = {"status": "running", "progress": [], "result": None, "detail": None}
+    threading.Thread(
+        target=_run_report_job,
+        args=(job_id, _db_path(), since, until, group, projects_list, family, narrate),
+        daemon=True,
+    ).start()
+    return {"job_id": job_id, "status": "running"}
+
+
+@app.get("/api/report/{job_id}")
+def api_report_status(job_id: str):
+    """Poll a report job: returns its {status, progress, result, detail} snapshot. Unknown job_id
+    -> 404 (rather than a phantom "running" job that never resolves)."""
+    job = _REPORT_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="unknown report job")
+    return {
+        "status": job["status"],
+        "progress": job["progress"],
+        "result": job["result"],
+        "detail": job["detail"],
+    }
 
 
 # --------------------------------------------------------------------------------- static SPA

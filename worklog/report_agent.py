@@ -485,6 +485,7 @@ def generate_report(
     timeout: float = DEFAULT_TIMEOUT,
     max_tokens: int = DEFAULT_REPORT_MAX_TOKENS,
     project_char_budget: int = DEFAULT_PROJECT_CHAR_BUDGET,
+    progress=None,
 ) -> dict:
     """Turn a report slice (worklog.report.build_slice) into a marketing-skewed markdown report.
 
@@ -498,7 +499,15 @@ def generate_report(
     number comes from render_deterministic, never the model. NEVER raises: any dispatch that
     fails or is unconfigured degrades to the deterministic document; `narrated` is True iff at
     least one AI section was produced.
+
+    `progress` (optional): a callable taking one string, invoked before each per-project MAP
+    dispatch ("project i/N: <slug>") and before the REDUCE ("assembling report") so a slow
+    map-reduce run (many api-router calls) can surface status to a caller (see worklog/web.py's
+    job+poll endpoint). Default None is a no-op; it never changes the return value or the
+    dispatch behavior, and only fires when narration actually dispatches (narrate + a configured
+    router), so the deterministic/degraded paths stay exactly as they were.
     """
+    report_progress = progress or (lambda _m: None)
     dropped: list = []
     projects = slice_bundle.get("projects") or []
 
@@ -513,8 +522,10 @@ def generate_report(
 
     if dispatch_enabled:
         # MAP: one dispatch per project over its budget-bounded corpus; log every drop.
-        for project in projects:
+        total = len(projects)
+        for i, project in enumerate(projects, 1):
             slug = project.get("project_slug")
+            report_progress(f"project {i}/{total}: {slug}")
             content, drop = _build_map_content(project, project_char_budget)
             if drop:
                 dropped.append(drop)
@@ -529,6 +540,7 @@ def generate_report(
                 narrated = True
 
         # REDUCE: a single assembly dispatch over the deterministic figures + per-project prose.
+        report_progress("assembling report")
         reduce_prose = _dispatch(
             _REDUCE_SYSTEM, _build_reduce_content(slice_bundle, project_prose),
             url=url, key=key, tier=resolved_tier,

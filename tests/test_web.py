@@ -23,6 +23,8 @@ plain `_client()` helper and manage cookies explicitly.
 
 import asyncio
 import json
+import time
+import uuid
 
 import httpx
 from fastapi.testclient import TestClient
@@ -888,3 +890,129 @@ def test_api_narrate_unauthenticated_is_401(tmp_path, monkeypatch):
 
     resp = client.post("/api/narrate", json={"result": {"x": 1}})
     assert resp.status_code == 401
+
+
+# ================================================================================= ticket 40
+# 6.10 - POST /api/report (job+poll) + GET /api/report/{job_id}. The map-reduce agent run is
+# backgrounded (see worklog/web.py's "Report generation" docstring bullet), so these tests POST
+# to start a job, then poll GET /api/report/{job_id} until it leaves "running". The agent itself
+# is monkeypatched to a fake so no api-router is contacted - the route contract under test is
+# "validate synchronously, run build_slice + generate_report in a worker thread, then expose the
+# progress trail + markdown + the deterministic data sections through the poll endpoint".
+
+
+def _fake_generate_report(slice_bundle, *, narrate=True, progress=None, **kwargs):
+    """Stand-in for report_agent.generate_report: records one progress message (so the poll test
+    can assert progress surfaced) and echoes the narrate flag as `narrated` (so the toggle test
+    can assert the flag was forwarded). No network, no real map-reduce."""
+    if progress is not None:
+        progress("project 1/1: pA")
+    return {"markdown": "# Fake Report\n\nGenerated for test.", "narrated": narrate, "dropped": []}
+
+
+def _poll_report(client, job_id, attempts=50):
+    """A POST starts a background thread; poll GET /api/report/{job_id} until it leaves 'running'
+    (bounded loop with small sleeps, since the job runs off the request thread)."""
+    for _ in range(attempts):
+        resp = client.get(f"/api/report/{job_id}")
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        if body["status"] != "running":
+            return body
+        time.sleep(0.05)
+    raise AssertionError(f"report job {job_id} still running after {attempts} polls")
+
+
+def _seed_projects(db_path):
+    """The shared _fixture_db populates repos (which carry project_slug) but not the projects
+    metadata table; resolve_projects reads the latter, so add pA/pB there so an all-projects
+    selection resolves to a non-empty set and build_slice has real rows to bundle."""
+    conn = dbmod.connect(db_path)
+    conn.executescript(
+        """
+        INSERT INTO projects(project_slug, display_name, family, domain, status) VALUES
+          ('pA','Project A','famA','tooling','active'),
+          ('pB','Project B','famB','platform','maintenance');
+        """
+    )
+    conn.commit()
+    conn.close()
+    return db_path
+
+
+def test_api_report_generates_and_polls(tmp_path, monkeypatch):
+    db_path = _seed_projects(_fixture_db(tmp_path))
+    monkeypatch.setattr(web.report_agent, "generate_report", _fake_generate_report)
+    client = _authed_client(db_path, monkeypatch)
+
+    start = client.post("/api/report")
+    assert start.status_code == 200, start.text
+    job = start.json()
+    assert job["status"] == "running"
+
+    body = _poll_report(client, job["job_id"])
+    assert body["status"] == "done", body
+    result = body["result"]
+    assert result["markdown"].startswith("# Fake Report")
+    assert result["narrated"] is True
+    # the deterministic sections for client-side charts are returned alongside the markdown
+    for key in ("headline", "hours", "cross_reference"):
+        assert key in result["data"]
+    # the long-run progress trail surfaced through the poll endpoint
+    assert body["progress"] == ["project 1/1: pA"]
+
+
+def test_api_report_narrate_toggle(tmp_path, monkeypatch):
+    db_path = _seed_projects(_fixture_db(tmp_path))
+    monkeypatch.setattr(web.report_agent, "generate_report", _fake_generate_report)
+    client = _authed_client(db_path, monkeypatch)
+
+    off = client.post("/api/report", params={"narrate": "false"})
+    assert off.status_code == 200
+    off_body = _poll_report(client, off.json()["job_id"])
+    assert off_body["status"] == "done"
+    assert off_body["result"]["narrated"] is False  # deterministic-only
+
+    on = client.post("/api/report", params={"narrate": "true"})
+    assert on.status_code == 200
+    on_body = _poll_report(client, on.json()["job_id"])
+    assert on_body["status"] == "done"
+    assert on_body["result"]["narrated"] is True  # AI narrative requested (fake agent)
+
+
+def test_api_report_bad_group_is_400(tmp_path, monkeypatch):
+    """Unknown selection is an IMMEDIATE 400 from the synchronous resolve_projects validation in
+    the route, before any background thread is spawned - not a deferred job error."""
+    db_path = _fixture_db(tmp_path)
+    client = _authed_client(db_path, monkeypatch)
+
+    resp = client.post("/api/report", params={"group": "no-such-group"})
+
+    assert resp.status_code == 400
+
+
+def test_api_report_bad_date_window_is_400(tmp_path, monkeypatch):
+    db_path = _fixture_db(tmp_path)
+    client = _authed_client(db_path, monkeypatch)
+
+    resp = client.post("/api/report", params={"since": "2026-03-01", "until": "2026-02-01"})
+
+    assert resp.status_code == 400
+
+
+def test_api_report_requires_auth(tmp_path, monkeypatch):
+    db_path = _fixture_db(tmp_path)
+    client = _client(db_path, monkeypatch)  # never logged in
+
+    assert client.post("/api/report").status_code == 401
+    assert client.get("/api/report/whatever").status_code == 401
+
+
+def test_api_report_unknown_job_404(tmp_path, monkeypatch):
+    db_path = _fixture_db(tmp_path)
+    client = _authed_client(db_path, monkeypatch)
+
+    resp = client.get(f"/api/report/{uuid.uuid4().hex}")
+
+    assert resp.status_code == 404
+    assert resp.json()["detail"] == "unknown report job"
