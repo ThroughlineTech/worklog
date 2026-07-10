@@ -382,6 +382,108 @@ def test_hours_factors_reads_config(tmp_path):
     assert query.hours_factors(conn) == [{"month": "2026-02", "factor": 10.0}]
 
 
+# ------------------------------------------------------------------- hours_window() (6.7)
+
+
+def test_hours_window_no_dates_equals_v_hours_row_for_row(tmp_path):
+    """AC #2 regression guard: whole-history call == v_hours EXACTLY (ratio 1.0, unscaled)."""
+    conn = _fixture_bucket(tmp_path)
+    canonical = query.hours(conn, by="month")
+    result = query.hours_window(conn)  # no dates, no projects
+    got = [(r["month"], r["project_slug"], r["hours"]) for r in result["rows"]]
+    want = [(r["month"], r["project_slug"], r["hours"]) for r in canonical]
+    assert got == want  # exact float equality - ratio is exactly 1.0, short-circuited unscaled
+
+
+def test_hours_window_whole_month_reconciles_to_v_hours(tmp_path):
+    """AC #3: a whole-month-aligned window reconciles to v_hours (ratio 1.0)."""
+    conn = _fixture_bucket(tmp_path)
+    result = query.hours_window(conn, since="2026-02-01", until="2026-02-28")
+    assert abs(result["total"] - 60.0) < 1e-9  # 6 mapped active days * factor 10.0
+    canonical = {(r["month"], r["project_slug"]): r["hours"] for r in query.hours(conn, by="month")}
+    for r in result["rows"]:
+        assert abs(r["hours"] - canonical[(r["month"], r["project_slug"])]) < 1e-9
+
+
+def test_hours_window_partial_month_prorates_by_active_days(tmp_path):
+    """AC #3: partial month prorates by active-days-in-window / month-active-days.
+
+    Feb mapped active days = {02-02,02-03,02-09,02-10,02-11,02-15}=6; days<=02-10 = 4.
+    So ratio=4/6, month total = 60.0*4/6 = 40.0, every project slice scaled by 4/6.
+    """
+    conn = _fixture_bucket(tmp_path)
+    result = query.hours_window(conn, since="2026-02-01", until="2026-02-10")
+    assert abs(result["total"] - 40.0) < 1e-9
+    feb = next(m for m in result["by_month"] if m["month"] == "2026-02")
+    assert abs(feb["hours"] - 40.0) < 1e-9
+    canonical = {(r["month"], r["project_slug"]): r["hours"] for r in query.hours(conn, by="month")}
+    for r in result["rows"]:
+        expected = canonical[(r["month"], r["project_slug"])] * 4 / 6
+        assert abs(r["hours"] - expected) < 1e-9
+
+
+def test_hours_window_project_filter_yields_group_total(tmp_path):
+    """AC #5: summing a resolve_projects() subset yields that theme/group's effort total."""
+    conn = _fixture_bucket(tmp_path)
+    pa_only = query.hours_window(conn, projects=["pA"])
+    pa_vhours = sum(r["hours"] for r in query.hours(conn, by="month") if r["project_slug"] == "pA")
+    assert abs(pa_only["total"] - pa_vhours) < 1e-9  # == sum of pA's v_hours rows
+    # ...and equals the pA-only subset of the unfiltered windowed result
+    full = query.hours_window(conn)
+    pa_subset = sum(r["hours"] for r in full["rows"] if r["project_slug"] == "pA")
+    assert abs(pa_only["total"] - pa_subset) < 1e-9
+    assert {r["project_slug"] for r in pa_only["rows"]} == {"pA"}
+
+
+def test_hours_window_project_filter_does_not_change_ratio(tmp_path):
+    """The proration ratio is computed over the FULL mapped set, not the `projects` subset:
+    pA's partial-window slice must be identical whether or not pB is also selected."""
+    conn = _fixture_bucket(tmp_path)
+    both = query.hours_window(conn, since="2026-02-01", until="2026-02-10")
+    pa_from_both = sum(r["hours"] for r in both["rows"] if r["project_slug"] == "pA")
+    pa_alone = query.hours_window(conn, since="2026-02-01", until="2026-02-10", projects=["pA"])
+    assert abs(pa_alone["total"] - pa_from_both) < 1e-9  # denominator unchanged by the filter
+
+
+def test_hours_window_month_outside_window_dropped(tmp_path):
+    """AC #3: a month entirely outside the window (ratio 0) drops all its rows."""
+    conn = _fixture_bucket(tmp_path)
+    result = query.hours_window(conn, since="2026-03-01", until="2026-03-31")
+    assert result["rows"] == []
+    assert result["total"] == 0.0
+    assert result["by_month"] == []
+    assert result["cumulative"] == []
+
+
+def test_hours_window_cumulative_and_by_project_shape(tmp_path):
+    conn = _fixture_bucket(tmp_path)
+    result = query.hours_window(conn)
+    # single month in the fixture: cumulative's last running total == grand total
+    assert abs(result["cumulative"][-1]["cumulative_hours"] - result["total"]) < 1e-9
+    # by_project is ordered by hours desc and sums to the total
+    hrs = [p["hours"] for p in result["by_project"]]
+    assert hrs == sorted(hrs, reverse=True)
+    assert abs(sum(hrs) - result["total"]) < 1e-9
+
+
+def test_hours_window_since_after_until_raises(tmp_path):
+    conn = _fixture_bucket(tmp_path)
+    try:
+        query.hours_window(conn, since="2026-02-10", until="2026-02-01")
+        assert False, "expected ValueError"
+    except ValueError:
+        pass
+
+
+def test_hours_window_leaves_canonical_hours_untouched(tmp_path):
+    """AC #4: the canonical v_hours / oracle path is untouched by any hours_window call."""
+    conn = _fixture_bucket(tmp_path)
+    before = query.hours(conn, by="month")
+    query.hours_window(conn, since="2026-02-01", until="2026-02-10", projects=["pA"])
+    after = query.hours(conn, by="month")
+    assert before == after
+
+
 # ----------------------------------------------------------------------------- timeline()
 
 

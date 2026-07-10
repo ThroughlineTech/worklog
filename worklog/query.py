@@ -382,6 +382,144 @@ def hours(conn: sqlite3.Connection, by: str = "month", project: str | None = Non
     raise ValueError(f"unsupported by={by!r} (expected 'month' or 'project')")
 
 
+# ------------------------------------------------------- 4b. hours_window() (ticket 6.7)
+
+
+def hours_window(
+    conn: sqlite3.Connection,
+    since: str | None = None,
+    until: str | None = None,
+    projects: list[str] | None = None,
+) -> dict:
+    """Date-windowed, group-aware re-derivation of the Section 5 hours model (ticket 6.7).
+
+    v_hours / query.hours() is whole-history monthly with no since/until. This adds a
+    date-windowed view WITHOUT touching canonical v_hours (the ~982h oracle depends on it):
+    it PRORATES each (month, project) hours value from v_hours at the MONTH level -
+
+        windowed_hours(month, project) = v_hours.hours(month, project) * ratio(month)
+        ratio(month) = window_active_days(month) / v_hours.month_active_days(month)
+
+    where window_active_days(month) = COUNT(DISTINCT authored_date_local) over the mapped set
+    (v_dan_commits, project_slug NOT NULL) restricted to [since, until] within that month, and
+    the DENOMINATOR is v_hours.month_active_days (the canonical view's own month denominator),
+    so the model stays consistent with v_hours by construction. Because scaling the month total
+    and scaling each project's slice by the SAME ratio are equivalent, this is exactly the
+    ticket's "prorate the month total by active-days-in-window / month-active-days", distributed
+    by the full-month blend already baked into v_hours.hours (never re-derived here).
+
+    Guarantees (the acceptance criteria):
+      - since=None AND until=None: SHORT-CIRCUITED to return v_hours.hours UNSCALED, so the
+        windowed rows equal v_hours ROW-FOR-ROW (ratio would be 1.0 for every month anyway; the
+        short-circuit returns the identical float, making the equality airtight).
+      - A whole-month-aligned window (month fully inside [since, until]): window_active_days ==
+        month_active_days -> ratio 1.0 -> reconciles EXACTLY to v_hours for that month.
+      - A partial month: window_active_days < month_active_days -> the month total and every
+        project slice scale by that ratio.
+      - A month entirely OUTSIDE the window: window_active_days = 0 -> ratio 0 -> rows dropped.
+
+    `projects` (optional, an already-resolved list of project_slugs from resolve_projects())
+    FILTERS the returned per-project rows to this set. It does NOT change the proration ratio -
+    ratio is a month-level quantity computed over the FULL mapped set (not filtered by
+    `projects`), so a group/theme total is simply the sum of that group's windowed slices.
+
+    Returns a dict:
+      {"since", "until",
+       "rows":       [{"month", "project_slug", "hours"}, ...],   # windowed + filtered, ORDER BY month, project_slug
+       "by_month":   [{"month", "hours"}, ...],                   # sum over filtered projects, ordered by month
+       "by_project": [{"project_slug", "hours"}, ...],            # sum over months, ordered by hours desc
+       "total":      float,                                       # grand total over filtered rows
+       "cumulative": [{"month", "cumulative_hours"}, ...]}        # running total by month, ordered
+
+    Bad input: since > until (both given) raises plain ValueError (web.py maps it to 400);
+    otherwise permissive. v_hours, the migrations, oracle.py, and query.hours() are all left
+    untouched - this is purely additive.
+    """
+    if since and until and since > until:
+        raise ValueError(f"since ({since!r}) must not be after until ({until!r})")
+
+    # Canonical per-(month, project) hours straight from v_hours - carrying the view's own
+    # month_active_days as the proration DENOMINATOR keeps the model consistent with v_hours.
+    vh_rows = _rows(
+        conn,
+        "SELECT month, project_slug, hours, month_active_days FROM v_hours "
+        "ORDER BY month, project_slug",
+    )
+
+    # window_active_days per month over the FULL mapped set. The `projects` filter must NOT
+    # touch this numerator/denominator (see docstring). None sentinel = no window -> ratio 1.0.
+    if since is None and until is None:
+        window_active = None
+    else:
+        clauses = ["project_slug IS NOT NULL"]
+        params: list = []
+        if since:
+            clauses.append("authored_date_local >= ?")
+            params.append(since)
+        if until:
+            clauses.append("authored_date_local <= ?")
+            params.append(until)
+        window_active = _kv(
+            conn,
+            "SELECT substr(authored_date_local, 1, 7) AS month, "
+            "COUNT(DISTINCT authored_date_local) AS wad "
+            "FROM v_dan_commits WHERE " + " AND ".join(clauses) + " GROUP BY month",
+            tuple(params),
+        )
+
+    projects_set = set(projects) if projects is not None else None
+
+    rows: list[dict] = []
+    for r in vh_rows:
+        if window_active is None:
+            rat = 1.0
+        else:
+            mad = r["month_active_days"]
+            rat = (window_active.get(r["month"], 0) / mad) if mad else 0.0
+        if rat == 0.0:
+            continue  # month entirely outside the window - drop
+        if projects_set is not None and r["project_slug"] not in projects_set:
+            continue
+        h = r["hours"]
+        # No-window short-circuit (or a NULL-factor month): pass the exact v_hours value.
+        windowed = h if (window_active is None or h is None) else h * rat
+        rows.append({"month": r["month"], "project_slug": r["project_slug"], "hours": windowed})
+
+    # by_month: sum over filtered projects per month, ordered by month.
+    by_month_map: dict[str, float] = {}
+    for r in rows:
+        by_month_map[r["month"]] = by_month_map.get(r["month"], 0.0) + (r["hours"] or 0.0)
+    by_month = [{"month": m, "hours": by_month_map[m]} for m in sorted(by_month_map)]
+
+    # by_project: sum over months per project, ordered by hours desc.
+    by_project_map: dict[str, float] = {}
+    for r in rows:
+        by_project_map[r["project_slug"]] = by_project_map.get(r["project_slug"], 0.0) + (r["hours"] or 0.0)
+    by_project = [
+        {"project_slug": p, "hours": h}
+        for p, h in sorted(by_project_map.items(), key=lambda kv: kv[1], reverse=True)
+    ]
+
+    total = sum((r["hours"] or 0.0) for r in rows)
+
+    # cumulative: running total by month (ordered).
+    cumulative: list[dict] = []
+    running = 0.0
+    for entry in by_month:
+        running += entry["hours"]
+        cumulative.append({"month": entry["month"], "cumulative_hours": running})
+
+    return {
+        "since": since,
+        "until": until,
+        "rows": rows,
+        "by_month": by_month,
+        "by_project": by_project,
+        "total": total,
+        "cumulative": cumulative,
+    }
+
+
 # ------------------------------------------------------------------------- 5. timeline()
 
 
