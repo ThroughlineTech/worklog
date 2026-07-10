@@ -6,8 +6,10 @@ real git needed - tests/conftest.py's RepoBuilder is for the harvester tests, wh
 not touch).
 """
 
+from worklog import config as configmod
 from worklog import db as dbmod
 from worklog import query
+from worklog import seed as seedmod
 
 
 def _insert_commit(conn, sha, repo, email, date_local, subject="", authored_utc=None,
@@ -431,3 +433,96 @@ def test_search_no_match_returns_empty_lists(tmp_path):
 def test_narrate_is_a_deferred_stub():
     assert query.narrate({"anything": 1}) is None
     assert query.narrate(None) is None
+
+
+# ----------------------------------------------- groups() / resolve_projects()
+
+
+def _fixture_seeded(tmp_path):
+    """A db seeded from the real worklog.toml, so projects/report_groups reflect the
+    live registry the grouping accessors resolve against."""
+    conn = dbmod.connect(tmp_path / "seeded.db")
+    dbmod.apply_migrations(conn)
+    seedmod.seed(conn, configmod.load())
+    return conn
+
+
+def test_groups_returns_ordinal_ordered_members(tmp_path):
+    conn = _fixture_seeded(tmp_path)
+    result = query.groups(conn)
+    by_slug = {g["group_slug"]: g["members"] for g in result}
+    # groups themselves ordered by group_slug
+    assert [g["group_slug"] for g in result] == sorted(by_slug)
+    # members ordered by ordinal (registry order), not alphabetically
+    assert by_slug["rejog-bear-witness"] == [
+        "rejog-ios", "rejog-core", "rejog-lending", "bear-witness-safety-blast",
+    ]
+
+
+def test_resolve_projects_group(tmp_path):
+    conn = _fixture_seeded(tmp_path)
+    assert query.resolve_projects(conn, group="rejog-bear-witness") == [
+        "rejog-ios", "rejog-core", "rejog-lending", "bear-witness-safety-blast",
+    ]
+
+
+def test_resolve_projects_projects_dedupes_preserving_order(tmp_path):
+    conn = _fixture_seeded(tmp_path)
+    assert query.resolve_projects(conn, projects=["latticeflow", "latticeflow"]) == ["latticeflow"]
+    assert query.resolve_projects(conn, projects=["worklog", "latticeflow", "worklog"]) == [
+        "worklog", "latticeflow",
+    ]
+
+
+def test_resolve_projects_family(tmp_path):
+    conn = _fixture_seeded(tmp_path)
+    got = query.resolve_projects(conn, family="rejog")
+    assert got == sorted(got)  # family axis is ORDER BY project_slug
+    assert set(got) == {
+        "rejog-ios", "rejog-core", "rejog-lending", "bear-witness-safety-blast",
+    }
+
+
+def test_resolve_projects_all_none_returns_all_sorted(tmp_path):
+    conn = _fixture_seeded(tmp_path)
+    got = query.resolve_projects(conn)
+    all_slugs = [r[0] for r in conn.execute(
+        "SELECT project_slug FROM projects ORDER BY project_slug")]
+    assert got == all_slugs
+    assert "worklog" in got and "rejog-ios" in got
+
+
+def test_resolve_projects_unknown_group_raises(tmp_path):
+    conn = _fixture_seeded(tmp_path)
+    try:
+        query.resolve_projects(conn, group="no-such-group")
+        assert False, "expected ValueError"
+    except ValueError:
+        pass
+
+
+def test_resolve_projects_unknown_slug_raises(tmp_path):
+    conn = _fixture_seeded(tmp_path)
+    try:
+        query.resolve_projects(conn, projects=["latticeflow", "no-such-project"])
+        assert False, "expected ValueError"
+    except ValueError:
+        pass
+
+
+def test_resolve_projects_unknown_family_raises(tmp_path):
+    conn = _fixture_seeded(tmp_path)
+    try:
+        query.resolve_projects(conn, family="no-such-family")
+        assert False, "expected ValueError"
+    except ValueError:
+        pass
+
+
+def test_resolve_projects_two_axes_raises(tmp_path):
+    conn = _fixture_seeded(tmp_path)
+    try:
+        query.resolve_projects(conn, group="rejog-bear-witness", family="rejog")
+        assert False, "expected ValueError"
+    except ValueError:
+        pass

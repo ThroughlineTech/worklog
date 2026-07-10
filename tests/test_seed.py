@@ -63,3 +63,39 @@ def test_seed_is_idempotent(tmp_path):
     seedmod.seed(conn, configmod.load())  # re-seed
     after = conn.execute("SELECT COUNT(*) FROM repo_resolver").fetchone()[0]
     assert before == after  # no duplicate rows
+
+
+def test_projects_carry_display_name_domain_status(tmp_path):
+    conn = _seeded(tmp_path)
+    row = conn.execute(
+        "SELECT display_name, domain, status FROM projects WHERE project_slug='rejog-ios'"
+    ).fetchone()
+    assert row[0] == "Rejog / Bear Witness iOS"
+    assert row[1] == "iOS capture/safety"
+    assert row[2] == "active"
+    # status values other than the old hardcoded "active" survive
+    assert conn.execute(
+        "SELECT status FROM projects WHERE project_slug='throughlinetech-site'"
+    ).fetchone()[0] == "shipped"
+    assert conn.execute(
+        "SELECT status FROM projects WHERE project_slug='sidefire'"
+    ).fetchone()[0] == "archived"
+
+
+def test_report_groups_seeded(tmp_path):
+    conn = _seeded(tmp_path)
+    ai = [r[0] for r in conn.execute(
+        "SELECT project_slug FROM report_groups WHERE group_slug='ai-agent-infrastructure' "
+        "ORDER BY ordinal")]
+    assert "latticeflow" in ai and "claude-intercom" in ai
+    web = {r[0] for r in conn.execute(
+        "SELECT project_slug FROM report_groups WHERE group_slug='web-edge-products'")}
+    assert {"theimagedepot", "codenoscopy", "openbaseline"} <= web
+
+
+def test_report_groups_idempotent(tmp_path):
+    conn = _seeded(tmp_path)
+    before = conn.execute("SELECT COUNT(*) FROM report_groups").fetchone()[0]
+    seedmod.seed(conn, configmod.load())  # re-seed
+    after = conn.execute("SELECT COUNT(*) FROM report_groups").fetchone()[0]
+    assert before == after  # stable count, no duplicate group rows

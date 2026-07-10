@@ -473,3 +473,89 @@ def hours_factors(conn: sqlite3.Connection) -> list[dict]:
     that sentence of the ticket body asks for and belongs in the same CLI/web-agnostic core.
     """
     return _rows(conn, "SELECT month, factor FROM v_hours_factor ORDER BY month")
+
+
+# ---------------------------------------------- grouping: groups() / resolve_projects()
+
+
+def groups(conn: sqlite3.Connection) -> list[dict]:
+    """The cross-reference report groups (Section 6.6 report_groups registry).
+
+    Returns [{"group_slug": ..., "members": [project_slug, ...]}], one dict per group,
+    groups ordered by group_slug and each group's members ordered by ordinal (the toml
+    registry order the seed persisted). One SELECT over report_groups.
+    """
+    out: dict[str, list[str]] = {}
+    for r in _rows(
+        conn, "SELECT group_slug, project_slug FROM report_groups ORDER BY group_slug, ordinal"
+    ):
+        out.setdefault(r["group_slug"], []).append(r["project_slug"])
+    return [{"group_slug": g, "members": m} for g, m in out.items()]
+
+
+def resolve_projects(
+    conn: sqlite3.Connection,
+    group: str | None = None,
+    projects: list[str] | None = None,
+    family: str | None = None,
+) -> list[str]:
+    """Shared project-set selector: resolve ONE axis to an ordered, de-duped slug list.
+
+    Exactly one of `group`/`projects`/`family` may be non-None; more than one raises
+    ValueError. With all three None, returns ALL project_slugs (ORDER BY project_slug) -
+    the "all projects" case the H1 report uses. Bad input raises plain ValueError so
+    web.py's global handler maps it to HTTP 400 (the module-wide convention).
+
+    - group: that group's members in ordinal order (report_groups). Unknown group -> ValueError.
+    - projects: validate each slug against the projects table; unknown slug -> ValueError.
+      De-duped preserving first-seen order.
+    - family: projects WHERE family=? ORDER BY project_slug. No matches -> ValueError.
+    """
+    provided = [x for x in (group, projects, family) if x is not None]
+    if len(provided) > 1:
+        raise ValueError("specify only one of group, projects, family")
+
+    if group is not None:
+        members = [
+            r["project_slug"]
+            for r in _rows(
+                conn,
+                "SELECT project_slug FROM report_groups WHERE group_slug = ? ORDER BY ordinal",
+                (group,),
+            )
+        ]
+        if not members:
+            raise ValueError(f"unknown group: {group!r}")
+        return members
+
+    if projects is not None:
+        known = {
+            r["project_slug"] for r in _rows(conn, "SELECT project_slug FROM projects")
+        }
+        out: list[str] = []
+        seen: set[str] = set()
+        for slug in projects:
+            if slug not in known:
+                raise ValueError(f"unknown project: {slug!r}")
+            if slug not in seen:
+                seen.add(slug)
+                out.append(slug)
+        return out
+
+    if family is not None:
+        members = [
+            r["project_slug"]
+            for r in _rows(
+                conn,
+                "SELECT project_slug FROM projects WHERE family = ? ORDER BY project_slug",
+                (family,),
+            )
+        ]
+        if not members:
+            raise ValueError(f"unknown family: {family!r}")
+        return members
+
+    return [
+        r["project_slug"]
+        for r in _rows(conn, "SELECT project_slug FROM projects ORDER BY project_slug")
+    ]

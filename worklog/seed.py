@@ -24,6 +24,7 @@ def seed(conn: sqlite3.Connection, cfg: dict | None = None) -> dict[str, int]:
         counts["repo_exclude"] = _seed_exclude(conn, cfg)
         counts["machines"] = _seed_machines(conn, cfg)
         counts["config"] = _seed_config(conn, cfg)
+        counts["report_groups"] = _seed_groups(conn, cfg)
     return counts
 
 
@@ -56,12 +57,43 @@ def _seed_projects(conn: sqlite3.Connection, cfg: dict) -> int:
     n = 0
     for proj in cfg.get("projects", []) or []:
         slug = proj["slug"]
+        # Upsert (not INSERT OR REPLACE) so a re-seed updates the row in place rather than
+        # delete+insert - the latter would risk FK-cascading away referencing rows.
         conn.execute(
-            "INSERT OR REPLACE INTO projects(project_slug, display_name, family, description, status) "
-            "VALUES (?,?,?,?,?)",
-            (slug, slug, proj.get("family"), None, "active"),
+            "INSERT INTO projects(project_slug, display_name, family, description, status, domain) "
+            "VALUES (?,?,?,?,?,?) "
+            "ON CONFLICT(project_slug) DO UPDATE SET display_name=excluded.display_name, "
+            "family=excluded.family, description=excluded.description, status=excluded.status, "
+            "domain=excluded.domain",
+            (
+                slug,
+                proj.get("display_name") or slug,
+                proj.get("family"),
+                proj.get("description"),
+                proj.get("status") or "active",
+                proj.get("domain"),
+            ),
         )
         n += 1
+    return n
+
+
+def _seed_groups(conn: sqlite3.Connection, cfg: dict) -> int:
+    """Seed report_groups (Section 6.6): each group_slug -> ordered project_slugs.
+
+    ordinal is the 0-based position of the project in the group's toml list, so
+    query.groups()/resolve_projects() can return members in registry order. Upsert
+    on the (group_slug, project_slug) PK keeps the seed idempotent.
+    """
+    n = 0
+    for group_slug, members in (cfg.get("groups", {}) or {}).items():
+        for ordinal, project_slug in enumerate(members or []):
+            conn.execute(
+                "INSERT INTO report_groups(group_slug, project_slug, ordinal) VALUES (?,?,?) "
+                "ON CONFLICT(group_slug, project_slug) DO UPDATE SET ordinal=excluded.ordinal",
+                (group_slug, project_slug, ordinal),
+            )
+            n += 1
     return n
 
 
