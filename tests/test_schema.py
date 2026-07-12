@@ -8,6 +8,8 @@ EXPECTED_TABLES = {
     "plane_events", "machines", "harvest_runs", "config", "schema_migrations",
     # Phase 6 (0005_corpus_grouping.sql) corpus + grouping tables.
     "repo_files", "plane_comments", "github_tags", "report_groups",
+    # Phase 6 follow-up (0006_report_cache.sql, ticket 45) map/reduce response cache.
+    "report_cache",
 }
 
 # Phase 6 (0005) columns added to existing tables via ALTER TABLE ... ADD COLUMN,

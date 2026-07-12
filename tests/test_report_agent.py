@@ -12,6 +12,7 @@ cumulative, by_project, rows, total}, timeline, cross_reference, projects[...cor
 
 import urllib.error
 
+from worklog import db as dbmod
 from worklog import report_agent
 
 
@@ -275,3 +276,170 @@ def test_render_deterministic_standalone():
                     "## Cross-Reference Index"):
         assert heading in md
     assert "| Project Alpha (pA) | dan/alpha | active | 30.0 | tooling |" in md
+
+
+# --------------------------------------------------- response cache (ticket 45, migration 0006)
+# generate_report(conn=...) fronts every map/reduce dispatch with the report_cache table,
+# keyed by sha256(system + "\x00" + user content). The tests below prove the three ACs with
+# dispatch-call counts: a repeat run hits (0 fetch calls, identical markdown), a corpus change
+# misses (fetch called again), and a failed dispatch is never cached.
+
+
+def _cache_db(tmp_path):
+    """A migrated worklog db (so report_cache from 0006 exists), standard test pattern."""
+    conn = dbmod.connect(tmp_path / "cache.db")
+    dbmod.apply_migrations(conn)
+    return conn
+
+
+def _counting_fetch(calls):
+    """The map/reduce fake from test_map_reduce_structure_and_prose, appending each body to
+    `calls`; MAP prose varies with the corpus (v2 when it contains CHANGED) so an invalidated
+    map's new prose also flows into (and re-keys) the REDUCE content."""
+    def fake_fetch(url, body, headers, timeout):
+        calls.append(body)
+        content = body["messages"][0]["content"]
+        if "DETERMINISTIC FIGURES" in content:
+            return _messages_reply(
+                "## Executive Summary\nStrong year.\n\n"
+                "## Month-by-Month Timeline\nSteady progress.\n\n"
+                "## Themes\nPython tooling."
+            )
+        who = "Alpha" if "Project Alpha" in content else "Beta"
+        version = "v2" if "CHANGED" in content else "v1"
+        return _messages_reply(f"Deep dive prose about {who} ({version}).")
+    return fake_fetch
+
+
+def test_cache_repeat_run_makes_zero_calls_and_identical_markdown(tmp_path):
+    # AC1 + AC3 hit-path: first narrated run dispatches 2 MAP + 1 REDUCE; an identical second
+    # run replays all three from the cache (0 fetch calls) and produces identical markdown.
+    conn = _cache_db(tmp_path)
+    calls = []
+    fetch = _counting_fetch(calls)
+
+    out1 = report_agent.generate_report(
+        _slice(), apirouter_url="http://x", fetch=fetch, conn=conn)
+    assert len(calls) == 3  # 2 projects (MAP) + 1 REDUCE
+    assert out1["narrated"] is True
+
+    out2 = report_agent.generate_report(
+        _slice(), apirouter_url="http://x", fetch=fetch, conn=conn)
+    assert len(calls) == 3  # no new dispatches - all three were cache hits
+    assert out2["markdown"] == out1["markdown"]
+    assert out2["narrated"] is True  # replayed prose still counts as narrated
+    # exactly the three responses are stored, tagged by kind
+    kinds = sorted(r[0] for r in conn.execute("SELECT kind FROM report_cache"))
+    assert kinds == ["map", "map", "reduce"]
+    conn.close()
+
+
+def test_cache_invalidates_when_corpus_changes(tmp_path):
+    # AC2: mutating one project's corpus flips that MAP key (re-dispatched) and - because the
+    # new map prose feeds the REDUCE content - the REDUCE key too; the untouched project's MAP
+    # is still a hit. 3 first-run calls + 2 second-run calls, never a stale replay.
+    conn = _cache_db(tmp_path)
+    calls = []
+    fetch = _counting_fetch(calls)
+
+    report_agent.generate_report(_slice(), apirouter_url="http://x", fetch=fetch, conn=conn)
+    assert len(calls) == 3
+
+    sl2 = _slice()
+    sl2["projects"][0]["repo_files"][0]["content"] = "alpha readme narrative CHANGED"
+    out2 = report_agent.generate_report(sl2, apirouter_url="http://x", fetch=fetch, conn=conn)
+    assert len(calls) == 5  # pA MAP re-dispatched + REDUCE re-dispatched; pB MAP was a hit
+    # the regenerated (not stale) Alpha prose is what lands in the report
+    assert "Deep dive prose about Alpha (v2)." in out2["markdown"]
+    assert "Deep dive prose about Beta (v1)." in out2["markdown"]
+    conn.close()
+
+
+def test_failed_dispatch_is_not_cached(tmp_path):
+    # A router outage must not poison the cache: a run whose every fetch raises stores nothing,
+    # so the next run dispatches again (and only then populates the cache).
+    conn = _cache_db(tmp_path)
+    boom_calls = []
+
+    def boom(url, body, headers, timeout):
+        boom_calls.append(body)
+        raise urllib.error.URLError("connection refused")
+
+    out1 = report_agent.generate_report(_slice(), apirouter_url="http://x", fetch=boom, conn=conn)
+    assert out1["narrated"] is False
+    assert len(boom_calls) == 3
+    assert conn.execute("SELECT COUNT(*) FROM report_cache").fetchone()[0] == 0
+
+    calls = []
+    out2 = report_agent.generate_report(
+        _slice(), apirouter_url="http://x", fetch=_counting_fetch(calls), conn=conn)
+    assert len(calls) == 3  # re-dispatched: nothing had been cached by the failed run
+    assert out2["narrated"] is True
+    conn.close()
+
+
+def test_partial_success_caches_maps_and_retries_only_reduce(tmp_path):
+    # MAPs succeed but the REDUCE fails: only the two map responses are cached, and the
+    # next run replays them (2 hits) while re-dispatching exactly the missing REDUCE.
+    conn = _cache_db(tmp_path)
+    inner = _counting_fetch([])
+    first_calls = []
+
+    def reduce_fails(url, body, headers, timeout):
+        first_calls.append(body)
+        if "DETERMINISTIC FIGURES" in body["messages"][0]["content"]:
+            raise urllib.error.URLError("router died at reduce time")
+        return inner(url, body, headers, timeout)
+
+    out1 = report_agent.generate_report(
+        _slice(), apirouter_url="http://x", fetch=reduce_fails, conn=conn)
+    assert len(first_calls) == 3 and out1["narrated"] is True  # maps landed, reduce did not
+    assert sorted(r[0] for r in conn.execute("SELECT kind FROM report_cache")) == ["map", "map"]
+
+    calls = []
+    out2 = report_agent.generate_report(
+        _slice(), apirouter_url="http://x", fetch=_counting_fetch(calls), conn=conn)
+    assert len(calls) == 1  # ONLY the reduce re-dispatched; both maps were hits
+    assert "DETERMINISTIC FIGURES" in calls[0]["messages"][0]["content"]
+    assert sorted(r[0] for r in conn.execute("SELECT kind FROM report_cache")) \
+        == ["map", "map", "reduce"]
+    assert out2["narrated"] is True
+    conn.close()
+
+
+def test_conn_none_never_touches_cache(tmp_path):
+    # conn=None is the pre-45 pure path: repeat runs re-dispatch every call, and the db the
+    # test happens to have on disk is never read or written.
+    conn = _cache_db(tmp_path)  # exists, but NOT passed to generate_report
+    calls = []
+    fetch = _counting_fetch(calls)
+    out1 = report_agent.generate_report(_slice(), apirouter_url="http://x", fetch=fetch)
+    out2 = report_agent.generate_report(_slice(), apirouter_url="http://x", fetch=fetch)
+    assert len(calls) == 6  # no caching: 3 dispatches per run
+    assert out2["markdown"] == out1["markdown"]
+    assert conn.execute("SELECT COUNT(*) FROM report_cache").fetchone()[0] == 0
+    conn.close()
+
+
+def test_cache_degrades_without_table(tmp_path):
+    # Never-raises discipline: a db that predates migration 0006 (no report_cache table) just
+    # runs uncached - every run dispatches, nothing raises.
+    conn = dbmod.connect(tmp_path / "old.db")  # no apply_migrations
+    calls = []
+    fetch = _counting_fetch(calls)
+    out1 = report_agent.generate_report(_slice(), apirouter_url="http://x", fetch=fetch, conn=conn)
+    out2 = report_agent.generate_report(_slice(), apirouter_url="http://x", fetch=fetch, conn=conn)
+    assert len(calls) == 6  # cache unavailable -> both runs dispatch all three calls
+    assert out1["narrated"] is True and out2["narrated"] is True
+    conn.close()
+
+
+def test_cache_prune_keeps_newest_rows(tmp_path):
+    # The size guard: _cache_put prunes to the newest max_rows (created_utc, rowid tiebreak),
+    # so the oldest inserts fall out once the cap is exceeded.
+    conn = _cache_db(tmp_path)
+    for i in range(7):
+        report_agent._cache_put(conn, f"k{i}", "map", f"response {i}", max_rows=5)
+    kept = {r[0] for r in conn.execute("SELECT cache_key FROM report_cache")}
+    assert kept == {"k2", "k3", "k4", "k5", "k6"}  # k0/k1 (oldest) pruned
+    conn.close()

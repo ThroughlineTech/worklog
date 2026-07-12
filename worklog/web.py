@@ -533,7 +533,13 @@ def _run_report_job(job_id, db_path, since, until, group, projects_list, family,
     records the outcome under `job_id` in _REPORT_JOBS. Wrapped in try/except so any build_slice/
     DB failure becomes a pollable status:"error"+detail rather than an unobserved thread crash -
     report_agent.generate_report itself never raises (its graceful-degradation invariant), but the
-    DB/slice path around it is guarded here."""
+    DB/slice path around it is guarded here.
+
+    The SAME connection is passed to generate_report as `conn=` so the map/reduce response cache
+    (report_cache, ticket 45) works from the Report page: a repeat run over an unchanged corpus
+    replays the cached prose with zero api-router calls. Thread affinity is respected - this
+    connection is opened BY the worker thread, used only on this thread start-to-finish, and
+    closed here; it is never shared across threads."""
     conn = dbmod.connect(db_path, check_same_thread=False)
     try:
         slice_bundle = report.build_slice(
@@ -546,6 +552,7 @@ def _run_report_job(job_id, db_path, since, until, group, projects_list, family,
         rep = report_agent.generate_report(
             slice_bundle,
             narrate=narrate,
+            conn=conn,  # enables the report_cache (ticket 45); same-thread conn, see docstring
             progress=lambda m: _REPORT_JOBS[job_id]["progress"].append(m),
         )
         _REPORT_JOBS[job_id]["result"] = {

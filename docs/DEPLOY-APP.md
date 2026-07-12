@@ -44,6 +44,11 @@ hub/deploy.sh worklog-phase6-reports          # or: hub/deploy.sh   (deploys HEA
 #   PVE=root@pve.example.com   VMID=111   KEEP_BACKUPS=3
 ```
 
+> Migration note (ticket 45): `deploy-remote.sh` step 4 (`python -m worklog.init_db`) is what
+> applies new migrations - the web app itself never migrates on connect. Report runs against a
+> not-yet-migrated db degrade gracefully (e.g. pre-0006 = report cache silently off), so a
+> skipped step 4 costs performance, not correctness.
+
 ## After the deploy: refresh the corpus (Phase 6)
 
 The swap migrates the schema but does **not** populate the new Phase 6 corpus

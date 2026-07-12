@@ -25,14 +25,24 @@ narration: a missing/unreachable/malformed router NEVER raises - each failed dis
 yields no prose for that piece, and render_deterministic is the fallback document. `narrated`
 reports whether any AI prose actually made it in.
 
-This module is PURE over the slice: no DB, no SQL, no HTTP except the injected/narration fetch.
+This module is PURE over the slice by default: no DB, no SQL, no HTTP except the injected/
+narration fetch. Ticket 45 adds ONE optional impurity: generate_report(conn=...) takes a sqlite3
+connection and fronts every dispatch with the report_cache table (migration 0006) - responses
+keyed by sha256 over (system prompt + "\x00" + user content), so a repeat run over an unchanged
+corpus replays the cached prose verbatim and makes zero api-router calls, while ANY corpus/
+window/selection/budget/prompt change flips the key and re-dispatches. conn=None (the default)
+is byte-identical to the pre-45 pure path. Cache reads/writes share the file's never-raises
+discipline: any cache failure (missing table, closed conn) degrades to uncached dispatch.
 ASCII only.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import sqlite3
 import urllib.error
+from datetime import datetime, timezone
 
 from . import narration
 from . import secrets as secretsmod
@@ -178,6 +188,66 @@ def _dispatch(system, user_content, *, url, key, tier, fetch, timeout, max_token
     if text is None:
         _log.warning("report_agent: api-router returned no text content")
     return text
+
+
+# ------------------------------------------------------------- response cache (ticket 45)
+# The expensive part of a report run is the api-router map/reduce (one smart-tier dispatch per
+# project + one reduce, tens of seconds each). report_cache (migration 0006) memoizes each
+# dispatch's response keyed by a content hash of the ENTIRE model input, so the key doubles as
+# the invalidation mechanism: the MAP content embeds the budget-bounded corpus + project header
+# and the REDUCE content embeds the deterministic figures + all map prose, so any change to
+# what the model would see is automatically a miss. Deterministic sections are NEVER cached -
+# _stitch always recomputes them fresh from the slice; only model PROSE is replayed.
+
+_CACHE_MAX_ROWS = 500
+
+
+def _cache_key(system: str, user_content: str) -> str:
+    """sha256 hex over (system prompt + NUL + user content) - the full input of one dispatch."""
+    h = hashlib.sha256()
+    h.update(system.encode("utf-8"))
+    h.update(b"\x00")
+    h.update(user_content.encode("utf-8"))
+    return h.hexdigest()
+
+
+def _cache_get(conn, cache_key):
+    """Return the cached response text for cache_key, or None (miss). NEVER raises: a missing
+    report_cache table (db predates migration 0006), a closed conn, or any other failure is a
+    miss - the caller simply dispatches as if uncached."""
+    if conn is None:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT response FROM report_cache WHERE cache_key = ?", (cache_key,)
+        ).fetchone()
+    except Exception:  # noqa: BLE001 - cache failures must degrade to uncached, never raise
+        return None
+    return row[0] if row is not None else None
+
+
+def _cache_put(conn, cache_key, kind, response, *, max_rows: int = _CACHE_MAX_ROWS) -> None:
+    """Insert one response row, then prune the table to the newest `max_rows` rows (by
+    created_utc, rowid tiebreak) so the cache cannot grow unboundedly. Callers only pass
+    non-None responses - a failed/None dispatch is never cached, so a router outage cannot
+    poison the cache. NEVER raises (same degradation story as _cache_get)."""
+    if conn is None or response is None:
+        return
+    try:
+        with conn:  # one transaction for insert + prune
+            conn.execute(
+                "INSERT OR REPLACE INTO report_cache(cache_key, kind, created_utc, response) "
+                "VALUES (?,?,?,?)",
+                (cache_key, kind, datetime.now(timezone.utc).isoformat(), response),
+            )
+            conn.execute(
+                "DELETE FROM report_cache WHERE cache_key NOT IN ("
+                "SELECT cache_key FROM report_cache "
+                "ORDER BY created_utc DESC, rowid DESC LIMIT ?)",
+                (max_rows,),
+            )
+    except Exception:  # noqa: BLE001 - cache failures must degrade to uncached, never raise
+        pass
 
 
 # ----------------------------------------------------------------- deterministic helpers
@@ -532,12 +602,24 @@ def generate_report(
     max_tokens: int = DEFAULT_REPORT_MAX_TOKENS,
     project_char_budget: int = DEFAULT_PROJECT_CHAR_BUDGET,
     progress=None,
+    conn: sqlite3.Connection | None = None,
 ) -> dict:
     """Turn a report slice (worklog.report.build_slice) into a marketing-skewed markdown report.
 
-    PURE over the slice: iterates slice_bundle["projects"] directly, no DB access. Returns
-    {"markdown": str, "narrated": bool, "dropped": [ {project_slug, dropped_commits,
-    dropped_files, note} ... ]}.
+    PURE over the slice (iterates slice_bundle["projects"] directly, no DB access) UNLESS `conn`
+    is passed - see below. Returns {"markdown": str, "narrated": bool, "dropped": [
+    {project_slug, dropped_commits, dropped_files, note} ... ]}.
+
+    `conn` (optional, ticket 45): a sqlite3 connection whose db carries the report_cache table
+    (migration 0006). With conn, every map/reduce dispatch is fronted by the cache: key =
+    sha256(system + "\\x00" + user content), hit -> the cached prose is replayed verbatim with
+    NO api-router call, miss -> dispatch and (only on a non-None response) store. Because the
+    key hashes the entire model input, any corpus/window/selection/budget/prompt change is
+    automatically a miss - that IS the invalidation. Deterministic sections are recomputed
+    fresh every run regardless. conn=None (the default) is byte-identical to the uncached
+    path, and any cache read/write failure degrades to uncached (never raises). The conn must
+    honor SQLite thread affinity: use it from the thread that runs generate_report (see
+    worklog/web.py's _run_report_job, which passes the worker thread's own connection).
 
     When narrate is True and an api-router is configured/reachable, runs MAP (one smart-tier
     dispatch per project, over its budget-bounded corpus) + REDUCE (one dispatch that stitches
@@ -565,6 +647,36 @@ def generate_report(
     project_prose: dict = {}
     reduce_prose = None
     narrated = False
+    cache_hits = cache_misses = 0
+
+    def cached_dispatch(system, content, kind):
+        """_dispatch with the report_cache in front when a conn was provided (ticket 45).
+
+        Hit -> the cached response verbatim, no api-router call. Miss -> _dispatch, and only a
+        NON-None response is stored (a failed dispatch never poisons the cache). With conn=None
+        this is exactly _dispatch - no cache reads or writes at all.
+        """
+        nonlocal cache_hits, cache_misses
+        ckey = None
+        if conn is not None:
+            try:
+                ckey = _cache_key(system, content)
+            except ValueError:  # un-encodable input (lone surrogate) - degrade to uncached,
+                ckey = None     # matching _dispatch's own catch for the same input
+            if ckey is not None:
+                cached = _cache_get(conn, ckey)
+                if cached is not None:
+                    cache_hits += 1
+                    return cached
+                cache_misses += 1
+        text = _dispatch(
+            system, content,
+            url=url, key=key, tier=resolved_tier,
+            fetch=fetch, timeout=timeout, max_tokens=max_tokens,
+        )
+        if ckey is not None and text is not None:
+            _cache_put(conn, ckey, kind, text)
+        return text
 
     if dispatch_enabled:
         # MAP: one dispatch per project over its budget-bounded corpus; log every drop.
@@ -576,24 +688,22 @@ def generate_report(
             if drop:
                 dropped.append(drop)
                 _log.warning("report_agent: %s", drop["note"])
-            prose = _dispatch(
-                _MAP_SYSTEM, content,
-                url=url, key=key, tier=resolved_tier,
-                fetch=fetch, timeout=timeout, max_tokens=max_tokens,
-            )
+            prose = cached_dispatch(_MAP_SYSTEM, content, "map")
             project_prose[slug] = prose
             if prose:
                 narrated = True
 
         # REDUCE: a single assembly dispatch over the deterministic figures + per-project prose.
         report_progress("assembling report")
-        reduce_prose = _dispatch(
-            _REDUCE_SYSTEM, _build_reduce_content(slice_bundle, project_prose),
-            url=url, key=key, tier=resolved_tier,
-            fetch=fetch, timeout=timeout, max_tokens=max_tokens,
+        reduce_prose = cached_dispatch(
+            _REDUCE_SYSTEM, _build_reduce_content(slice_bundle, project_prose), "reduce"
         )
         if reduce_prose:
             narrated = True
+
+        if conn is not None:
+            # One summary line per run, same channel as the drop-logging above.
+            _log.info("report_agent: cache %d hits / %d misses", cache_hits, cache_misses)
 
     markdown = _stitch(slice_bundle, project_prose, reduce_prose)
     return {"markdown": markdown, "narrated": narrated, "dropped": dropped}
