@@ -588,6 +588,28 @@ report time is DB reads + one agent dispatch with no live SSH/GitHub/Plane calls
       DEPLOYED + VERIFIED live 2026-07-12 (anon asset requests 302/BYPASS at the edge; Report page JS + API +
       job flow verified at origin and through Cloudflare; the two pre-fix CSS edge entries age out by 4h TTL).
 
+### Phase 7 - Deeper project knowledge: corpus selection, baseline profiles, evolution
+Ticket 47's investigation found the hollow deep dives (e.g. TradeTrack2) were starved by SELECTION, not
+missing ingestion: a flat 8000-char per-project map budget was filled by committed `.build/sessions/` logs
+that ranked ahead of the real docs. Phase 7 (epic 48) fixes corpus selection first, then WIDENS the corpus
+(ticket/PR text, per-file churn) and adds baseline project profiles + doc evolution so each deep dive
+reflects what a project IS and how it changed over time.
+- [x] 7.1 Corpus hygiene + doc value-ranking + cross-remote dedupe + configurable budget (ticket 49):
+      `classify_file` now excludes the agent-tooling dirs (`.build`, `.understand-anything`, `.claude`,
+      `.vscode`, `.idea`; `.github` KEPT for CI manifests) over BOTH the mirror and SSH transports, and
+      migration 0007 purges the rows already harvested before the fix. `report._doc_subrank` ranks docs by
+      value WITHIN the doc tier (README -> architecture/design/overview -> other docs/ -> AGENTS/CLAUDE ->
+      changelog) instead of alphabetically. `report._project_repo_files` dedupes a path seen on two remotes
+      of one repo (same blob kept once; conflicting content -> the remote with the most primary-author
+      commits wins). The per-project map budget is read from the config table
+      (`report.char_budget_{total,min,max}`, code defaults, no seeding) and SCALED by selection size - a
+      pool split across the selection, so a single-project deep dive gets ~64-128 KB while a large portfolio
+      selection settles back at the 8000-char floor (`store.get_config` + `report_agent._scaled_project_budget`).
+- [ ] 7.2 Ticket + PR/issue corpus into the map prompt with a machine-brief noise filter (ticket 50).
+- [ ] 7.3 Per-file churn: populate `commit_files` from the numstat `parse_log` currently discards (ticket 51).
+- [ ] 7.4 Baseline `project_profiles`: a per-project shape/tech/status snapshot the deep dives anchor to (ticket 52).
+- [ ] 7.5 `repo_file_versions` index + a doc-evolution slice (diffs derived on demand from the bare mirrors) (ticket 53).
+
 ---
 
 ## 10. Cold-start pointers for the fresh agent

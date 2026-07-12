@@ -277,6 +277,176 @@ def test_partial_window_scopes_commits_timeline_hours(tmp_path):
     assert {c["sha"] for c in pa["commits"]} == {"a1", "a2"}
 
 
+# -------------------------------------------------- Phase 7 (ticket 49): hygiene + ranking + dedupe
+
+
+def test_repo_file_doc_value_ranking(tmp_path):
+    """Within the doc tier, docs rank by VALUE (ticket 49), not alphabetically: README first,
+    architecture/design before other docs, AGENTS/CLAUDE demoted below README+docs/, CHANGELOG
+    last; source still ranks after every doc."""
+    conn = dbmod.connect(tmp_path / "rank.db")
+    dbmod.apply_migrations(conn)
+    conn.executescript(
+        """
+        INSERT INTO authors(email, canonical_name, is_primary) VALUES ('dan@freepdx.com','Dan',1);
+        INSERT INTO projects(project_slug, display_name) VALUES ('pR','Rank Project');
+        INSERT INTO repos(repo_id, project_slug, is_excluded) VALUES ('r_r','pR',0);
+        INSERT INTO repo_files(repo_id, path, lang, content, is_doc) VALUES
+          ('r_r','AGENTS.md','Markdown','agent operating instructions',1),
+          ('r_r','README.md','Markdown','the readme',1),
+          ('r_r','docs/architecture.md','Markdown','architecture doc',1),
+          ('r_r','docs/notes.md','Markdown','misc docs note',1),
+          ('r_r','CHANGELOG.md','Markdown','change history',1),
+          ('r_r','src/app.py','Python','print(1)',0);
+        """
+    )
+    conn.commit()
+    pr = _project(report.build_slice(conn, projects=["pR"]), "pR")
+    paths = [f["path"] for f in pr["repo_files"]]
+    docs = [p for p, f in zip(paths, pr["repo_files"]) if f["is_doc"]]
+    assert docs[0] == "README.md"                                       # README front door
+    assert docs.index("docs/architecture.md") < docs.index("docs/notes.md")  # arch before generic
+    assert docs.index("docs/notes.md") < docs.index("AGENTS.md")        # AGENTS after docs/
+    assert docs.index("README.md") < docs.index("AGENTS.md")            # README before AGENTS
+    assert docs[-1] == "CHANGELOG.md"                                   # changelog last within docs
+    assert paths[-1] == "src/app.py"                                    # source after every doc
+
+
+def test_tradetrack2_regression_purge_and_ranking(tmp_path):
+    """The TradeTrack2 case: committed .build/sessions logs must NOT starve the corpus. Migration
+    0007 purges already-harvested .build rows, and the ranked corpus then starts with README/docs
+    content, contains no .build files, and README precedes AGENTS.md."""
+    conn = dbmod.connect(tmp_path / "tt2.db")
+    dbmod.apply_migrations(conn)
+    conn.executescript(
+        """
+        INSERT INTO authors(email, canonical_name, is_primary) VALUES ('dan@freepdx.com','Dan',1);
+        INSERT INTO projects(project_slug, display_name) VALUES ('tt2','TradeTrack2');
+        INSERT INTO repos(repo_id, project_slug, is_excluded) VALUES ('r_tt2','tt2',0);
+        INSERT INTO repo_files(repo_id, path, lang, content, is_doc) VALUES
+          ('r_tt2','README.md','Markdown','the real readme',1),
+          ('r_tt2','AGENTS.md','Markdown','agent operating instructions',1),
+          ('r_tt2','.build/sessions/cancel-reason.txt','Text','cancelled: reason',1),
+          ('r_tt2','.build/sessions/parse-error.txt','Text','parse error log',1),
+          ('r_tt2','sub/.build/sessions/nested.txt','Text','nested junk',1);
+        """
+    )
+    conn.commit()
+
+    # Simulate a live db that harvested .build rows under an earlier migration: rewind the 0007
+    # marker and re-run the runner so 0007's DELETE fires against those rows (the real deploy path).
+    conn.execute("DELETE FROM schema_migrations WHERE version=7")
+    conn.commit()
+    applied = dbmod.apply_migrations(conn)
+    assert 7 in applied
+    remaining = {r[0] for r in conn.execute("SELECT path FROM repo_files")}
+    assert remaining == {"README.md", "AGENTS.md"}  # every .build row purged, docs kept
+
+    pr = _project(report.build_slice(conn, projects=["tt2"]), "tt2")
+    paths = [f["path"] for f in pr["repo_files"]]
+    assert not any(".build" in p for p in paths)             # no agent-tooling files survive
+    assert paths[0] == "README.md"                           # corpus starts with the README
+    assert paths.index("README.md") < paths.index("AGENTS.md")
+    assert pr["repo_files"][0]["content"] == "the real readme"
+
+
+def test_repo_files_cross_remote_dedupe(tmp_path):
+    """A project mapped to two remotes of one repo: a path stored under both repo_ids appears
+    ONCE in the ranked corpus. Same blob_sha -> one copy; conflicting blob_sha -> the remote with
+    the most primary-author commits wins (ticket 49)."""
+    conn = dbmod.connect(tmp_path / "dedupe.db")
+    dbmod.apply_migrations(conn)
+    conn.executescript(
+        """
+        INSERT INTO authors(email, canonical_name, is_primary) VALUES ('dan@freepdx.com','Dan',1);
+        INSERT INTO projects(project_slug, display_name) VALUES ('tt2','TradeTrack2');
+        INSERT INTO repos(repo_id, project_slug, is_excluded) VALUES
+          ('adv','tt2',0),
+          ('dr','tt2',0);
+        INSERT INTO repo_files(repo_id, path, lang, content, is_doc, blob_sha) VALUES
+          ('adv','README.md','Markdown','shared readme',1,'sha-same'),
+          ('dr','README.md','Markdown','shared readme',1,'sha-same'),
+          ('adv','src/app.py','Python','ADV VERSION',0,'sha-adv'),
+          ('dr','src/app.py','Python','DR VERSION',0,'sha-dr');
+        """
+    )
+    # dr has MORE primary-author commits (2) than adv (1) -> dr's conflicting content wins.
+    _insert_commit(conn, "c1", "dr", "2026-02-01", authored_utc="2026-02-01T00:00:00+00:00")
+    _insert_commit(conn, "c2", "dr", "2026-02-02", authored_utc="2026-02-02T00:00:00+00:00")
+    _insert_commit(conn, "c3", "adv", "2026-02-03", authored_utc="2026-02-03T00:00:00+00:00")
+    conn.commit()
+
+    pr = _project(report.build_slice(conn, projects=["tt2"]), "tt2")
+    readmes = [f for f in pr["repo_files"] if f["path"] == "README.md"]
+    apps = [f for f in pr["repo_files"] if f["path"] == "src/app.py"]
+    assert len(readmes) == 1                       # identical blob -> one copy
+    assert len(apps) == 1                          # conflicting blob -> one copy
+    assert apps[0]["content"] == "DR VERSION"      # most-primary-author-commits repo wins
+
+
+_WINNER = "CONTENT X (shared, highest-count winner)"
+_LOSER = "CONTENT Y (divergent, lower count)"
+
+
+def _three_remote_winner(tmp_path, db_name, repo_order):
+    """Seed ONE project (tt3) with ONE path 'src/app.py' present in three mapped repos:
+      z -> blob X, 10 primary-author commits (the argmax);
+      a -> blob X,  1 primary-author commit  (same content as z);
+      m -> blob Y,  5 primary-author commits (DIVERGENT content).
+    repo_files rows are inserted in `repo_order` so the ORDER BY-less SELECT in
+    _project_repo_files feeds the reducer rows in that order (this is the axis the old two-branch
+    reducer was sensitive to). Returns the single deduped 'src/app.py' content."""
+    conn = dbmod.connect(tmp_path / db_name)
+    dbmod.apply_migrations(conn)
+    conn.executescript(
+        """
+        INSERT INTO authors(email, canonical_name, is_primary) VALUES ('dan@freepdx.com','Dan',1);
+        INSERT INTO projects(project_slug, display_name) VALUES ('tt3','TradeTrack3');
+        INSERT INTO repos(repo_id, project_slug, is_excluded) VALUES
+          ('z','tt3',0),
+          ('a','tt3',0),
+          ('m','tt3',0);
+        """
+    )
+    files = {
+        "z": ("z", "src/app.py", "Python", _WINNER, 0, "sha-X"),
+        "a": ("a", "src/app.py", "Python", _WINNER, 0, "sha-X"),   # same blob as z (sha-X)
+        "m": ("m", "src/app.py", "Python", _LOSER, 0, "sha-Y"),    # divergent blob
+    }
+    for rid in repo_order:
+        conn.execute(
+            "INSERT INTO repo_files(repo_id, path, lang, content, is_doc, blob_sha) "
+            "VALUES (?,?,?,?,?,?)",
+            files[rid],
+        )
+    # Primary-author commit counts: z=10 (max) > m=5 > a=1. z (blob X) must win the argmax.
+    n = 0
+    for rid, k in (("z", 10), ("m", 5), ("a", 1)):
+        for _ in range(k):
+            n += 1
+            _insert_commit(conn, f"{rid}{n}", rid, "2026-02-01",
+                           authored_utc=f"2026-02-01T00:{n // 60:02d}:{n % 60:02d}+00:00")
+    conn.commit()
+    pr = _project(report.build_slice(conn, projects=["tt3"]), "tt3")
+    apps = [f for f in pr["repo_files"] if f["path"] == "src/app.py"]
+    assert len(apps) == 1                          # 3 remotes collapse to one row
+    return apps[0]["content"]
+
+
+def test_repo_files_cross_remote_three_way_argmax_order_independent(tmp_path):
+    """3-remote straddle where the highest-count repo (z, 10 commits) shares a blob with a low-count
+    repo (a, 1 commit) while a mid-count repo (m, 5 commits) holds divergent content - the z/a/m
+    counterexample. The AC ("most primary-author commits wins") requires z's content. The old
+    two-branch reducer flipped the winner with DB row order: [z,a,m] yielded m's blob, [m,z,a]
+    yielded z's. The single argmax (most primary-author commits, tie-break lower repo_id) is
+    order-independent, so BOTH insert orders must keep z's content (ticket 49 rework)."""
+    zam = _three_remote_winner(tmp_path, "three_zam.db", ["z", "a", "m"])
+    mza = _three_remote_winner(tmp_path, "three_mza.db", ["m", "z", "a"])
+    assert zam == _WINNER          # highest-count repo's content wins, order [z,a,m]
+    assert mza == _WINNER          # ... and order [m,z,a]
+    assert zam == mza              # order-independent: same winner regardless of row order
+
+
 # ------------------------------------------------------------------------- helper
 
 

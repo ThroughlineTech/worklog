@@ -14,6 +14,7 @@ import urllib.error
 
 from worklog import db as dbmod
 from worklog import report_agent
+from worklog import store
 
 
 def _messages_reply(text):
@@ -442,4 +443,113 @@ def test_cache_prune_keeps_newest_rows(tmp_path):
         report_agent._cache_put(conn, f"k{i}", "map", f"response {i}", max_rows=5)
     kept = {r[0] for r in conn.execute("SELECT cache_key FROM report_cache")}
     assert kept == {"k2", "k3", "k4", "k5", "k6"}  # k0/k1 (oldest) pruned
+    conn.close()
+
+
+# ------------------------------------- selection-scaled char budget (ticket 49, migration 0007 n/a)
+# The per-project MAP budget is config-driven and scaled by selection size: an explicit
+# project_char_budget still wins (the tests above), else a conn scales a pool by len(projects),
+# else the flat DEFAULT_PROJECT_CHAR_BUDGET. store.get_config is the generic config reader.
+
+
+def _budget_db(tmp_path):
+    conn = dbmod.connect(tmp_path / "budget.db")
+    dbmod.apply_migrations(conn)
+    return conn
+
+
+def test_get_config_default_and_stored(tmp_path):
+    conn = _budget_db(tmp_path)
+    # absent key -> default (None, or an explicit fallback)
+    assert store.get_config(conn, "report.char_budget_total") is None
+    assert store.get_config(conn, "report.char_budget_total", "fallback") == "fallback"
+    # present key -> the stored TEXT value
+    conn.execute("INSERT INTO config(key, value) VALUES ('report.char_budget_total','99999')")
+    conn.commit()
+    assert store.get_config(conn, "report.char_budget_total") == "99999"
+    conn.close()
+
+
+def test_scaled_project_budget_scales_with_selection(tmp_path):
+    conn = _budget_db(tmp_path)
+    # n=1 -> the whole ~128 KB pool (capped); a large selection settles at the 8000 floor.
+    assert report_agent._scaled_project_budget(conn, 1) == 131072
+    assert report_agent._scaled_project_budget(conn, 17) == report_agent.DEFAULT_PROJECT_CHAR_BUDGET
+    assert report_agent._scaled_project_budget(conn, 40) == report_agent.DEFAULT_PROJECT_CHAR_BUDGET
+    # a mid-size selection lands between floor and cap (16 -> 131072//16 = 8192)
+    assert report_agent._scaled_project_budget(conn, 16) == 8192
+    conn.close()
+
+
+def test_scaled_project_budget_honors_config_and_bad_values(tmp_path):
+    conn = _budget_db(tmp_path)
+    conn.executescript(
+        "INSERT INTO config(key, value) VALUES "
+        "('report.char_budget_total','40000'),"
+        "('report.char_budget_min','5000'),"
+        "('report.char_budget_max','30000');"
+    )
+    conn.commit()
+    assert report_agent._scaled_project_budget(conn, 1) == 30000   # 40000 clamped to the 30000 cap
+    assert report_agent._scaled_project_budget(conn, 10) == 5000   # 40000//10=4000, up to 5000 floor
+    # a corrupt total falls back to the CODE default for that key (131072), cap/floor still applied
+    conn.execute("UPDATE config SET value='not-an-int' WHERE key='report.char_budget_total'")
+    conn.commit()
+    assert report_agent._scaled_project_budget(conn, 1) == 30000
+    conn.close()
+
+
+def test_explicit_budget_overrides_scaling(tmp_path):
+    # An explicit project_char_budget wins even when a conn is present (which would otherwise
+    # scale to ~65 KB for n=2): the dispatched content is capped to the explicit 2000.
+    conn = _cache_db(tmp_path)
+    sl = _slice()
+    big = "x" * 5000
+    sl["projects"][0]["repo_files"] = [
+        {"path": f"f{i}.md", "lang": "Markdown", "is_doc": 1, "content": big} for i in range(5)
+    ]
+    captured = {}
+
+    def fake_fetch(url, body, headers, timeout):
+        content = body["messages"][0]["content"]
+        if "DETERMINISTIC FIGURES" in content:
+            return _messages_reply("reduce prose")
+        if "Project Alpha" in content:
+            captured["pA"] = content
+        return _messages_reply("map prose")
+
+    report_agent.generate_report(
+        sl, apirouter_url="http://x", fetch=fake_fetch, conn=conn, project_char_budget=2000,
+    )
+    assert "pA" in captured
+    assert len(captured["pA"]) <= 2000
+    conn.close()
+
+
+def test_conn_scales_budget_when_no_explicit(tmp_path):
+    # With a conn and NO explicit budget, the selection-scaled budget applies: a ~20 KB corpus
+    # that the pre-ticket flat 8000 budget would have truncated now fits (n=2 -> ~65 KB), so
+    # nothing is dropped and more than 8000 chars reach the model.
+    conn = _cache_db(tmp_path)
+    sl = _slice()
+    big = "x" * 5000
+    sl["projects"][0]["repo_files"] = [
+        {"path": f"f{i}.md", "lang": "Markdown", "is_doc": 1, "content": big} for i in range(4)
+    ]
+    captured = {}
+
+    def fake_fetch(url, body, headers, timeout):
+        content = body["messages"][0]["content"]
+        if "DETERMINISTIC FIGURES" in content:
+            return _messages_reply("reduce prose")
+        if "Project Alpha" in content:
+            captured["pA"] = content
+        return _messages_reply("map prose")
+
+    out = report_agent.generate_report(
+        sl, apirouter_url="http://x", fetch=fake_fetch, conn=conn,  # no explicit budget
+    )
+    drops = {d["project_slug"] for d in out["dropped"]}
+    assert "pA" not in drops                 # scaled budget fits the ~20 KB corpus
+    assert len(captured["pA"]) > 8000        # more than the old flat budget reached the model
     conn.close()

@@ -13,6 +13,18 @@ from . import identity
 from . import resolve
 
 
+def get_config(conn, key, default=None):
+    """Generic read of the config(key TEXT PRIMARY KEY, value TEXT) table (present since 0001).
+
+    Returns the stored value for `key`, or `default` if the key is absent. This is the single
+    generic accessor - repo_meta below still reads its one hard-coded key inline for the
+    harvesters, but callers that need an arbitrary config value (e.g. report_agent's char-budget
+    knobs, ticket 49) go through here. No coercion: the value is returned as its stored TEXT.
+    """
+    row = conn.execute("SELECT value FROM config WHERE key=?", (key,)).fetchone()
+    return row[0] if row is not None else default
+
+
 def repo_meta(conn) -> dict:
     """Reference data the harvesters need to upsert a repo, loaded from seeded tables/config."""
     shared = conn.execute(

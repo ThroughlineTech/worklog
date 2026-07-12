@@ -67,6 +67,35 @@ def _repo_file_rank(path: str, is_doc) -> int:
     return 2
 
 
+def _doc_subrank(path: str) -> int:
+    """Value sub-ranking WITHIN the doc tier (_repo_file_rank == 0), lower = earlier (ticket 49).
+
+    Before this, docs ranked alphabetically inside the tier, so AGENTS.md/CLAUDE.md (and, when
+    they were still ingested, dot-dir logs) won the budget over the README and the architecture
+    docs that actually describe the project. This orders by narrative value instead:
+
+      0  README* (the front door)
+      1  architecture / design / overview docs (state-of-the-system, architecture, design, overview)
+      2  any other doc (a file under docs/, or a remaining .md/.rst/...)
+      3  AGENTS.md / CLAUDE.md - agent OPERATING instructions, demoted below README and docs/
+      4  changelog / history / releases - churn logs, last
+
+    Kept separate from _repo_file_rank so that helper's 0/1/2 contract is untouched. Case-
+    insensitive basename tests; the exact boundaries are a judgment call (see the ticket).
+    """
+    p = str(path).replace("\\", "/").lower()
+    base = p.rsplit("/", 1)[-1]
+    if base.startswith("readme"):
+        return 0
+    if base in ("agents.md", "claude.md"):
+        return 3
+    if any(k in base for k in ("changelog", "history", "releases")):
+        return 4
+    if any(k in p for k in ("state-of-the-system", "architecture", "design", "overview")):
+        return 1
+    return 2
+
+
 def _in_clause(ids) -> str:
     """A parameterized SQL IN list for `ids` - '(?,?,...)' with one placeholder per id."""
     return "(" + ",".join("?" for _ in ids) + ")"
@@ -116,18 +145,74 @@ def _project_commits(conn: sqlite3.Connection, slug: str, since, until) -> list[
     )
 
 
+def _repo_commit_counts(conn: sqlite3.Connection, repo_ids: list[str]) -> dict:
+    """{repo_id: primary-author commit count} for `repo_ids`, defaulting absent repos to 0.
+
+    Reuses v_dan_commits (credited, non-merge, non-excluded commits, carrying repo_id), so this
+    matches the same "Dan's work" definition the rest of the core uses. Used to break cross-remote
+    file conflicts toward the remote where Dan actually did the work (see _project_repo_files).
+    """
+    counts = {rid: 0 for rid in repo_ids}
+    for r in _rows(
+        conn,
+        "SELECT repo_id, COUNT(*) AS n FROM v_dan_commits "
+        "WHERE repo_id IN " + _in_clause(repo_ids) + " GROUP BY repo_id",
+        tuple(repo_ids),
+    ):
+        counts[r["repo_id"]] = r["n"]
+    return counts
+
+
 def _project_repo_files(conn: sqlite3.Connection, repo_ids: list[str]) -> list[dict]:
-    """repo_files for the project's non-excluded repos, ranked docs -> manifests -> source."""
+    """repo_files for the project's non-excluded repos, deduped across remotes then ranked.
+
+    A project can map to two remotes of the SAME repo (e.g. tradetrack2 = collaborator-gh +
+    danrichardson clones), so the same path is stored under two repo_ids and would otherwise
+    appear twice, competing for the same map budget. Dedupe by path BEFORE ranking (ticket 49):
+    for each path keep the row from the repo with the MOST primary-author commits, tie-broken by
+    the lower repo_id. This is a single argmax over a total order, so it is order-independent
+    (the result never depends on DB row order); identical content collapses to one row either way,
+    since a same-content duplicate carries the same bytes as whichever row wins the argmax.
+    The returned rows keep the pre-dedupe shape (path/lang/is_doc/content) that build_slice stores
+    and report_agent reads.
+    Ranking: docs -> manifests -> source, and WITHIN docs by _doc_subrank (README -> arch/design
+    -> other docs -> AGENTS/CLAUDE -> changelog), path as the final tie-break.
+    """
     if not repo_ids:
         return []
     rows = _rows(
         conn,
-        "SELECT path, lang, is_doc, content FROM repo_files "
+        "SELECT repo_id, path, lang, is_doc, content FROM repo_files "
         "WHERE repo_id IN " + _in_clause(repo_ids),
         tuple(repo_ids),
     )
-    rows.sort(key=lambda r: (_repo_file_rank(r["path"], r["is_doc"]), r["path"] or ""))
-    return rows
+    counts = _repo_commit_counts(conn, repo_ids)
+    # Single argmax over a total order (most primary-author commits, tie-break lower repo_id).
+    # Order-independent: the winner is fixed by (count, repo_id), not by DB row order. A same-blob
+    # duplicate carries identical bytes, so collapsing it to the argmax row leaves the output bytes
+    # unchanged; a conflicting blob resolves to the highest-count repo regardless of insert order.
+    best: dict[str, dict] = {}
+    for r in rows:
+        path = r["path"]
+        prev = best.get(path)
+        if prev is None:
+            best[path] = r
+            continue
+        pn = counts.get(prev["repo_id"], 0)
+        rn = counts.get(r["repo_id"], 0)
+        if rn > pn or (rn == pn and str(r["repo_id"]) < str(prev["repo_id"])):
+            best[path] = r
+
+    deduped = [
+        {"path": r["path"], "lang": r["lang"], "is_doc": r["is_doc"], "content": r["content"]}
+        for r in best.values()
+    ]
+    deduped.sort(key=lambda r: (
+        _repo_file_rank(r["path"], r["is_doc"]),
+        _doc_subrank(r["path"]) if r["is_doc"] else 0,
+        r["path"] or "",
+    ))
+    return deduped
 
 
 def _project_tickets(conn: sqlite3.Connection, slug: str) -> list[dict]:

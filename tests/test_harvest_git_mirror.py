@@ -471,6 +471,31 @@ def test_classify_file_include_exclude_size_cap():
     assert gm.classify_file("src/generated.py", gm.SIZE_CAP + 1)[0] is False
 
 
+def test_classify_file_excludes_agent_tooling_dirs():
+    # Agent-tooling dirs (ticket 49) are junk for the narrative corpus: committed session logs,
+    # transcripts, and machine config that otherwise starve the report budget (the tradetrack2
+    # .build/sessions case). Excluded whether the dir is a LEADING or a NESTED path segment, and
+    # since ticket 43 made classify_file the single choke point, this covers BOTH transports.
+    excluded = [
+        ".build/config.toml",
+        ".build/sessions/2026-07-12-run.txt",   # the tradetrack2 starvation case
+        "sub/.build/sessions/log.txt",          # nested
+        ".claude/settings.json",
+        "pkg/.claude/commands/foo.md",          # nested
+        ".vscode/settings.json",
+        "app/.vscode/launch.json",              # nested
+        ".idea/workspace.xml",
+        "svc/.idea/modules.xml",                # nested
+        ".understand-anything/notes.md",
+        "x/.understand-anything/y.md",          # nested
+    ]
+    for p in excluded:
+        assert gm.classify_file(p, 100) == (False, False, None), p
+    # .github is the deliberate exception - CI manifests carry project-shape value, still INCLUDED
+    inc, is_doc, lang = gm.classify_file(".github/workflows/ci.yml", 100)
+    assert inc is True and lang == "YAML"
+
+
 def _snap_repo(repo_builder):
     """A repo with a doc, a source file, and three files that must all be excluded."""
     repo_builder.commit("README.md", "# Title\n\nsome prose\n", *DAN,

@@ -46,6 +46,7 @@ from datetime import datetime, timezone
 
 from . import narration
 from . import secrets as secretsmod
+from . import store
 
 _log = logging.getLogger(__name__)
 
@@ -53,6 +54,19 @@ DEFAULT_REPORT_TIER = "smart"
 DEFAULT_REPORT_MAX_TOKENS = 4096
 DEFAULT_PROJECT_CHAR_BUDGET = 8000
 DEFAULT_TIMEOUT = 60.0
+
+# Per-project MAP corpus budget cost model (ticket 49). Instead of a flat per-project cap, a
+# fixed pool of characters is split across the projects in the SELECTION: total // n, clamped to
+# [floor, cap]. A single-project deep dive therefore gets the whole pool (up to ~128 KB ~= 32k
+# tokens of corpus), while a large portfolio selection settles back at the 8000-char floor
+# (today's flat number). All three bounds are config-overridable via the config table
+# (report.char_budget_total / _min / _max) with these CODE defaults, so no DB seeding is needed;
+# a bad/non-int config value falls back per key (see _config_int). Worked points: n=1 -> 131072
+# (cap); n=16 -> 8192; n>=17 -> the 8000 floor. Explicit generate_report(project_char_budget=...)
+# still overrides all of this (preserves the tests' fixed-budget assertions).
+_CHAR_BUDGET_TOTAL_DEFAULT = 131072
+_CHAR_BUDGET_MIN_DEFAULT = DEFAULT_PROJECT_CHAR_BUDGET  # 8000, the floor == today's flat budget
+_CHAR_BUDGET_MAX_DEFAULT = 131072  # single-project cap
 
 _USER_AGENT = "worklog-report/1.0"
 # Cap the assembled REDUCE payload so a portfolio-wide report (many projects, long per-project
@@ -586,6 +600,38 @@ def _build_reduce_content(slice_bundle, project_prose) -> str:
     return content[:_MAX_REDUCE_CHARS]
 
 
+# ----------------------------------------------------------------- selection-scaled budget
+
+
+def _config_int(conn, key, default: int) -> int:
+    """A config-table value read as an int, falling back to `default` for missing/blank/non-int.
+
+    Guards _scaled_project_budget against a corrupt config row OR an unavailable config table
+    (a db that predates migration 0001, same never-raises discipline as the report_cache path):
+    any DB error, a None, or a value int() can't parse degrades to the code default for that key.
+    """
+    try:
+        raw = store.get_config(conn, key, None)
+        if raw is None:
+            return default
+        return int(str(raw).strip())
+    except (ValueError, TypeError, sqlite3.Error):
+        return default
+
+
+def _scaled_project_budget(conn, n: int) -> int:
+    """Per-project MAP char budget for a selection of `n` projects (ticket 49 cost model).
+
+    total // n clamped to [floor, cap]; all three bounds come from the config table with the
+    module's _CHAR_BUDGET_*_DEFAULT code defaults (see the constants block for the cost model).
+    n<=0 is treated as 1. Never raises - _config_int absorbs bad config values.
+    """
+    total = _config_int(conn, "report.char_budget_total", _CHAR_BUDGET_TOTAL_DEFAULT)
+    floor = _config_int(conn, "report.char_budget_min", _CHAR_BUDGET_MIN_DEFAULT)
+    cap = _config_int(conn, "report.char_budget_max", _CHAR_BUDGET_MAX_DEFAULT)
+    return max(floor, min(cap, total // max(1, n)))
+
+
 # --------------------------------------------------------------------------- public API
 
 
@@ -600,7 +646,7 @@ def generate_report(
     fetch=None,
     timeout: float = DEFAULT_TIMEOUT,
     max_tokens: int = DEFAULT_REPORT_MAX_TOKENS,
-    project_char_budget: int = DEFAULT_PROJECT_CHAR_BUDGET,
+    project_char_budget: int | None = None,
     progress=None,
     conn: sqlite3.Connection | None = None,
 ) -> dict:
@@ -609,6 +655,12 @@ def generate_report(
     PURE over the slice (iterates slice_bundle["projects"] directly, no DB access) UNLESS `conn`
     is passed - see below. Returns {"markdown": str, "narrated": bool, "dropped": [
     {project_slug, dropped_commits, dropped_files, note} ... ]}.
+
+    `project_char_budget` (ticket 49): the per-project MAP corpus cap. Default None means
+    "resolve it here": an explicit int overrides everything (used by the tests); else, if a conn
+    is available, _scaled_project_budget splits a config-driven pool across the selection so a
+    single-project deep dive gets a materially larger budget (see the _CHAR_BUDGET_* constants);
+    else it falls back to DEFAULT_PROJECT_CHAR_BUDGET.
 
     `conn` (optional, ticket 45): a sqlite3 connection whose db carries the report_cache table
     (migration 0006). With conn, every map/reduce dispatch is fronted by the cache: key =
@@ -638,6 +690,17 @@ def generate_report(
     report_progress = progress or (lambda _m: None)
     dropped: list = []
     projects = slice_bundle.get("projects") or []
+
+    # Resolve the effective per-project char budget ONCE (ticket 49). An explicit
+    # project_char_budget wins verbatim (preserves the tests' fixed-budget path); otherwise, when
+    # a conn is available, scale a config-driven pool by the selection size so a single-project
+    # deep dive gets a materially larger corpus; with neither, fall back to the flat default.
+    if project_char_budget is not None:
+        effective_budget = project_char_budget
+    elif conn is not None:
+        effective_budget = _scaled_project_budget(conn, len(projects))
+    else:
+        effective_budget = DEFAULT_PROJECT_CHAR_BUDGET
 
     url = key = resolved_tier = None
     if narrate:
@@ -684,7 +747,7 @@ def generate_report(
         for i, project in enumerate(projects, 1):
             slug = project.get("project_slug")
             report_progress(f"project {i}/{total}: {slug}")
-            content, drop = _build_map_content(project, project_char_budget)
+            content, drop = _build_map_content(project, effective_budget)
             if drop:
                 dropped.append(drop)
                 _log.warning("report_agent: %s", drop["note"])

@@ -335,9 +335,15 @@ _INCLUDE_FILENAMES = {
 }
 
 # Directory segments whose entire subtree is junk (deps, build output, vcs internals).
+# Agent-tooling dirs (ticket 49 / Phase 7) are excluded too: their committed contents are
+# session logs, transcripts, and machine config with no narrative value, and they otherwise
+# starve the report budget (danrichardson/tradetrack2 committed .build/sessions/* logs that
+# ranked ahead of real docs). .github is deliberately NOT here - CI manifests under
+# .github/workflows carry real project-shape value.
 _EXCLUDE_DIRS = {
     "node_modules", "dist", "build", "out", ".next", "target", ".git",
     "vendor", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache",
+    ".build", ".understand-anything", ".claude", ".vscode", ".idea",
 }
 
 # Lockfiles: machine-generated, huge, no narrative value. Also any *.lock by suffix.
