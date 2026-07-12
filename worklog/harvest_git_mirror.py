@@ -409,15 +409,16 @@ def _resolve_head(mirror_dir) -> str | None:
         return None
 
 
-def _ls_tree(mirror_dir, ref) -> list[tuple[str, int | None, str]]:
-    """Recursive blob listing of `ref`'s tree from the BARE mirror (no working tree).
+def parse_ls_tree(output: str) -> list[tuple[str, int | None, str]]:
+    """Parse `git ls-tree -r -l -z` output into [(blob_sha, size, path)].
 
-    Uses `ls-tree -r -l -z`: -r recurses (blobs only, no tree rows), -l adds the blob size,
-    -z NUL-terminates records AND disables path quoting. Returns [(blob_sha, size, path)].
+    -z NUL-terminates records AND disables path quoting. Shared by the local mirror
+    snapshot (_ls_tree below) and the git_ssh file-fetch for local-only repos (ticket 43,
+    which runs the identically-shaped listing over SSH), so both transports classify the
+    exact same entry set. Skips gitlinks (submodules) and any non-blob rows.
     """
-    out = _run_git(["ls-tree", "-r", "-l", "-z", ref], cwd=mirror_dir)
     entries: list[tuple[str, int | None, str]] = []
-    for rec in out.split("\x00"):
+    for rec in output.split("\x00"):
         if not rec:
             continue
         meta, _, fpath = rec.partition("\t")
@@ -433,6 +434,15 @@ def _ls_tree(mirror_dir, ref) -> list[tuple[str, int | None, str]]:
             sz = None
         entries.append((blob_sha, sz, fpath))
     return entries
+
+
+def _ls_tree(mirror_dir, ref) -> list[tuple[str, int | None, str]]:
+    """Recursive blob listing of `ref`'s tree from the BARE mirror (no working tree).
+
+    Uses `ls-tree -r -l -z`: -r recurses (blobs only, no tree rows), -l adds the blob size,
+    -z NUL-terminates records AND disables path quoting (parsed by parse_ls_tree).
+    """
+    return parse_ls_tree(_run_git(["ls-tree", "-r", "-l", "-z", ref], cwd=mirror_dir))
 
 
 def _cat_blob(mirror_dir, blob_sha) -> bytes | None:
@@ -502,18 +512,26 @@ def snapshot_repo_files(conn, mirror_dir, remote_url, *, meta=None, full=False,
         except UnicodeDecodeError:  # not valid UTF-8 text -> binary, skip
             cov["binary"] += 1
             continue
-        conn.execute(
-            "INSERT INTO repo_files(repo_id, path, blob_sha, size, lang, content, "
-            "is_doc, updated_utc) VALUES (?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(repo_id, path) DO UPDATE SET "
-            "blob_sha=excluded.blob_sha, size=excluded.size, lang=excluded.lang, "
-            "content=excluded.content, is_doc=excluded.is_doc, updated_utc=excluded.updated_utc",
-            (repo_id, fpath, blob_sha, size, lang, content, 1 if is_doc else 0, run_utc),
-        )
+        # shared writer (ticket 43): identical rows whether snapshotted from the mirror
+        # here or fetched over SSH by harvest_git_ssh.fetch_repo_files
+        store.upsert_repo_file(conn, repo_id, fpath, blob_sha, size, lang, content,
+                               is_doc, run_utc)
         cov["files_stored"] += 1
 
     cov["covered"] = True
     return cov
+
+
+def count_pending_local_repos(conn) -> int:
+    """Local-only repos (repo_id LIKE 'local:%', not excluded) with commits but NO repo_files
+    rows yet - the tail the git_ssh file-fetch (ticket 43) covers whenever each repo's machine
+    is next contacted. Shared by both harvesters' coverage summaries so a repo whose machine
+    was offline this run stays visibly pending, never silently dropped."""
+    return conn.execute(
+        "SELECT COUNT(*) FROM repos r WHERE r.repo_id LIKE 'local:%' AND r.is_excluded = 0 "
+        "AND EXISTS (SELECT 1 FROM commits c WHERE c.repo_id = r.repo_id) "
+        "AND NOT EXISTS (SELECT 1 FROM repo_files f WHERE f.repo_id = r.repo_id)"
+    ).fetchone()[0]
 
 
 def _print_coverage_summary(conn, coverage) -> None:
@@ -521,7 +539,7 @@ def _print_coverage_summary(conn, coverage) -> None:
 
     Distinguishes mirror-covered vs excluded repos, and MAKES THE LOCAL-ONLY TAIL VISIBLE by
     reporting local-only repos (repo_id LIKE 'local:%') that have commits but no repo_files -
-    the SSH file-fetch follow-up (demoted out of this ticket's blocking scope).
+    those are fetched over SSH by the git_ssh harvester (ticket 43) once each machine is online.
     """
     covered = sum(1 for c in coverage if c.get("covered"))
     excluded = sum(1 for c in coverage if c.get("excluded"))
@@ -530,13 +548,10 @@ def _print_coverage_summary(conn, coverage) -> None:
     print(f"repo_files: mirror-covered {covered} repos "
           f"({files_stored} files stored, {files_unchanged} unchanged), "
           f"excluded {excluded} repos")
-    pending = conn.execute(
-        "SELECT COUNT(*) FROM repos r WHERE r.repo_id LIKE 'local:%' AND r.is_excluded = 0 "
-        "AND EXISTS (SELECT 1 FROM commits c WHERE c.repo_id = r.repo_id) "
-        "AND NOT EXISTS (SELECT 1 FROM repo_files f WHERE f.repo_id = r.repo_id)"
-    ).fetchone()[0]
+    pending = count_pending_local_repos(conn)
     if pending:
-        print(f"repo_files: SSH file-fetch pending for {pending} local-only repos (follow-up)")
+        print(f"repo_files: SSH file-fetch pending for {pending} local-only repos "
+              f"(fetched by the next git_ssh run with the machine online)")
 
 
 # --------------------------------------------------------------- GitHub discovery

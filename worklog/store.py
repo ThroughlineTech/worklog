@@ -2,7 +2,9 @@
 
 The critical invariant: the same repo (by remote, or by root when local-only) must upsert
 to the same repo_id and the same project_slug/is_excluded regardless of which harvester saw
-it, so union-by-SHA collapses clones correctly.
+it, so union-by-SHA collapses clones correctly. Ticket 43 extends the same invariant to
+repo_files: upsert_repo_file is the single writer both the mirror snapshot and the SSH
+file-fetch go through, so a file row is identical regardless of transport.
 """
 
 from __future__ import annotations
@@ -62,3 +64,22 @@ def upsert_repo(conn, remote_url, root_commit=None, rel_path=None, github_full_n
          primary_language, is_fork, excluded),
     )
     return repo_id
+
+
+def upsert_repo_file(conn, repo_id, path, blob_sha, size, lang, content, is_doc,
+                     updated_utc) -> None:
+    """Insert/refresh one repo_files row keyed on (repo_id, path).
+
+    The SINGLE writer for repo_files (ticket 43): the mirror snapshot
+    (harvest_git_mirror.snapshot_repo_files) and the SSH file-fetch for local-only repos
+    (harvest_git_ssh.fetch_repo_files) both go through here, so a file harvested over
+    either transport produces an IDENTICAL row - same columns, same ON CONFLICT refresh.
+    """
+    conn.execute(
+        "INSERT INTO repo_files(repo_id, path, blob_sha, size, lang, content, "
+        "is_doc, updated_utc) VALUES (?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(repo_id, path) DO UPDATE SET "
+        "blob_sha=excluded.blob_sha, size=excluded.size, lang=excluded.lang, "
+        "content=excluded.content, is_doc=excluded.is_doc, updated_utc=excluded.updated_utc",
+        (repo_id, path, blob_sha, size, lang, content, 1 if is_doc else 0, updated_utc),
+    )

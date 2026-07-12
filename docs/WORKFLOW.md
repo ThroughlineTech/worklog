@@ -561,8 +561,7 @@ report time is DB reads + one agent dispatch with no live SSH/GitHub/Plane calls
 - [x] 6.2 Harvest commit message bodies (`git_mirror` `%b`) into `commits.body`; `--full` backfills existing rows (ticket 32).
 - [x] 6.3 Harvest the repo file corpus (docs + manifests + source) into `repo_files` from the hub bare mirrors -
       mirror-first, incremental by blob_sha, junk/oversize excluded, with a per-run coverage summary (ticket 33).
-      The `git_ssh` file-fetch for the ~20 local-only repos was demoted to follow-up ticket 43 (coverage summary
-      keeps that tail visible).
+      Follow-up ticket 43 landed the `git_ssh` file-fetch for the local-only repos (ssh-covered counted in the coverage summary; an offline machine's repos stay visibly pending).
 - [x] 6.4 Harvest Plane ticket descriptions + comments into `plane_tickets.description` / `plane_comments` (ticket 34).
 - [x] 6.5 Harvest GitHub PR/issue bodies + tags/releases into `github_prs`/`github_issues`.body + `github_tags` (ticket 35).
 - [x] 6.6 Grouping registry + project metadata: `worklog.toml` `[groups]` (reproducing the reference Themes A-F) +

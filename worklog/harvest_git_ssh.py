@@ -2,26 +2,33 @@
 
 For each dev machine the hub runs `ssh <target> '<bash> -s -- <src_root> <since>' < scan.sh`,
 parses the control-char stream scan.sh emits, and:
-  - upserts commits NOT already in the mirrors (unpushed / local-only) by SHA, and
-  - records commit_machines(sha, machine) provenance for EVERY sha seen on that machine.
+  - upserts commits NOT already in the mirrors (unpushed / local-only) by SHA,
+  - records commit_machines(sha, machine) provenance for EVERY sha seen on that machine, and
+  - fetches the text-file corpus of LOCAL-ONLY repos (repo_id local:<root>, no hub bare
+    mirror) into repo_files (ticket 43), reusing harvest_git_mirror.classify_file for
+    include/exclude/size-cap parity and store.upsert_repo_file for identical rows;
+    incremental by blob_sha so unchanged files are never re-fetched or rewritten.
 
 Every SSH call uses `-i KEY -o BatchMode=yes -o ConnectTimeout=15` so an offline machine
 fails fast and is skipped (caught next run), never hanging the harvest. On a successful
 contact machines.online_last_utc / last_harvest_utc are stamped.
 
-The transport (default_ssh_runner) is injectable so the parse/upsert/provenance logic is
-tested without a network; the real multi-machine run is hub work.
+The transport (default_ssh_runner) is injectable so the parse/upsert/provenance logic AND
+the file-fetch are tested without a network; the real multi-machine run is hub work.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 from . import config as configmod
 from . import db as dbmod
+from . import harvest_git_mirror
 from . import seed as seedmod
 from . import store
 from . import timeutil
@@ -89,16 +96,138 @@ def default_ssh_runner(target, key, remote_cmd, stdin_data,
         return 127, "", str(e)
 
 
-def _remote_cmd(machine, src_root, since) -> str:
-    """Build the remote command string: '<bash> -s -- <src_root> <since>'.
+def _remote_cmd(machine, *args) -> str:
+    """Build the remote command string: '<bash> -s -- "<arg>" ...' (script rides on stdin).
 
     Uses the machine's remote_bash (dev-windows needs the full Git-Bash path because its default
-    SSH shell is cmd.exe); quotes it when it contains spaces.
+    SSH shell is cmd.exe); quotes it when it contains spaces. Used for the scan.sh pass
+    (args = src_root, since) and the ticket-43 file-fetch scripts (args = repo path).
     """
     bash = machine.get("remote_bash") or "bash"
     if " " in bash:
         bash = f'"{bash}"'
-    return f'{bash} -s -- "{src_root}" "{since}"'
+    quoted = " ".join(f'"{a}"' for a in args)
+    return f"{bash} -s -- {quoted}"
+
+
+# ----------------------------------------------------- local-only file-fetch (ticket 43)
+#
+# Repos WITH a remote are covered by the hub bare mirrors (6.3 snapshot_repo_files); repos
+# that key to local:<root> have no mirror, so their text files are fetched here, over the
+# SAME injectable runner (and therefore the same BatchMode + ConnectTimeout contract).
+# Two round trips per repo: `ls-tree -r -l -z HEAD` (the exact listing shape the mirror
+# path parses), then ONE `cat-file --batch` fed only the CHANGED blob shas. The batch
+# output is length-delimited binary, so the remote pipes it through base64 to survive the
+# runner's text-mode decode byte-for-byte.
+
+# Remote script for the tree listing; $1 = the repo's absolute path on the dev machine.
+_LS_TREE_SCRIPT = 'git -C "$1" ls-tree -r -l -z HEAD\n'
+
+
+def _cat_batch_script(blob_shas) -> str:
+    """The stdin script for the single cat-file --batch round trip; $1 = repo path.
+
+    `bash -s` consumes stdin for the script itself, so the changed blob shas ride INSIDE
+    the script as a quoted heredoc instead of on cat-file's stdin. Shas are de-duplicated
+    (two paths can share one blob) preserving order.
+    """
+    shas = "\n".join(dict.fromkeys(blob_shas))
+    # pipefail: without it a git that dies mid-stream still exits 0 through base64 and a
+    # TRUNCATED blob would be stored under its full blob_sha (the incremental check would
+    # then never repair it). Belt: rc!=0 aborts; braces: the per-blob size guard below.
+    return ("set -o pipefail\n"
+            "git -C \"$1\" cat-file --batch <<'WORKLOG_SHAS' | base64\n"
+            f"{shas}\nWORKLOG_SHAS\n")
+
+
+def parse_cat_file_batch(data: bytes) -> dict[str, bytes]:
+    """Parse `git cat-file --batch` output bytes into {blob_sha: raw_content_bytes}.
+
+    Each record is '<sha> blob <size>\\n' followed by exactly <size> content bytes and a
+    terminating LF; a bad sha emits '<sha> missing\\n' with no content. Content is length-
+    delimited (it may contain newlines and any byte), so records are walked by byte count.
+    """
+    blobs: dict[str, bytes] = {}
+    i = 0
+    while i < len(data):
+        nl = data.find(b"\n", i)
+        if nl < 0:
+            break
+        fields = data[i:nl].decode("ascii", "replace").split()
+        i = nl + 1
+        if len(fields) == 3 and fields[1] == "blob":
+            try:
+                size = int(fields[2])
+            except ValueError:
+                break
+            blobs[fields[0]] = data[i:i + size]
+            i += size + 1  # skip the content bytes + the record-terminating LF
+        # '<sha> missing' (or any other non-blob header) carries no content payload
+    return blobs
+
+
+def fetch_repo_files(conn, machine, key, repo_id, repo_path, runner=default_ssh_runner,
+                     run_utc=None) -> dict:
+    """Fetch one local-only repo's text files over SSH into repo_files (ticket 43).
+
+    Same include/exclude/size-cap rules as the mirror snapshot (classify_file), identical
+    rows (store.upsert_repo_file), incremental by blob_sha: an unchanged (repo_id, path,
+    blob_sha) is never re-fetched or rewritten, and when NOTHING changed the cat-file round
+    trip is skipped entirely. Returns {repo_id, covered, files_stored, files_unchanged,
+    error}; never raises on a failed remote command (covered stays False -> repo stays in
+    the pending tail).
+    """
+    run_utc = run_utc or dbmod._utc_now()
+    stats = {"repo_id": repo_id, "covered": False, "files_stored": 0,
+             "files_unchanged": 0, "error": None}
+
+    rc, out, err = runner(machine["ssh_target"], key, _remote_cmd(machine, repo_path),
+                          _LS_TREE_SCRIPT)
+    if rc != 0:
+        stats["error"] = (err or "").strip()[:200] or f"ls-tree rc={rc}"
+        return stats
+
+    prev = dict(conn.execute(
+        "SELECT path, blob_sha FROM repo_files WHERE repo_id=?", (repo_id,)))
+    wanted = []  # (blob_sha, size, path, is_doc, lang) for files whose blob changed
+    for blob_sha, size, fpath in harvest_git_mirror.parse_ls_tree(out):
+        include, is_doc, lang = harvest_git_mirror.classify_file(fpath, size)
+        if not include:
+            continue
+        if prev.get(fpath) == blob_sha:
+            stats["files_unchanged"] += 1
+            continue
+        wanted.append((blob_sha, size, fpath, is_doc, lang))
+    if not wanted:
+        stats["covered"] = True
+        return stats
+
+    rc, out, err = runner(machine["ssh_target"], key, _remote_cmd(machine, repo_path),
+                          _cat_batch_script([w[0] for w in wanted]))
+    if rc != 0:
+        stats["error"] = (err or "").strip()[:200] or f"cat-file rc={rc}"
+        return stats
+    try:
+        blobs = parse_cat_file_batch(base64.b64decode(out))
+    except ValueError as e:  # binascii.Error is a ValueError
+        stats["error"] = f"base64 decode failed: {e}"[:200]
+        return stats
+
+    for blob_sha, size, fpath, is_doc, lang in wanted:
+        raw = blobs.get(blob_sha)
+        if raw is None or b"\x00" in raw:  # missing or contains NUL -> binary, skip
+            continue
+        if len(raw) != size:  # truncated transfer; skip so the next run retries this blob
+            continue
+        try:
+            content = raw.decode("utf-8")
+        except UnicodeDecodeError:  # not valid UTF-8 text -> binary, skip
+            continue
+        store.upsert_repo_file(conn, repo_id, fpath, blob_sha, size, lang, content,
+                               is_doc, run_utc)
+        stats["files_stored"] += 1
+    stats["covered"] = True
+    return stats
 
 
 # ---------------------------------------------------------------------- harvest
@@ -121,9 +250,11 @@ def harvest_machine(conn, machine, key, since=DEFAULT_SINCE, until=None, tz_name
                           scan_text)
     if rc != 0:
         return {"machine": name, "contacted": False, "added": 0, "seen": 0,
+                "file_repos": 0, "files_stored": 0, "files_unchanged": 0,
                 "error": (err or "").strip()[:200]}
 
     added = seen = 0
+    local_repos: dict[str, str] = {}  # relpath -> local:<root> repo_id (ticket 43 targets)
     for r in parse_scan(out):
         utc, local, date_local = timeutil.normalize(r["authored_iso"], tz_name)
         if since and date_local < since:
@@ -132,6 +263,8 @@ def harvest_machine(conn, machine, key, since=DEFAULT_SINCE, until=None, tz_name
             continue
         repo_id = store.upsert_repo(conn, r["remote"] or None, root_commit=r["root"] or None,
                                     rel_path=r["relpath"] or None, meta=meta)
+        if repo_id.startswith("local:"):
+            local_repos[r["relpath"]] = repo_id
         cur = conn.execute(
             "INSERT OR IGNORE INTO commits(sha, repo_id, author_email, author_name, "
             "authored_utc, authored_local, authored_date_local, committed_utc, subject, "
@@ -145,10 +278,37 @@ def harvest_machine(conn, machine, key, since=DEFAULT_SINCE, until=None, tz_name
                      (r["sha"], name))
         seen += 1
 
+    # ticket 43: fetch the local-only repos' text files while this machine's paths are in
+    # hand (nothing else persists a repo's filesystem path per machine). Excluded repos are
+    # never snapshotted (parity with snapshot_repo_files); per-repo isolation so one bad
+    # repo cannot kill the machine's harvest (or roll back its commits).
+    file_repos = files_stored = files_unchanged = 0
+    for relpath in sorted(local_repos):
+        repo_id = local_repos[relpath]
+        row = conn.execute("SELECT is_excluded FROM repos WHERE repo_id=?",
+                           (repo_id,)).fetchone()
+        if row and row[0]:
+            continue
+        repo_path = f"{src_root.rstrip('/')}/{relpath}" if relpath else src_root
+        try:
+            st = fetch_repo_files(conn, machine, key, repo_id, repo_path,
+                                  runner=runner, run_utc=now_utc)
+        except Exception as e:  # noqa: BLE001 - per-repo isolation
+            st = {"covered": False, "error": f"{type(e).__name__}: {e}"[:200]}
+        if st.get("covered"):
+            file_repos += 1
+            files_stored += st.get("files_stored", 0)
+            files_unchanged += st.get("files_unchanged", 0)
+        else:  # repo stays in the pending tail (count_pending_local_repos) for the next run
+            print(f"git_ssh: SKIP file-fetch {relpath or '.'} on {name}: {st.get('error')}",
+                  file=sys.stderr)
+
     conn.execute(
         "UPDATE machines SET online_last_utc=?, last_harvest_utc=? WHERE name=?",
         (now_utc, now_utc, name))
-    return {"machine": name, "contacted": True, "added": added, "seen": seen, "error": None}
+    return {"machine": name, "contacted": True, "added": added, "seen": seen,
+            "file_repos": file_repos, "files_stored": files_stored,
+            "files_unchanged": files_unchanged, "error": None}
 
 
 def harvest(conn, cfg, key, since=DEFAULT_SINCE, until=None, runner=default_ssh_runner,
@@ -177,6 +337,26 @@ def harvest(conn, cfg, key, since=DEFAULT_SINCE, until=None, runner=default_ssh_
 
 # ------------------------------------------------------------------------- CLI
 
+def _print_ssh_coverage(conn, results) -> None:
+    """The git_ssh side of the repo_files coverage summary (ticket 43).
+
+    Same style as harvest_git_mirror._print_coverage_summary: one ssh-covered line
+    (repos whose files were fetched/verified this run + offline machines skipped), plus
+    the SHARED pending count - a local-only repo whose machine was offline or whose fetch
+    failed stays visibly pending for the next run, never silently dropped.
+    """
+    covered = sum(r.get("file_repos", 0) for r in results)
+    stored = sum(r.get("files_stored", 0) for r in results)
+    unchanged = sum(r.get("files_unchanged", 0) for r in results)
+    offline = sum(1 for r in results if not r.get("contacted"))
+    print(f"repo_files: ssh-covered {covered} repos ({stored} files stored, "
+          f"{unchanged} unchanged), skipped {offline} offline machines")
+    pending = harvest_git_mirror.count_pending_local_repos(conn)
+    if pending:
+        print(f"repo_files: SSH file-fetch pending for {pending} local-only repos "
+              f"(machine offline or fetch failed; retried next run)")
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="git_ssh harvester (Section 3.2)")
     ap.add_argument("db_path", nargs="?", default="worklog.db")
@@ -195,6 +375,7 @@ def main(argv=None) -> int:
     for r in results:
         status = "ok" if r["contacted"] else f"SKIP ({r['error']})"
         print(f"{r['machine']:12} {status:32} +{r['added']} new / {r['seen']} seen")
+    _print_ssh_coverage(conn, results)
     conn.close()
     return 0
 
