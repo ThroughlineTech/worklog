@@ -628,3 +628,93 @@ def test_resolve_projects_two_axes_raises(tmp_path):
         assert False, "expected ValueError"
     except ValueError:
         pass
+
+
+# ------------------------------------------------------------ churn_by_area() (ticket 51)
+
+def _fixture_churn(tmp_path):
+    """commit_files over pA/pB (+ an excluded repo + a merge) for churn_by_area dir/lang tests.
+
+    v_dan_commits carries a1/a2 (pA) and b1 (pB) only: x1's repo is excluded and m1 is a merge,
+    so their commit_files rows must never surface. a2 is 2026-03-10 (outside a Feb window).
+    """
+    conn = dbmod.connect(tmp_path / "churn.db")
+    dbmod.apply_migrations(conn)
+    conn.executescript(
+        """
+        INSERT INTO authors(email, canonical_name, is_primary) VALUES ('dan@freepdx.com','Dan',1);
+        INSERT INTO repos(repo_id, project_slug, is_excluded) VALUES
+          ('r_a','pA',0), ('r_b','pB',0), ('r_x','pX',1);
+        """
+    )
+    _insert_commit(conn, "a1", "r_a", "dan@freepdx.com", "2026-02-10")
+    _insert_commit(conn, "a2", "r_a", "dan@freepdx.com", "2026-03-10")
+    _insert_commit(conn, "b1", "r_b", "dan@freepdx.com", "2026-02-15")
+    _insert_commit(conn, "x1", "r_x", "dan@freepdx.com", "2026-02-12")            # excluded repo
+    _insert_commit(conn, "m1", "r_a", "dan@freepdx.com", "2026-02-11", is_merge=1)  # merge
+    conn.executemany(
+        "INSERT INTO commit_files(sha, path, insertions, deletions, lang) VALUES (?,?,?,?,?)",
+        [
+            ("a1", "src/app.py", 10, 2, "Python"),
+            ("a1", "src/util.py", 5, 0, "Python"),
+            ("a1", "README.md", 3, 1, "Markdown"),
+            ("a1", "scripts/build", 6, 0, None),          # ext-less -> lang NULL -> "(unknown)"
+            ("a2", "docs/design.md", 8, 0, "Markdown"),   # 2026-03-10, out of a Feb window
+            ("b1", "web/index.js", 4, 4, "JavaScript"),   # pB
+            ("x1", "secret/leak.py", 99, 99, "Python"),   # excluded repo -> must never appear
+            ("m1", "merge/thing.py", 7, 7, "Python"),     # merge commit -> must never appear
+        ],
+    )
+    conn.commit()
+    return conn
+
+
+def test_churn_by_area_by_dir(tmp_path):
+    conn = _fixture_churn(tmp_path)
+    rows = query.churn_by_area(conn, by="dir")
+    by_area = {r["area"]: r for r in rows}
+    # top-level dir buckets; excluded-repo (secret) + merge (merge) commit_files excluded.
+    assert set(by_area) == {"src", "docs", "web", "scripts", "(root)"}
+    assert (by_area["src"]["insertions"], by_area["src"]["deletions"],
+            by_area["src"]["churn"], by_area["src"]["files"]) == (15, 2, 17, 2)
+    assert by_area["(root)"]["churn"] == 4        # README.md at repo root buckets under "(root)"
+    assert by_area["scripts"]["churn"] == 6
+    assert "secret" not in by_area and "merge" not in by_area
+    # sorted by churn DESC then area ASC: src(17) > docs(8)==web(8) [area asc] > scripts(6) > (root)(4)
+    assert [r["area"] for r in rows] == ["src", "docs", "web", "scripts", "(root)"]
+
+
+def test_churn_by_area_by_lang(tmp_path):
+    conn = _fixture_churn(tmp_path)
+    rows = query.churn_by_area(conn, by="lang")
+    langs = {r["area"]: r for r in rows}
+    assert langs["Python"]["churn"] == 17 and langs["Python"]["files"] == 2  # a1's two .py only
+    assert langs["Markdown"]["churn"] == 12 and langs["Markdown"]["files"] == 2
+    assert langs["JavaScript"]["churn"] == 8
+    assert langs["(unknown)"]["churn"] == 6   # NULL lang maps to the stable "(unknown)" label
+    assert [r["area"] for r in rows] == ["Python", "Markdown", "JavaScript", "(unknown)"]
+
+
+def test_churn_by_area_honors_window(tmp_path):
+    conn = _fixture_churn(tmp_path)
+    feb = {r["area"]: r for r in
+           query.churn_by_area(conn, since="2026-02-01", until="2026-02-28", by="dir")}
+    assert "docs" not in feb            # a2 (2026-03-10) excluded by `until`
+    assert feb["src"]["churn"] == 17    # a1 (Feb) still in window
+    assert feb["web"]["churn"] == 8     # b1 (Feb) still in window
+
+
+def test_churn_by_area_honors_projects_filter(tmp_path):
+    conn = _fixture_churn(tmp_path)
+    pa = {r["area"]: r for r in query.churn_by_area(conn, projects=["pA"], by="dir")}
+    assert "web" not in pa              # web/index.js belongs to pB, filtered out
+    assert set(pa) == {"src", "docs", "scripts", "(root)"}
+
+
+def test_churn_by_area_unknown_by_raises(tmp_path):
+    conn = _fixture_churn(tmp_path)
+    try:
+        query.churn_by_area(conn, by="file")
+        assert False, "expected ValueError"
+    except ValueError:
+        pass

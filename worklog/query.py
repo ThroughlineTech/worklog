@@ -550,6 +550,75 @@ def timeline(conn: sqlite3.Connection, since: str | None = None, until: str | No
     )
 
 
+# ------------------------------------------------------------------- churn_by_area()
+
+
+def churn_by_area(
+    conn: sqlite3.Connection,
+    since: str | None = None,
+    until: str | None = None,
+    projects: list[str] | None = None,
+    by: str = "dir",
+) -> list[dict]:
+    """Per-file churn (commit_files, ticket 51) aggregated by top-level directory or by language.
+
+    Joins commit_files to v_dan_commits ON sha, so it credits ONLY Dan's non-merge,
+    non-excluded commits and inherits the date + project columns - consistent with the rest of
+    the query core. Windowed on d.authored_date_local (since/until), with an optional projects
+    filter on d.project_slug IN (...).
+
+    - by="dir":  area = the TOP-LEVEL directory of cf.path (its first path segment); a file at
+      the repo root buckets under "(root)". The directory bucket is computed in PYTHON (fetch
+      rows, bucket) - matching how timeline()/_bucket_label bucket in Python, not in SQL.
+    - by="lang": area = cf.lang; NULL/empty maps to the stable label "(unknown)".
+
+    Returns list[dict] {"area", "insertions", "deletions", "churn", "files"} (churn =
+    insertions+deletions; files = commit_files row count), sorted by churn DESC then area ASC.
+    Unknown `by` raises plain ValueError (web.py's global handler maps it to HTTP 400).
+    """
+    if by not in ("dir", "lang"):
+        raise ValueError(f"unsupported area unit: {by!r} (expected 'dir' or 'lang')")
+
+    clauses: list[str] = []
+    params: list = []
+    if since:
+        clauses.append("d.authored_date_local >= ?")
+        params.append(since)
+    if until:
+        clauses.append("d.authored_date_local <= ?")
+        params.append(until)
+    if projects:
+        clauses.append("d.project_slug IN (" + ",".join("?" for _ in projects) + ")")
+        params.extend(projects)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+
+    rows = _rows(
+        conn,
+        "SELECT cf.path, cf.lang, cf.insertions, cf.deletions "
+        "FROM commit_files cf JOIN v_dan_commits d ON d.sha = cf.sha" + where,
+        tuple(params),
+    )
+
+    agg: dict[str, dict] = {}
+    for r in rows:
+        if by == "lang":
+            area = r["lang"] if r["lang"] else "(unknown)"
+        else:
+            path = (r["path"] or "").replace("\\", "/")
+            area = path.split("/", 1)[0] if "/" in path else "(root)"
+        a = agg.setdefault(
+            area, {"area": area, "insertions": 0, "deletions": 0, "churn": 0, "files": 0}
+        )
+        ins = r["insertions"] or 0
+        dele = r["deletions"] or 0
+        a["insertions"] += ins
+        a["deletions"] += dele
+        a["churn"] += ins + dele
+        a["files"] += 1
+
+    return sorted(agg.values(), key=lambda a: (-a["churn"], a["area"]))
+
+
 # --------------------------------------------------------------------------- 6. search()
 
 

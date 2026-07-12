@@ -162,20 +162,32 @@ def parse_log(output: str) -> list[dict]:
         # everything before the numstat block is the body; strip git's trailing blank separator
         body = "\n".join([body_first, *rest[:cut]]).rstrip("\n")
         ins = dele = files = 0
+        # Per-file numstat (ticket 51): the aggregate ins/dele/files below stay EXACTLY as before
+        # (the oracle + churn views depend on them); file_stats ADDITIONALLY keeps the per-file
+        # path + lines we already parse here and used to discard. parts[2] is the path; a rename
+        # numstat line ("old => new") is stored AS-IS in path (an accepted edge - churn-by-dir
+        # buckets it under whatever leading segment that string has). A binary file (- / -)
+        # contributes 0/0 lines but STILL gets a row (it is a changed file).
+        file_stats: list[dict] = []
         for ln in rest[cut:]:
             parts = ln.split("\t")
             if len(parts) < 3:
                 continue
             a, d = parts[0], parts[1]
-            ins += 0 if a == "-" else int(a or 0)
-            dele += 0 if d == "-" else int(d or 0)
+            f_ins = 0 if a == "-" else int(a or 0)
+            f_del = 0 if d == "-" else int(d or 0)
+            ins += f_ins
+            dele += f_del
             files += 1
+            file_stats.append({"path": parts[2], "insertions": f_ins, "deletions": f_del})
         commits.append({
             "sha": sha, "authored_iso": aI, "committed_iso": cI,
             "author_email": ae, "author_name": an,
             "is_merge": 1 if len(parents.split()) > 1 else 0,
             "subject": subject, "body": body,
             "insertions": ins, "deletions": dele, "files_changed": files,
+            # merges (the merges pass carries no --numstat) naturally yield an empty file_stats.
+            "file_stats": file_stats,
         })
     return commits
 
@@ -259,6 +271,21 @@ def harvest_mirror(conn, mirror_dir, remote_url, since=DEFAULT_SINCE, until=None
         # and all other fields are unchanged, and `added` (INSERT rowcounts only) is unaffected.
         if full and cur.rowcount == 0:
             conn.execute("UPDATE commits SET body=? WHERE sha=?", (r["body"], r["sha"]))
+        # Per-file churn (ticket 51): populate commit_files from the numstat parse_log captured,
+        # gated to MATCH the body-backfill discipline above - write for a newly-inserted commit
+        # (rowcount==1), and for an already-stored commit ONLY under --full (backfill history);
+        # skip an incremental re-see of an existing commit. INSERT OR IGNORE is idempotent via the
+        # 0008 unique index on (sha, path) - a commit's per-file numstat is immutable, so ignoring
+        # a re-insert is correct. Merges (no --numstat) carry empty file_stats -> no rows written.
+        # Stays inside this repo's `with conn:` transaction (main()), the existing isolation
+        # boundary, so a write failure rolls back only this repo - nothing broader.
+        if cur.rowcount == 1 or (full and cur.rowcount == 0):
+            for fs in r.get("file_stats", ()):
+                conn.execute(
+                    "INSERT OR IGNORE INTO commit_files(sha, path, insertions, deletions, lang) "
+                    "VALUES (?,?,?,?,?)",
+                    (r["sha"], fs["path"], fs["insertions"], fs["deletions"],
+                     _lang_for_path(fs["path"])))
         if machine:
             conn.execute(
                 "INSERT OR IGNORE INTO commit_machines(sha, machine) VALUES (?,?)",
@@ -363,6 +390,20 @@ _BINARY_EXTS = {
 }
 
 
+def _lang_for_path(path) -> str | None:
+    """Language label for a path's extension via _LANG_BY_EXT, or None if the ext is unknown.
+
+    The SAME basename/extension logic classify_file uses (lowercase, split on '/', take the
+    basename; dot = base.rfind('.'), ext = base[dot:] if dot > 0 else ""), factored out so
+    commit_files.lang (ticket 51) is derived consistently with the repo_files corpus
+    classification. classify_file calls this too, so the two can never drift.
+    """
+    base = path.replace("\\", "/").lower().split("/")[-1]
+    dot = base.rfind(".")
+    ext = base[dot:] if dot > 0 else ""  # dot>0 so leading-dot dotfiles have no "extension"
+    return _LANG_BY_EXT.get(ext)
+
+
 def classify_file(path, size):
     """Pure, unit-testable classifier. Returns (include: bool, is_doc: bool, lang: str|None).
 
@@ -391,7 +432,7 @@ def classify_file(path, size):
     if ext in _BINARY_EXTS:
         return (False, False, None)
 
-    lang = _LANG_BY_EXT.get(ext)
+    lang = _lang_for_path(path)  # same _LANG_BY_EXT lookup, shared with commit_files (ticket 51)
     in_docs_dir = "docs" in segs[:-1]
     is_readme = base.startswith("readme")
     is_doc = bool(ext in _DOC_EXTS or in_docs_dir or is_readme)
@@ -558,6 +599,12 @@ def _print_coverage_summary(conn, coverage) -> None:
     if pending:
         print(f"repo_files: SSH file-fetch pending for {pending} local-only repos "
               f"(fetched by the next git_ssh run with the machine online)")
+    # commit_files per-file churn coverage (ticket 51). Local-only repos are AGGREGATE-ONLY:
+    # scan.sh harvests them over SSH as subject-only rows with NO numstat, so their commits keep
+    # aggregate insertions/deletions/files_changed but get no per-file commit_files rows.
+    commit_file_rows = conn.execute("SELECT COUNT(*) FROM commit_files").fetchone()[0]
+    print(f"commit_files: {commit_file_rows} per-file churn rows from mirror commits "
+          f"(local-only SSH-scanned repos stay aggregate-only - no numstat, no per-file rows)")
 
 
 # --------------------------------------------------------------- GitHub discovery

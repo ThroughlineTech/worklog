@@ -201,6 +201,72 @@ def test_full_backfills_body_for_already_stored_commits(tmp_path, repo_builder):
     assert conn.execute("SELECT COUNT(*) FROM commits").fetchone()[0] == 1
 
 
+# ------------------------------------------------------------ per-file churn (ticket 51)
+
+def test_parse_log_captures_per_file_stats():
+    # A multi-file commit (text + binary) then a merge (the merges pass carries no --numstat).
+    out = (
+        f"{gm.RS}sha1{gm.FS}2026-02-01T00:00:00-08:00{gm.FS}2026-02-01T00:00:00-08:00"
+        f"{gm.FS}dan@freepdx.com{gm.FS}Dan{gm.FS}p0{gm.FS}subject one\n"
+        "3\t1\tsrc/app.py\n-\t-\timage.png\n"
+        f"{gm.RS}sha2{gm.FS}2026-02-02T00:00:00-08:00{gm.FS}2026-02-02T00:00:00-08:00"
+        f"{gm.FS}dan@freepdx.com{gm.FS}Dan{gm.FS}p1 p2{gm.FS}a merge\n"
+    )
+    recs = gm.parse_log(out)
+    # per-file path + lines captured; a binary file (- / -) is 0/0 but STILL a row
+    assert recs[0]["file_stats"] == [
+        {"path": "src/app.py", "insertions": 3, "deletions": 1},
+        {"path": "image.png", "insertions": 0, "deletions": 0},
+    ]
+    # the aggregates are UNCHANGED by the new capture (3 ins, 1 del, 2 files)
+    assert (recs[0]["insertions"], recs[0]["deletions"], recs[0]["files_changed"]) == (3, 1, 2)
+    # a merge (no numstat block) yields an empty file_stats
+    assert recs[1]["file_stats"] == []
+
+
+def test_harvest_populates_commit_files_idempotent_and_full_backfill(tmp_path, repo_builder):
+    conn = _db(tmp_path)
+    sha1 = repo_builder.commit("src/app.py", "one\ntwo\nthree\n", *DAN,
+                               "2026-02-10T12:00:00-08:00", "feat one")
+    sha2 = repo_builder.commit("docs/readme.md", "# hi\nline\n", *DAN,
+                               "2026-03-15T12:00:00-08:00", "feat two")
+    mirror = repo_builder.mirror(tmp_path / "m.git")
+    remote = "https://github.com/danrichardson/foo.git"
+    with conn:
+        gm.harvest_mirror(conn, mirror, remote, since="2026-01-01")
+
+    # commit_files rows exist with correct path/ins/del and lang from _LANG_BY_EXT
+    rows = {(r[0], r[1]): (r[2], r[3], r[4]) for r in conn.execute(
+        "SELECT sha, path, insertions, deletions, lang FROM commit_files")}
+    assert rows[(sha1, "src/app.py")] == (3, 0, "Python")      # .py -> Python
+    assert rows[(sha2, "docs/readme.md")] == (2, 0, "Markdown")  # .md -> Markdown
+    n_before = conn.execute("SELECT COUNT(*) FROM commit_files").fetchone()[0]
+    assert n_before == 2
+
+    # a second incremental harvest does NOT duplicate rows (idempotent via the unique index)
+    with conn:
+        gm.harvest_mirror(conn, mirror, remote, since="2026-01-01", full=False)
+    assert conn.execute("SELECT COUNT(*) FROM commit_files").fetchone()[0] == n_before
+
+    # simulate a commit stored BEFORE the feature: drop sha2's per-file rows. sha2 is inside the
+    # incremental --since window (highwater - slack), so it IS re-seen on the next run.
+    with conn:
+        conn.execute("DELETE FROM commit_files WHERE sha=?", (sha2,))
+
+    # an incremental (non-full) re-run re-sees sha2 (rowcount==0) but does NOT backfill it
+    with conn:
+        gm.harvest_mirror(conn, mirror, remote, since="2026-01-01", full=False)
+    assert conn.execute(
+        "SELECT COUNT(*) FROM commit_files WHERE sha=?", (sha2,)).fetchone()[0] == 0
+
+    # --full backfills the missing per-file rows for the already-stored commit
+    with conn:
+        gm.harvest_mirror(conn, mirror, remote, since="2026-01-01", full=True)
+    back = {r[0]: (r[1], r[2], r[3]) for r in conn.execute(
+        "SELECT path, insertions, deletions, lang FROM commit_files WHERE sha=?", (sha2,))}
+    assert back["docs/readme.md"] == (2, 0, "Markdown")
+
+
 def _repo(full_name, **extra):
     owner = full_name.split("/", 1)[0]
     return {

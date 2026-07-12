@@ -614,7 +614,17 @@ reflects what a project IS and how it changed over time.
       hand-written tickets that use `## Acceptance criteria` + `- [ ]` are kept). A ticket's identifier +
       state + title survive as a one-liner even when its body is filtered. The tail-drop mechanism now
       counts per kind (`dropped_files/commits/tickets/prs/releases`) and the note names every dropped kind.
-- [ ] 7.3 Per-file churn: populate `commit_files` from the numstat `parse_log` currently discards (ticket 51).
+- [x] 7.3 Per-file churn: populate `commit_files` from the numstat `parse_log` already parses (ticket 51):
+      `parse_log` now attaches a `file_stats` list (per-file path + ins/del; binary files as 0/0 rows, merges
+      empty) to each commit dict WITHOUT touching the aggregate `insertions`/`deletions`/`files_changed` the
+      oracle + churn views depend on. `harvest_mirror` upserts those into `commit_files` (`INSERT OR IGNORE`,
+      idempotent via migration 0008's UNIQUE index on `(sha, path)`), gated to the SAME discipline as the body
+      backfill - newly-inserted commits always, already-stored commits only under `--full`. `lang` comes from
+      the shared `_lang_for_path` (`_LANG_BY_EXT`, the same map classify_file uses, so commit_files.lang matches
+      the repo_files corpus). `query.churn_by_area(since, until, projects, by="dir"|"lang")` aggregates that
+      per-file churn over `v_dan_commits` (Dan-credited, windowed, project-filterable; dir bucket computed in
+      Python). Local-only (SSH scan.sh) repos stay AGGREGATE-ONLY - subject-only rows, no numstat, no per-file
+      rows - and the harvest coverage summary says so.
 - [ ] 7.4 Baseline `project_profiles`: a per-project shape/tech/status snapshot the deep dives anchor to (ticket 52).
 - [ ] 7.5 `repo_file_versions` index + a doc-evolution slice (diffs derived on demand from the bare mirrors) (ticket 53).
 
