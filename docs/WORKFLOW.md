@@ -579,15 +579,15 @@ report time is DB reads + one agent dispatch with no live SSH/GitHub/Plane calls
       behind AuthMiddleware (ticket 40).
 - [x] 6.11 Report SPA page: date-range + group/family/project/ad-hoc pickers + narrative toggle; charts (dataviz,
       theme-aware) + markdown render + `.md` export; `GET /api/groups`, `GET /api/projects` (ticket 41).
-- [ ] 6.12 Live gate + docs. DOCS DONE (this Phase 6 block + the Section 7 report surface, ticket 42). LIVE GATE
-      RUN 2026-07-10 on `hub` against a COPY of the live db (evidence on ticket 42): corpus populated
-      (repo_files mirror-covered 62 repos / 17342 files; the 12-local-only-repo SSH tail is follow-up 43);
-      hours reconcile (Feb 126 / Mar 263.5 / Apr 252 / May 195.5 / Jun 144 = 981.0 vs oracle ~982; 119 active
-      days vs 118); prose spot-checked usable as marketing source. Commit union 6101 vs oracle 6941 is the
-      previously-accepted Phase 1 provenance drift (hours/active-days, the load-bearing metrics, reconcile).
-      Phase 6 code DEPLOYED to the hub 2026-07-10 11:47 PDT via `hub/deploy.sh` (docs/DEPLOY-APP.md); the deploy
-      surfaced the Cloudflare edge-cache incident fixed in ticket 46. REMAINING to check this box: deploy the
-      ticket-46 fix + one-time Cloudflare purge, confirm the Report page renders live, then close 42 + epic 30.
+- [x] 6.12 Live gate + docs (ticket 42, closed 2026-07-12). DOCS: this Phase 6 block + the Section 7 report
+      surface. LIVE GATE RUN 2026-07-10 on `hub` against a COPY of the live db (evidence on ticket 42):
+      corpus populated (repo_files mirror-covered 62 repos / 17342 files; the 12-local-only-repo SSH tail is
+      follow-up 43); hours reconcile (Feb 126 / Mar 263.5 / Apr 252 / May 195.5 / Jun 144 = 981.0 vs oracle
+      ~982; 119 active days vs 118); prose spot-checked usable as marketing source. Commit union 6101 vs oracle
+      6941 is the previously-accepted Phase 1 provenance drift (hours/active-days, the load-bearing metrics,
+      reconcile). Phase 6 code DEPLOYED 2026-07-10 11:47 PDT via `hub/deploy.sh`; the ticket-46 no-store fix
+      DEPLOYED + VERIFIED live 2026-07-12 (anon asset requests 302/BYPASS at the edge; Report page JS + API +
+      job flow verified at origin and through Cloudflare; the two pre-fix CSS edge entries age out by 4h TTL).
 
 ---
 
