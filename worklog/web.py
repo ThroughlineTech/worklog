@@ -552,6 +552,15 @@ def api_narrate(body: NarrateRequest):
 _REPORT_JOBS: dict[str, dict] = {}
 
 
+def _mirrors_root() -> str:
+    """Bare-mirror root for report-time on-demand doc/manifest diffs (ticket 53, 7.5).
+    Env override WORKLOG_MIRRORS_ROOT, else the hub default that the harvest CLI's
+    --mirrors-root also defaults to. The web app runs on the hub where the mirrors live, so
+    report-time diffs are DB reads + LOCAL git only (Phase 6 invariant); a missing mirror
+    degrades to snapshot-only in build_slice (never raises)."""
+    return os.environ.get("WORKLOG_MIRRORS_ROOT", "/var/lib/worklog/mirrors")
+
+
 def _run_report_job(job_id, db_path, since, until, group, projects_list, family, narrate):
     """Worker-thread body for one POST /api/report job. Opens its OWN connection (the request's
     get_conn conn is already closed by the time this runs), builds the slice, runs the agent, and
@@ -568,7 +577,8 @@ def _run_report_job(job_id, db_path, since, until, group, projects_list, family,
     conn = dbmod.connect(db_path, check_same_thread=False)
     try:
         slice_bundle = report.build_slice(
-            conn, since, until, group=group, projects=projects_list, family=family
+            conn, since, until, group=group, projects=projects_list, family=family,
+            mirrors_root=_mirrors_root(),
         )
         data = {
             k: slice_bundle[k]

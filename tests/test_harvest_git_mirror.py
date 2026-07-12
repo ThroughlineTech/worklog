@@ -652,3 +652,112 @@ def test_snapshot_excluded_repo_stores_zero_files(tmp_path, repo_builder):
     assert cov["excluded"] is True
     assert cov["files_stored"] == 0
     assert conn.execute("SELECT COUNT(*) FROM repo_files").fetchone()[0] == 0
+
+
+# ---------------------------------------------- 7.5 repo_file_versions doc/manifest evolution index
+#
+# harvest_file_versions walks `git log --all --no-merges --raw --no-abbrev` and indexes every
+# DOC/MANIFEST-tier file version (repo_id, path, blob_sha, sha, authored_utc) - NO diff/blob text.
+# Deletes add no row; source-tier files are excluded; INSERT OR IGNORE + the 0010 unique index
+# make it idempotent (an unchanged file emits no raw line, so no row; a re-run adds nothing).
+
+
+def _git_in_src(repo_builder, args, date_iso):
+    """Run a raw git command in the builder's working tree with Dan's identity/date (for a delete
+    commit, which RepoBuilder.commit does not model)."""
+    import os
+    import subprocess
+
+    env = {
+        "GIT_CONFIG_NOSYSTEM": "1", "HOME": str(repo_builder.src), "GIT_TERMINAL_PROMPT": "0",
+        "PATH": os.environ.get("PATH", ""),
+        "GIT_AUTHOR_NAME": DAN[1], "GIT_AUTHOR_EMAIL": DAN[0],
+        "GIT_COMMITTER_NAME": DAN[1], "GIT_COMMITTER_EMAIL": DAN[0],
+        "GIT_AUTHOR_DATE": date_iso, "GIT_COMMITTER_DATE": date_iso,
+    }
+    subprocess.run(["git", *args], cwd=str(repo_builder.src), env=env, check=True,
+                   stdin=subprocess.DEVNULL, capture_output=True, text=True)
+
+
+def test_parse_raw_log_statuses_and_rename():
+    a, b, c, d, e, f = ("a" * 40, "b" * 40, "c" * 40, "d" * 40, "e" * 40, "f" * 40)
+    zero = "0" * 40
+    out = (
+        f"{gm.RS}sha1{gm.FS}2026-02-01T00:00:00-08:00\n"
+        "\n"  # git's blank separator between the header and the raw block
+        f":100644 100644 {a} {b} M\tdocs/readme.md\n"
+        f":000000 100644 {zero} {c} A\tpackage.json\n"
+        f":100644 000000 {d} {zero} D\told.md\n"
+        f":100644 100644 {e} {f} R100\told/name.md\tnew/name.md\n"
+        f"{gm.RS}sha2{gm.FS}2026-02-02T00:00:00-08:00\n"
+    )
+    recs = gm.parse_raw_log(out)
+    assert len(recs) == 2
+    files = recs[0]["files"]
+    assert (files[0]["status"], files[0]["path"], files[0]["blob_sha"]) == ("M", "docs/readme.md", b)
+    assert (files[1]["status"], files[1]["path"], files[1]["blob_sha"]) == ("A", "package.json", c)
+    # delete: dst is all-zeros, status D (the caller skips it)
+    assert (files[2]["status"], files[2]["path"], files[2]["blob_sha"]) == ("D", "old.md", zero)
+    # rename/copy: the NEW path is indexed, dst blob is the renamed file's content
+    assert (files[3]["status"], files[3]["path"], files[3]["blob_sha"]) == ("R100", "new/name.md", f)
+    assert recs[1]["files"] == []  # header-only record (no raw block)
+
+
+def test_file_versions_indexes_doc_and_manifest_tiers_idempotent(tmp_path, repo_builder):
+    conn = _db(tmp_path)
+    # README committed then MODIFIED (two versions), a manifest, and a source .py (EXCLUDED tier).
+    repo_builder.commit("README.md", "# v1\n", *DAN, "2026-02-10T12:00:00-08:00", "r1")
+    repo_builder.commit("README.md", "# v2 changed\n", *DAN, "2026-03-15T12:00:00-08:00", "r2")
+    repo_builder.commit("package.json", '{"name":"x"}\n', *DAN, "2026-03-16T12:00:00-08:00", "pkg")
+    repo_builder.commit("src/app.py", "print(1)\n", *DAN, "2026-03-17T12:00:00-08:00", "code")
+    mirror = repo_builder.mirror(tmp_path / "m.git")
+    remote = "https://github.com/danrichardson/foo.git"
+
+    with conn:
+        cov = gm.harvest_file_versions(conn, mirror, remote, github_full_name="danrichardson/foo")
+    assert cov["covered"] is True and cov["excluded"] is False
+    assert cov["versions_added"] == 3
+
+    rows = [(r[0], r[1]) for r in conn.execute(
+        "SELECT path, blob_sha FROM repo_file_versions ORDER BY path")]
+    paths = [p for p, _ in rows]
+    # two README versions (distinct blob shas) + the manifest; the source .py is NOT indexed
+    assert paths.count("README.md") == 2
+    assert "package.json" in paths
+    assert "src/app.py" not in paths
+    assert len({b for p, b in rows if p == "README.md"}) == 2  # two distinct content versions
+    n_before = conn.execute("SELECT COUNT(*) FROM repo_file_versions").fetchone()[0]
+    assert n_before == 3
+
+    # a second harvest with NO changes adds 0 rows (idempotent via the 0010 unique index)
+    with conn:
+        cov2 = gm.harvest_file_versions(conn, mirror, remote, github_full_name="danrichardson/foo")
+    assert cov2["versions_added"] == 0
+    assert conn.execute("SELECT COUNT(*) FROM repo_file_versions").fetchone()[0] == n_before
+
+
+def test_file_versions_deletion_adds_no_row(tmp_path, repo_builder):
+    conn = _db(tmp_path)
+    repo_builder.commit("NOTES.md", "note\n", *DAN, "2026-02-10T12:00:00-08:00", "add")
+    _git_in_src(repo_builder, ["rm", "NOTES.md"], "2026-02-11T12:00:00-08:00")
+    _git_in_src(repo_builder, ["commit", "-m", "delete NOTES"], "2026-02-11T12:00:00-08:00")
+    mirror = repo_builder.mirror(tmp_path / "m.git")
+    remote = "https://github.com/danrichardson/foo.git"
+
+    with conn:
+        gm.harvest_file_versions(conn, mirror, remote, github_full_name="danrichardson/foo")
+    # exactly ONE row: the ADD version. The delete commit's `D` raw line produced NO row.
+    versions = [r[0] for r in conn.execute("SELECT path FROM repo_file_versions")]
+    assert versions == ["NOTES.md"]
+
+
+def test_file_versions_excluded_repo_indexes_nothing(tmp_path, repo_builder):
+    conn = _db(tmp_path)
+    repo_builder.commit("README.md", "# x\n", *DAN, "2026-02-10T12:00:00-08:00", "a")
+    mirror = repo_builder.mirror(tmp_path / "m.git")
+    # 'signoz' is excluded -> repo flagged is_excluded=1 -> version index stores nothing
+    with conn:
+        cov = gm.harvest_file_versions(conn, mirror, "https://github.com/danrichardson/signoz.git")
+    assert cov["excluded"] is True
+    assert cov["versions_added"] == 0
+    assert conn.execute("SELECT COUNT(*) FROM repo_file_versions").fetchone()[0] == 0

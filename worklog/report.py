@@ -34,6 +34,7 @@ ASCII only. Only NON-EXCLUDED repos contribute repo_files/prs/issues/tags/dirs/l
 from __future__ import annotations
 
 import sqlite3
+from pathlib import Path
 
 from . import query
 from .query import _rows
@@ -321,6 +322,227 @@ def _corpus_chars(commits, repo_files, tickets, prs, issues) -> int:
     return total
 
 
+# -------------------------------------------------- windowed evolution section (ticket 53, 7.5)
+#
+# The "how they evolve" half of ticket 47: a per-project, per-window view of what CHANGED, built
+# from the repo_file_versions INDEX (doc/manifest version history) plus commit_files churn and the
+# ticket/PR/tag activity in the window. On-demand diffs for the top-churn docs are derived here at
+# CALL TIME from the bare mirrors (git diff of two indexed blob shas) - NO diff/patch text is ever
+# stored in SQLite, and report time stays DB reads + LOCAL git (no SSH/network). Every piece is
+# BOUNDED (list caps + a diff char cap) and BEST-EFFORT (a missing mirror / git failure / a
+# local-only repo degrades to snapshot-only and NEVER raises out of build_slice).
+
+_EVOLUTION_CHANGED_FILES = 25   # top changed doc/manifest paths (ranked by windowed churn)
+_EVOLUTION_DIFFS = 3            # on-demand mirror diffs for the top-churn few
+_EVOLUTION_AREAS = 8            # churn-by-area rows (dir + lang) surfaced
+_EVOLUTION_LIST = 25           # tickets_completed / prs_merged / tags_released caps
+_EVOLUTION_DIFF_CHARS = 2000    # per-diff (or new-file head) char cap
+
+
+def _version_blob(conn, repo_id, path, *, before=None, upto=None) -> str | None:
+    """Newest indexed blob_sha for (repo_id, path) whose authored DATE is < `before` (baseline
+    entering a window) or <= `upto` (latest in a window). Comparison is on the UTC date prefix
+    (substr(authored_utc,1,10)) so a boundary day is not lost to timestamp ordering."""
+    clauses = ["repo_id = ?", "path = ?"]
+    params: list = [repo_id, path]
+    if before:
+        clauses.append("substr(authored_utc, 1, 10) < ?")
+        params.append(before)
+    if upto:
+        clauses.append("substr(authored_utc, 1, 10) <= ?")
+        params.append(upto)
+    row = conn.execute(
+        "SELECT blob_sha FROM repo_file_versions WHERE " + " AND ".join(clauses)
+        + " ORDER BY authored_utc DESC, blob_sha LIMIT 1",
+        tuple(params),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def _evolution_changed_files(conn, repo_ids, since, until) -> list[dict]:
+    """The doc/manifest paths with >=1 indexed version in [since, until], ranked by windowed churn.
+
+    Groups repo_file_versions by (repo_id, path) over the window (UTC date prefix guards the
+    boundary), then ranks by the sum of commit_files insertions+deletions for that (repo_id, path)
+    over the same window (joined by sha through commits, windowed on authored_date_local). Returns
+    the top _EVOLUTION_CHANGED_FILES {repo_id, path, version_count, first/last authored_utc, churn}.
+    """
+    if not repo_ids:
+        return []
+    clauses = ["repo_id IN " + _in_clause(repo_ids)]
+    params: list = list(repo_ids)
+    if since:
+        clauses.append("substr(authored_utc, 1, 10) >= ?")
+        params.append(since)
+    if until:
+        clauses.append("substr(authored_utc, 1, 10) <= ?")
+        params.append(until)
+    changed = _rows(
+        conn,
+        "SELECT repo_id, path, COUNT(*) AS version_count, "
+        "MIN(authored_utc) AS first_authored_utc, MAX(authored_utc) AS last_authored_utc "
+        "FROM repo_file_versions WHERE " + " AND ".join(clauses)
+        + " GROUP BY repo_id, path",
+        tuple(params),
+    )
+    if not changed:
+        return []
+
+    # Windowed per-(repo_id, path) churn from commit_files (joined via commits by sha). commits
+    # (not v_dan_commits) is fine here - these are the project's own non-excluded repos.
+    churn: dict = {}
+    cf_clauses = ["c.repo_id IN " + _in_clause(repo_ids)]
+    cf_params: list = list(repo_ids)
+    dcl, dparams = _date_clauses("c.", since, until)
+    cf_clauses += dcl
+    cf_params += dparams
+    for r in _rows(
+        conn,
+        "SELECT c.repo_id AS repo_id, cf.path AS path, "
+        "COALESCE(SUM(cf.insertions), 0) + COALESCE(SUM(cf.deletions), 0) AS churn "
+        "FROM commit_files cf JOIN commits c ON c.sha = cf.sha "
+        "WHERE " + " AND ".join(cf_clauses) + " GROUP BY c.repo_id, cf.path",
+        tuple(cf_params),
+    ):
+        churn[(r["repo_id"], r["path"])] = r["churn"]
+
+    for cf in changed:
+        cf["churn"] = churn.get((cf["repo_id"], cf["path"]), 0)
+    changed.sort(key=lambda cf: (-(cf["churn"] or 0), cf["path"] or ""))
+    return changed[:_EVOLUTION_CHANGED_FILES]
+
+
+def _evolution_diffs(conn, changed_top, ghmap, since, until, *, mirrors_root) -> list[dict]:
+    """On-demand, bounded diff summaries for the top-churn changed docs, derived at CALL TIME from
+    the bare mirrors. For each path: baseline = newest version whose date < since (state entering
+    the window), latest = newest version whose date <= until. If both exist and differ, run
+    `git diff <baseline_blob> <latest_blob>` against the mirror and keep a char-bounded head; if
+    there is no baseline, the file is new in the window (optionally the bounded head of its latest
+    blob). BEST-EFFORT: mirrors_root None / NULL github_full_name (local-only) / missing mirror /
+    git failure -> the entry is 'skipped' with a reason. NEVER stores diff text; NEVER raises."""
+    from . import harvest_git_mirror as gm  # local import: breaks the report<->gm import cycle
+
+    diffs: list[dict] = []
+    for cf in changed_top[:_EVOLUTION_DIFFS]:
+        repo_id = cf["repo_id"]
+        path = cf["path"]
+        entry = {"repo_id": repo_id, "path": path, "kind": "skipped",
+                 "summary": "", "reason": None}
+        ghfull = ghmap.get(repo_id)
+        if mirrors_root is None:
+            entry["reason"] = "mirrors_root not supplied (snapshot-only)"
+        elif not ghfull:
+            entry["reason"] = "local-only repo (no mirror, snapshot-only)"
+        else:
+            mirror_dir = Path(mirrors_root) / f"{ghfull}.git"
+            if not mirror_dir.exists():
+                entry["reason"] = "mirror dir missing (snapshot-only)"
+            else:
+                baseline = _version_blob(conn, repo_id, path, before=since) if since else None
+                latest = _version_blob(conn, repo_id, path, upto=until)
+                try:
+                    if baseline and latest and baseline != latest:
+                        text = gm._run_git(["diff", baseline, latest], cwd=mirror_dir)
+                        entry["kind"] = "diff"
+                        entry["summary"] = text[:_EVOLUTION_DIFF_CHARS]
+                    elif latest and not baseline:
+                        entry["kind"] = "new"
+                        entry["reason"] = "new in window"
+                        raw = gm._cat_blob(mirror_dir, latest)
+                        if raw is not None:
+                            entry["summary"] = raw.decode("utf-8", "replace")[:_EVOLUTION_DIFF_CHARS]
+                    else:
+                        entry["reason"] = "no derivable diff in window"
+                except Exception as e:  # noqa: BLE001 - diff is best-effort, never fatal
+                    entry["reason"] = f"git diff failed: {e}"
+        diffs.append(entry)
+    return diffs
+
+
+def _evolution_window_list(conn, sql, params) -> list[dict]:
+    """Small helper: run a windowed activity SELECT and cap it to _EVOLUTION_LIST rows."""
+    return _rows(conn, sql, params)[:_EVOLUTION_LIST]
+
+
+def _project_evolution(conn, slug, repo_rows, since, until, *, mirrors_root) -> dict:
+    """Windowed per-project 'what changed in this period' section (ticket 53, 7.5).
+
+    Assembles: changed_files (doc/manifest version history in window, churn-ranked), on-demand
+    diffs for the top few (best-effort mirror diffs, NO stored text), churn-by-area (dir + lang),
+    tickets_completed, prs_merged, tags_released, and a local_only flag. Bounded throughout.
+    NEVER raises - any failure degrades to a snapshot-only section, so build_slice cannot break on
+    a missing mirror / git failure / local-only repo."""
+    active = [r for r in repo_rows if not r["is_excluded"]]
+    repo_ids = [r["repo_id"] for r in active]
+    ghmap = {r["repo_id"]: r["github_full_name"] for r in active}
+    local_only = any(not r["github_full_name"] for r in active)
+
+    section: dict = {
+        "changed_files": [], "diffs": [], "churn_by_area_dir": [], "churn_by_area_lang": [],
+        "tickets_completed": [], "prs_merged": [], "tags_released": [], "local_only": local_only,
+    }
+    try:
+        changed = _evolution_changed_files(conn, repo_ids, since, until)
+        section["changed_files"] = changed
+        section["diffs"] = _evolution_diffs(
+            conn, changed, ghmap, since, until, mirrors_root=mirrors_root
+        )
+
+        section["churn_by_area_dir"] = query.churn_by_area(
+            conn, since, until, projects=[slug], by="dir")[:_EVOLUTION_AREAS]
+        section["churn_by_area_lang"] = query.churn_by_area(
+            conn, since, until, projects=[slug], by="lang")[:_EVOLUTION_AREAS]
+
+        tc_clauses = ["project_slug = ?", "completed_utc IS NOT NULL"]
+        tc_params: list = [slug]
+        if since:
+            tc_clauses.append("substr(completed_utc, 1, 10) >= ?")
+            tc_params.append(since)
+        if until:
+            tc_clauses.append("substr(completed_utc, 1, 10) <= ?")
+            tc_params.append(until)
+        section["tickets_completed"] = _evolution_window_list(
+            conn,
+            "SELECT identifier, title, completed_utc FROM plane_tickets WHERE "
+            + " AND ".join(tc_clauses) + " ORDER BY completed_utc",
+            tuple(tc_params),
+        )
+
+        if repo_ids:
+            pr_clauses = ["repo_id IN " + _in_clause(repo_ids), "merged_utc IS NOT NULL"]
+            pr_params: list = list(repo_ids)
+            if since:
+                pr_clauses.append("substr(merged_utc, 1, 10) >= ?")
+                pr_params.append(since)
+            if until:
+                pr_clauses.append("substr(merged_utc, 1, 10) <= ?")
+                pr_params.append(until)
+            section["prs_merged"] = _evolution_window_list(
+                conn,
+                "SELECT number, title, merged_utc FROM github_prs WHERE "
+                + " AND ".join(pr_clauses) + " ORDER BY merged_utc",
+                tuple(pr_params),
+            )
+
+            tg_clauses = ["repo_id IN " + _in_clause(repo_ids), "is_release = 1"]
+            tg_params: list = list(repo_ids)
+            if since:
+                tg_clauses.append("substr(created_utc, 1, 10) >= ?")
+                tg_params.append(since)
+            if until:
+                tg_clauses.append("substr(created_utc, 1, 10) <= ?")
+                tg_params.append(until)
+            section["tags_released"] = _evolution_window_list(
+                conn,
+                "SELECT name, release_name, created_utc FROM github_tags WHERE "
+                + " AND ".join(tg_clauses) + " ORDER BY created_utc, name",
+                tuple(tg_params),
+            )
+    except Exception:  # noqa: BLE001 - the evolution section is additive and best-effort
+        return section
+    return section
+
+
 # ------------------------------------------------------------------------------ build_slice
 
 
@@ -331,6 +553,7 @@ def build_slice(
     group: str | None = None,
     projects: list[str] | None = None,
     family: str | None = None,
+    mirrors_root: str | None = None,
 ) -> dict:
     """Assemble the full report slice for one selection over [since, until].
 
@@ -341,6 +564,13 @@ def build_slice(
 
     Propagates plain ValueError for an unknown/over-specified selection (resolve_projects) or a
     since>until window (hours_window); web.py maps both to HTTP 400.
+
+    `mirrors_root` (optional, ticket 53, 7.5): when supplied, the per-project "evolution" section's
+    on-demand diffs are derived at CALL TIME from the bare mirrors under this root (LOCAL git, no
+    network, NO diff text stored). When None (the default, and what web.py passes today), the
+    evolution section is SNAPSHOT-ONLY: changed-file version history + churn/tickets/PRs/tags from
+    the DB, with the diffs skipped. A missing mirror / git failure / local-only repo NEVER raises -
+    the section degrades to snapshot-only. This parameter changes NO deterministic number.
     """
     resolved = query.resolve_projects(conn, group=group, projects=projects, family=family)
     resolved_set = set(resolved)
@@ -409,6 +639,11 @@ def build_slice(
                 "machines": machines,
                 "languages": languages,
                 "profile": query.project_profile(conn, slug),  # ticket 52 (7.4): None when absent
+                # ticket 53 (7.5): windowed "what changed" section; on-demand diffs only when
+                # mirrors_root is supplied, else snapshot-only. Best-effort - never raises.
+                "evolution": _project_evolution(
+                    conn, slug, repos, since, until, mirrors_root=mirrors_root
+                ),
                 "size": {"chars": chars, "est_tokens": chars // 4},
             }
         )

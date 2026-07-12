@@ -447,6 +447,176 @@ def test_repo_files_cross_remote_three_way_argmax_order_independent(tmp_path):
     assert zam == mza              # order-independent: same winner regardless of row order
 
 
+# ------------------------------------------------- Phase 7 (ticket 53): windowed evolution section
+
+
+def _evo_fixture(tmp_path):
+    """pE (r_e active + r_e_ex excluded) with repo_file_versions + commit_files churn + windowed
+    tickets(completed_utc) / PRs(merged_utc) / tags(is_release, created_utc). Jan = pre-window
+    baseline, Feb = in window, Mar = out of window, so a Feb window exercises every boundary."""
+    conn = dbmod.connect(tmp_path / "evo.db")
+    dbmod.apply_migrations(conn)
+    conn.executescript(
+        """
+        INSERT INTO authors(email, canonical_name, is_primary) VALUES ('dan@freepdx.com','Dan',1);
+        INSERT INTO projects(project_slug, display_name) VALUES ('pE','Evo Project');
+        INSERT INTO repos(repo_id, project_slug, github_full_name, is_excluded) VALUES
+          ('r_e','pE','dan/pe',0),
+          ('r_e_ex','pE','dan/pe-fork',1);
+
+        -- doc/manifest versions: README pre-window (Jan) + in-window (Feb) + out-of-window (Mar),
+        -- a docs/ file and a manifest in window, and an excluded-repo file that must NEVER surface.
+        INSERT INTO repo_file_versions(repo_id, path, blob_sha, sha, authored_utc) VALUES
+          ('r_e','README.md','rm-jan','cjan','2026-01-05T00:00:00+00:00'),
+          ('r_e','README.md','rm-feb','cfeb','2026-02-10T00:00:00+00:00'),
+          ('r_e','docs/design.md','dd-feb','cfeb2','2026-02-12T00:00:00+00:00'),
+          ('r_e','package.json','pk-feb','cfeb3','2026-02-14T00:00:00+00:00'),
+          ('r_e','README.md','rm-mar','cmar','2026-03-20T00:00:00+00:00'),
+          ('r_e_ex','LEAK.md','lk','cx','2026-02-11T00:00:00+00:00');
+
+        INSERT INTO plane_tickets(id, project, identifier, title, state, project_slug,
+                                  created_utc, updated_utc, completed_utc) VALUES
+          ('T1','pE','PE-1','done in window','Done','pE',
+           '2026-02-01T00:00:00+00:00','2026-02-02T00:00:00+00:00','2026-02-20T00:00:00+00:00'),
+          ('T2','pE','PE-2','done out of window','Done','pE',
+           '2026-01-01T00:00:00+00:00','2026-01-02T00:00:00+00:00','2026-03-25T00:00:00+00:00'),
+          ('T3','pE','PE-3','still open','Todo','pE',
+           '2026-02-01T00:00:00+00:00','2026-02-02T00:00:00+00:00',NULL);
+
+        INSERT INTO github_prs(id, repo_id, number, title, state, merged_utc) VALUES
+          ('pr1','r_e',10,'merged in window','merged','2026-02-15T00:00:00+00:00'),
+          ('pr2','r_e',11,'merged out of window','merged','2026-03-30T00:00:00+00:00'),
+          ('pr3','r_e',12,'open PR','open',NULL);
+
+        INSERT INTO github_tags(repo_id, name, created_utc, is_release, release_name) VALUES
+          ('r_e','v1.0','2026-02-18T00:00:00+00:00',1,'Release 1.0'),
+          ('r_e','v0.9','2026-01-18T00:00:00+00:00',1,'Release 0.9 out of window'),
+          ('r_e','internal','2026-02-19T00:00:00+00:00',0,NULL);
+        """
+    )
+    # commits + commit_files so changed_files ranks by windowed churn (README highest = 45)
+    _insert_commit(conn, "cfeb", "r_e", "2026-02-10", authored_utc="2026-02-10T00:00:00+00:00")
+    _insert_commit(conn, "cfeb2", "r_e", "2026-02-12", authored_utc="2026-02-12T00:00:00+00:00")
+    _insert_commit(conn, "cfeb3", "r_e", "2026-02-14", authored_utc="2026-02-14T00:00:00+00:00")
+    conn.executemany(
+        "INSERT INTO commit_files(sha, path, insertions, deletions, lang) VALUES (?,?,?,?,?)",
+        [
+            ("cfeb", "README.md", 40, 5, "Markdown"),       # highest churn -> ranked first
+            ("cfeb2", "docs/design.md", 8, 1, "Markdown"),
+            ("cfeb3", "package.json", 3, 0, "JSON"),
+        ],
+    )
+    conn.commit()
+    return conn
+
+
+def test_evolution_section_windowed(tmp_path):
+    conn = _evo_fixture(tmp_path)
+    ev = _project(
+        report.build_slice(conn, since="2026-02-01", until="2026-02-28", projects=["pE"]), "pE"
+    )["evolution"]
+    # changed_files: only the in-window doc/manifest versions; excluded repo's LEAK.md absent
+    paths = [c["path"] for c in ev["changed_files"]]
+    assert set(paths) == {"README.md", "docs/design.md", "package.json"}
+    assert "LEAK.md" not in paths
+    # ranked by windowed churn: README (45) first; its in-window version_count is 1 (Jan/Mar out)
+    assert ev["changed_files"][0]["path"] == "README.md"
+    readme = next(c for c in ev["changed_files"] if c["path"] == "README.md")
+    assert readme["version_count"] == 1 and readme["churn"] == 45
+    # churn-by-area present (dir + lang)
+    assert {a["area"] for a in ev["churn_by_area_dir"]} >= {"(root)", "docs"}
+    assert {a["area"] for a in ev["churn_by_area_lang"]} >= {"Markdown", "JSON"}
+    # windowed activity: ONLY the in-window completed ticket / merged PR / release
+    assert [t["identifier"] for t in ev["tickets_completed"]] == ["PE-1"]
+    assert [p["number"] for p in ev["prs_merged"]] == [10]
+    assert [t["release_name"] for t in ev["tags_released"]] == ["Release 1.0"]
+    # snapshot-only (no mirrors_root): diffs skipped, section still present, build_slice did not raise
+    assert ev["diffs"] and all(d["kind"] == "skipped" for d in ev["diffs"])
+    assert ev["local_only"] is False
+
+
+def test_evolution_degrades_snapshot_only_and_stores_no_diff_text(tmp_path):
+    conn = _evo_fixture(tmp_path)
+    ev = _project(
+        report.build_slice(conn, since="2026-02-01", until="2026-02-28", projects=["pE"]), "pE"
+    )["evolution"]
+    # mirrors_root=None -> diffs skipped, section snapshot-only, no raise
+    assert ev["changed_files"]  # snapshot data still present
+    assert all(d["kind"] == "skipped" and "snapshot-only" in (d["reason"] or "") for d in ev["diffs"])
+    # the index stores ONLY the index columns - no diff/patch text column exists
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(repo_file_versions)")}
+    assert cols == {"repo_id", "path", "blob_sha", "sha", "authored_utc"}
+    # and no stored value carries a unified-diff marker (index is blob shas, not diff text)
+    for (blob,) in conn.execute("SELECT blob_sha FROM repo_file_versions"):
+        assert "@@" not in (blob or "") and "diff --git" not in (blob or "")
+
+
+def test_evolution_local_only_repo_flagged_and_no_diff(tmp_path):
+    conn = dbmod.connect(tmp_path / "local.db")
+    dbmod.apply_migrations(conn)
+    conn.executescript(
+        "INSERT INTO authors(email, canonical_name, is_primary) VALUES ('dan@freepdx.com','Dan',1);"
+        "INSERT INTO projects(project_slug, display_name) VALUES ('pL','Local Only');"
+        "INSERT INTO repos(repo_id, project_slug, github_full_name, is_excluded) "
+        "VALUES ('local:abc','pL',NULL,0);"
+        "INSERT INTO repo_file_versions(repo_id, path, blob_sha, sha, authored_utc) "
+        "VALUES ('local:abc','README.md','b1','c1','2026-02-10T00:00:00+00:00');"
+    )
+    conn.commit()
+    # mirrors_root supplied, but the repo is local-only (github_full_name NULL) -> snapshot-only,
+    # diffs skipped with a local-only reason, local_only flagged; build_slice does NOT raise.
+    ev = _project(
+        report.build_slice(conn, since="2026-02-01", until="2026-02-28",
+                           projects=["pL"], mirrors_root="/nonexistent"), "pL"
+    )["evolution"]
+    assert ev["local_only"] is True
+    assert [c["path"] for c in ev["changed_files"]] == ["README.md"]
+    assert all(d["kind"] == "skipped" and "local-only" in (d["reason"] or "") for d in ev["diffs"])
+
+
+def test_evolution_on_demand_diff_from_mirror(tmp_path, repo_builder):
+    """With a real bare mirror + mirrors_root supplied, a changed doc yields a non-empty, bounded
+    diff summary GENERATED AT CALL TIME from the mirror (git diff of two indexed blob shas)."""
+    from worklog import harvest_git_mirror as gm
+
+    conn = dbmod.connect(tmp_path / "diff.db")
+    dbmod.apply_migrations(conn)
+    conn.executescript(
+        "INSERT INTO authors(email, canonical_name, is_primary) VALUES ('dan@freepdx.com','Dan',1);"
+        "INSERT INTO projects(project_slug, display_name) VALUES ('pE','Evo');"
+    )
+    conn.commit()
+    # README rewritten across the window: v1 (Jan, baseline) -> v2 (Feb, in window)
+    repo_builder.commit("README.md", "# original\nline a\n", "dan@freepdx.com", "Dan",
+                        "2026-01-10T12:00:00-08:00", "v1")
+    repo_builder.commit("README.md", "# rewritten\nline b\n", "dan@freepdx.com", "Dan",
+                        "2026-02-15T12:00:00-08:00", "v2")
+    mirrors_root = tmp_path / "mirrors"
+    (mirrors_root / "danrichardson").mkdir(parents=True)
+    mirror = repo_builder.mirror(mirrors_root / "danrichardson" / "foo.git")
+    remote = "https://github.com/danrichardson/foo.git"
+    with conn:
+        gm.harvest_file_versions(conn, mirror, remote, github_full_name="danrichardson/foo")
+    conn.execute("UPDATE repos SET project_slug='pE' WHERE github_full_name='danrichardson/foo'")
+    conn.commit()
+
+    ev = _project(
+        report.build_slice(conn, since="2026-02-01", until="2026-02-28",
+                           projects=["pE"], mirrors_root=str(mirrors_root)), "pE"
+    )["evolution"]
+    diffs = {d["path"]: d for d in ev["diffs"]}
+    assert "README.md" in diffs
+    d = diffs["README.md"]
+    assert d["kind"] == "diff"                            # baseline (Jan) -> latest (Feb)
+    assert d["summary"]                                   # non-empty, generated at call time
+    assert len(d["summary"]) <= report._EVOLUTION_DIFF_CHARS
+    assert "rewritten" in d["summary"]                   # the new content shows in the +lines
+    assert ev["local_only"] is False
+    # still nothing persisted: repo_file_versions is index-only
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(repo_file_versions)")}
+    assert cols == {"repo_id", "path", "blob_sha", "sha", "authored_utc"}
+
+
 # ------------------------------------------------------------------------- helper
 
 

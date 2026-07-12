@@ -1045,6 +1045,19 @@ def test_api_report_unknown_job_404(tmp_path, monkeypatch):
     assert resp.json()["detail"] == "unknown report job"
 
 
+def test_mirrors_root_env_override_and_hub_default(monkeypatch):
+    """Ticket 53 (7.5): _run_report_job wires the bare-mirror root into build_slice so report-time
+    on-demand doc/manifest diffs actually run in production. This guards the resolution: an explicit
+    WORKLOG_MIRRORS_ROOT wins, and with none set it falls back to the hub default that the harvest
+    CLI's --mirrors-root also uses. (No mirror dir is created - the diff path is best-effort and
+    degrades to snapshot-only when the root is absent, so this stays a pure unit test.)"""
+    monkeypatch.setenv("WORKLOG_MIRRORS_ROOT", "/custom/mirrors")
+    assert web._mirrors_root() == "/custom/mirrors"
+
+    monkeypatch.delenv("WORKLOG_MIRRORS_ROOT", raising=False)
+    assert web._mirrors_root() == "/var/lib/worklog/mirrors"
+
+
 # ================================================================================= ticket 41
 # 6.11 - Report SPA supporting routes: GET /api/projects + GET /api/groups feed the Report page's
 # selection pickers (the group/family/single/ad-hoc controls). Both are auto-gated by

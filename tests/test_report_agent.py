@@ -375,6 +375,79 @@ def test_dropped_counts_per_kind():
     assert "release(s)" in dropped["note"]
 
 
+# --------------------------------------------- evolution section in the corpus (ticket 53, 7.5)
+
+
+def _evolution_section():
+    """A build_slice-shaped evolution dict: changed docs, churn-by-area, windowed activity, and a
+    bounded on-demand diff summary."""
+    return {
+        "changed_files": [
+            {"repo_id": "r_e", "path": "README.md", "version_count": 2, "churn": 45},
+            {"repo_id": "r_e", "path": "docs/design.md", "version_count": 1, "churn": 9},
+        ],
+        "diffs": [
+            {"repo_id": "r_e", "path": "README.md", "kind": "diff",
+             "summary": "@@ -1 +1 @@\n-# original\n+# rewritten", "reason": None},
+        ],
+        "churn_by_area_dir": [{"area": "(root)", "churn": 45}, {"area": "docs", "churn": 9}],
+        "churn_by_area_lang": [{"area": "Markdown", "churn": 54}],
+        "tickets_completed": [{"identifier": "PE-1", "title": "done in window",
+                               "completed_utc": "2026-02-20T00:00:00+00:00"}],
+        "prs_merged": [{"number": 10, "title": "merged in window",
+                        "merged_utc": "2026-02-15T00:00:00+00:00"}],
+        "tags_released": [{"name": "v1.0", "release_name": "Release 1.0",
+                           "created_utc": "2026-02-18T00:00:00+00:00"}],
+        "local_only": False,
+    }
+
+
+def test_evolution_chunk_appended_after_releases():
+    proj = _corpus_project()
+    proj["evolution"] = _evolution_section()
+    corpus, dropped = report_agent._build_project_corpus(proj, 20000)
+    assert dropped is None
+    # the compact evolution summary is present, grounding a date-range "what changed" report
+    assert "[evolution: changed in this period]" in corpus
+    assert "Changed docs/manifests this period:" in corpus
+    assert "- README.md (2 versions)" in corpus
+    assert "Churn by area (dir): (root) (45), docs (9)" in corpus
+    assert "Completed 1 ticket(s), merged 1 PR(s), released 1 tag(s) this period." in corpus
+    assert "- ticket PE-1: done in window" in corpus
+    assert "Diff of README.md (bounded):" in corpus and "+# rewritten" in corpus
+    # ordering: the evolution chunk lands AFTER the release chunk
+    assert corpus.index("[release 1.0 Sharing]") < corpus.index("[evolution:")
+
+
+def test_evolution_chunk_dropped_when_over_budget():
+    # a tight budget that keeps the file + commit chunks but forces the evolution tail to drop
+    proj = {
+        "project_slug": "pV",
+        "repo_files": [{"path": "R.md", "lang": "md", "is_doc": 1, "content": "aaa"}],
+        "commits": [{"authored_date_local": "2026-02-01", "subject": "c", "body": "bbb"}],
+        "tickets": [], "prs": [], "issues": [], "tags": [],
+        "evolution": {
+            "changed_files": [{"repo_id": "r", "path": "README.md", "version_count": 3, "churn": 99}],
+            "diffs": [], "churn_by_area_dir": [], "churn_by_area_lang": [],
+            "tickets_completed": [], "prs_merged": [], "tags_released": [], "local_only": False,
+        },
+    }
+    corpus, dropped = report_agent._build_project_corpus(proj, 40)
+    assert "[file: R.md" in corpus
+    assert "[evolution:" not in corpus            # the evolution chunk did not fit
+    assert dropped is not None
+    assert dropped["dropped_evolution"] == 1      # counted per kind
+    assert "evolution section(s)" in dropped["note"]
+
+
+def test_format_evolution_empty_when_nothing_changed():
+    # an all-empty evolution section (no changes, no activity) yields no chunk at all
+    empty = {"changed_files": [], "diffs": [], "churn_by_area_dir": [], "churn_by_area_lang": [],
+             "tickets_completed": [], "prs_merged": [], "tags_released": [], "local_only": False}
+    assert report_agent._format_evolution(empty) == ""
+    assert report_agent._format_evolution(None) == ""
+
+
 # ----------------------------------------------------------------- narrate=False path
 
 

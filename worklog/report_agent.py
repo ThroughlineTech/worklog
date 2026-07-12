@@ -505,6 +505,68 @@ def _is_build_noise(text) -> bool:
     return False
 
 
+# Caps on the compact evolution summary placed in the map corpus (ticket 53, 7.5). Bounded so a
+# large window's changed-file / activity lists (and the on-demand diff heads) can never dominate
+# the corpus budget; unbounded diff text is never dumped here.
+_EVOLUTION_MAX_CHANGED = 15
+_EVOLUTION_MAX_AREAS = 6
+_EVOLUTION_MAX_ITEMS = 8
+_EVOLUTION_MAX_DIFFS = 3
+
+
+def _format_evolution(ev) -> str:
+    """A compact, bounded 'changed in this period' summary from a build_slice evolution section
+    (ticket 53, 7.5): the changed docs/manifests (path + version count), the churn-by-area top
+    areas, counts of tickets completed / PRs merged / releases, and the bounded on-demand diff
+    heads. Returns '' when there is nothing to say. This is what grounds a date-range report's
+    'what's been done'. Never dumps unbounded diff text - the diff summaries are already char-
+    bounded upstream and only the top few are surfaced."""
+    if not isinstance(ev, dict):
+        return ""
+    lines: list = []
+    changed = ev.get("changed_files") or []
+    if changed:
+        lines.append("Changed docs/manifests this period:")
+        for cf in changed[:_EVOLUTION_MAX_CHANGED]:
+            lines.append(f"- {cf.get('path')} ({cf.get('version_count')} versions)")
+    dirs = ev.get("churn_by_area_dir") or []
+    if dirs:
+        top = ", ".join(f"{a.get('area')} ({a.get('churn')})" for a in dirs[:_EVOLUTION_MAX_AREAS])
+        lines.append(f"Churn by area (dir): {top}")
+    langs = ev.get("churn_by_area_lang") or []
+    if langs:
+        top = ", ".join(f"{a.get('area')} ({a.get('churn')})" for a in langs[:_EVOLUTION_MAX_AREAS])
+        lines.append(f"Churn by area (lang): {top}")
+    tc = ev.get("tickets_completed") or []
+    pm = ev.get("prs_merged") or []
+    tr = ev.get("tags_released") or []
+    lines.append(
+        f"Completed {len(tc)} ticket(s), merged {len(pm)} PR(s), released {len(tr)} tag(s) "
+        "this period."
+    )
+    for t in tc[:_EVOLUTION_MAX_ITEMS]:
+        lines.append(f"- ticket {t.get('identifier')}: {t.get('title')}")
+    for p in pm[:_EVOLUTION_MAX_ITEMS]:
+        lines.append(f"- PR #{p.get('number')}: {p.get('title')}")
+    for tag in tr[:_EVOLUTION_MAX_ITEMS]:
+        lines.append(f"- release {tag.get('release_name') or tag.get('name')}")
+    for d in (ev.get("diffs") or [])[:_EVOLUTION_MAX_DIFFS]:
+        summary = d.get("summary") or ""
+        if d.get("kind") == "diff" and summary:
+            lines.append(f"Diff of {d.get('path')} (bounded):\n{summary}")
+        elif d.get("kind") == "new" and summary:
+            lines.append(f"New in window {d.get('path')} (head):\n{summary}")
+    if ev.get("local_only"):
+        lines.append(
+            "Note: this project has local-only repos - the evolution index/diffs are partial "
+            "(those repos are snapshot-only)."
+        )
+    # Only content-bearing when there is at least one changed file or activity item.
+    if not (changed or dirs or langs or tc or pm or tr):
+        return ""
+    return "[evolution: changed in this period]\n" + "\n".join(lines)
+
+
 def _build_project_corpus(project, budget) -> tuple:
     """Return (corpus_text, dropped_or_None), corpus capped to `budget` chars.
 
@@ -572,6 +634,12 @@ def _build_project_corpus(project, budget) -> tuple:
         if not _is_build_noise(release_body):  # release notes are usually human, gate anyway
             text += "\n" + release_body
         chunks.append(("release", text))
+    # ticket 53 (7.5): a compact windowed "what changed in this period" summary AFTER the release
+    # chunks - changed docs/manifests, churn-by-area, ticket/PR/release counts, and the bounded
+    # on-demand diff heads. This is what grounds a date-range "what's been done" report.
+    evolution_text = _format_evolution(project.get("evolution"))
+    if evolution_text:
+        chunks.append(("evolution", evolution_text))
 
     kept: list = []
     used = 0
@@ -601,10 +669,12 @@ def _build_project_corpus(project, budget) -> tuple:
     dropped_tickets = dropped_by_kind.get("ticket", 0)
     dropped_prs = dropped_by_kind.get("pr", 0)
     dropped_releases = dropped_by_kind.get("release", 0)
+    dropped_evolution = dropped_by_kind.get("evolution", 0)  # ticket 53 (7.5)
 
     dropped = None
-    if any((dropped_files, dropped_commits, dropped_tickets, dropped_prs, dropped_releases)):
-        # note mentions every non-zero dropped kind, in corpus order (files -> ... -> releases).
+    if any((dropped_files, dropped_commits, dropped_tickets, dropped_prs, dropped_releases,
+            dropped_evolution)):
+        # note mentions every non-zero dropped kind, in corpus order (files -> ... -> evolution).
         parts = []
         for count, label in (
             (dropped_files, "file(s)"),
@@ -612,6 +682,7 @@ def _build_project_corpus(project, budget) -> tuple:
             (dropped_tickets, "ticket(s)"),
             (dropped_prs, "PR(s)"),
             (dropped_releases, "release(s)"),
+            (dropped_evolution, "evolution section(s)"),
         ):
             if count:
                 parts.append(f"{count} {label}")
@@ -622,6 +693,7 @@ def _build_project_corpus(project, budget) -> tuple:
             "dropped_tickets": dropped_tickets,
             "dropped_prs": dropped_prs,
             "dropped_releases": dropped_releases,
+            "dropped_evolution": dropped_evolution,
             "note": (
                 f"corpus for {slug} exceeded the {budget}-char project budget; dropped "
                 + ", ".join(parts)

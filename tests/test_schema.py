@@ -12,6 +12,8 @@ EXPECTED_TABLES = {
     "report_cache",
     # Phase 7 (0009_project_profiles.sql, ticket 52) first-encounter baseline profile.
     "project_profiles",
+    # Phase 7 (0010_repo_file_versions.sql, ticket 53) doc/manifest evolution index.
+    "repo_file_versions",
 }
 
 # Phase 6 (0005) columns added to existing tables via ALTER TABLE ... ADD COLUMN,

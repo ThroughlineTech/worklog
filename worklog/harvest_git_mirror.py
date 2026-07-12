@@ -569,6 +569,145 @@ def snapshot_repo_files(conn, mirror_dir, remote_url, *, meta=None, full=False,
     return cov
 
 
+# ------------------------------------------------ doc/manifest evolution index (6.x / 7.5)
+#
+# repo_file_versions (migration 0010) is a HEAD-agnostic INDEX of every doc/manifest-tier file
+# version: (repo_id, path, blob_sha, sha, authored_utc). NO diff text and NO blob content are
+# stored - any version's content is recoverable from the mirror (git cat-file) and diffs are
+# derived on demand at report time (report._project_evolution). Populated by walking the bare
+# mirror's `git log --all --no-merges --raw --no-abbrev`, keeping only doc/manifest-tier paths.
+
+# Raw-diff pretty: just the sha + authored ISO (no body); the --raw block follows per commit.
+_RAW_PRETTY = f"{RS}%H{FS}%aI"
+_ZERO_SHA = "0" * 40
+# Dedicated high-water for the file-versions walk (see harvest_file_versions for the rationale).
+SOURCE_VERSIONS = "git_mirror_versions"
+
+
+def _log_raw(mirror_dir, since: str | None) -> str:
+    """`git log --all --no-merges --raw --no-abbrev` over the bare mirror.
+
+    RS/FS-delimited header (%H FS %aI) then a raw diff block per commit. `--raw --no-abbrev`
+    emits one line per changed file: `:<srcmode> <dstmode> <srcsha40> <dstsha40> <STATUS>\\t<path>`
+    (a rename/copy carries `<STATUS>\\t<old>\\t<new>`). Optional `--since` lower bound for the
+    incremental walk (committer-date filtered, exactly like _log/harvest_mirror)."""
+    args = ["log", "--all", "--no-merges", "--raw", "--no-abbrev",
+            "--pretty=format:" + _RAW_PRETTY]
+    if since:
+        args.append(f"--since={since}")
+    return _run_git(args, cwd=mirror_dir)
+
+
+def parse_raw_log(output: str) -> list[dict]:
+    """Parse `_log_raw` output into [{sha, authored_iso, files: [{blob_sha, status, path}]}].
+
+    Each RS-bounded record is a header line (sha FS authored_iso) followed by the raw diff block.
+    A raw line begins with ':'; its DST blob sha (fields[3]) is the version's content and STATUS
+    (fields[4]) is M/A/D/R###/C###/T. For a rename/copy the tail carries `old TAB new`, so the
+    NEW path is `rest.split(TAB)[-1]` (which is also just the path for a plain change). Non-':'
+    lines (git's blank separator between header and block) are ignored, so blank-line placement is
+    irrelevant. Deletes are surfaced (status D / dst all-zeros) for the caller to skip."""
+    records: list[dict] = []
+    for chunk in output.split(RS):
+        chunk = chunk.strip("\n")
+        if not chunk:
+            continue
+        lines = chunk.split("\n")
+        header = lines[0].split(FS)
+        if len(header) < 2:
+            continue
+        sha, authored_iso = header[0], header[1]
+        files: list[dict] = []
+        for ln in lines[1:]:
+            if not ln.startswith(":"):
+                continue
+            meta, tab, rest = ln.partition("\t")
+            if not tab:
+                continue
+            fields = meta[1:].split()  # strip the leading ':'
+            if len(fields) < 5:
+                continue
+            dst_sha, status = fields[3], fields[4]
+            path = rest.split("\t")[-1]  # rename/copy -> NEW path; plain change -> the path
+            files.append({"blob_sha": dst_sha, "status": status, "path": path})
+        records.append({"sha": sha, "authored_iso": authored_iso, "files": files})
+    return records
+
+
+def harvest_file_versions(conn, mirror_dir, remote_url, *, meta=None, full=False,
+                          github_full_name=None, run_utc=None) -> dict:
+    """Populate repo_file_versions (the doc/manifest evolution INDEX) from one bare mirror.
+
+    Walks `git log --all --no-merges --raw --no-abbrev` and, for every DOC- or MANIFEST-tier file
+    touched (classify_file gates junk dirs/lockfiles/binaries; report._repo_file_rank in (0, 1)
+    keeps only the doc + manifest tiers), records an INDEX row (repo_id, path, blob_sha, sha,
+    authored_utc) via INSERT OR IGNORE. NO diff or blob text is stored - every version's content
+    is recoverable from the mirror (git cat-file) and diffs are derived on demand at report time.
+    Deletes (status D / dst all-zeros) add no row; a rename/copy indexes its NEW path.
+
+    Incremental via a DEDICATED high-water (SOURCE_VERSIONS), NOT git_mirror's: this runs right
+    AFTER harvest_mirror in the CLI, which has ALREADY advanced git_mirror's high-water to THIS
+    run's newest commit, so reusing that key would clamp the FIRST run to the last slack window
+    and miss the full doc history. A separate version high-water reproduces harvest_mirror's own
+    "first run walks all history, later runs walk [hw - slack, ...]" behavior independently.
+    `--full` forces a complete rescan. INSERT OR IGNORE + the 0010 unique index make every run
+    idempotent: an unchanged file emits no raw line -> no row, and a re-harvest adds zero rows.
+
+    Returns {repo_id, versions_added, covered, excluded}. Excluded (fork/vendored) repos are
+    skipped entirely, matching the repo_files snapshot hygiene."""
+    from . import report  # local import: report imports query only; keeps the cycle out of load
+
+    meta = meta if meta is not None else store.repo_meta(conn)
+    root = _root_commit(mirror_dir)
+    repo_id = store.upsert_repo(conn, remote_url, root_commit=root, meta=meta,
+                                github_full_name=github_full_name)
+    cov = {"repo_id": repo_id, "versions_added": 0, "covered": False, "excluded": False}
+
+    row = conn.execute("SELECT is_excluded FROM repos WHERE repo_id=?", (repo_id,)).fetchone()
+    if row and row[0]:
+        cov["excluded"] = True
+        return cov  # never index excluded/fork-vendored repos (mirror repo_files hygiene)
+
+    git_since = None
+    if not full:
+        hw = get_highwater(conn, repo_id, source=SOURCE_VERSIONS)
+        if hw:
+            git_since = _since_with_slack(hw, days=INCREMENTAL_SLACK_DAYS)
+
+    records = parse_raw_log(_log_raw(mirror_dir, since=git_since))
+
+    added = 0
+    max_utc = None
+    for rec in records:
+        # UTC is tz-independent (timeutil.normalize returns UTC first regardless of tz_name), so
+        # no tz_name needs threading through this signature.
+        utc = timeutil.normalize(rec["authored_iso"])[0]
+        if max_utc is None or utc > max_utc:
+            max_utc = utc
+        for f in rec["files"]:
+            if f["status"][:1] == "D" or f["blob_sha"] == _ZERO_SHA:
+                continue  # deletion -> no version row
+            path = f["path"]
+            include, is_doc, _lang = classify_file(path, None)  # size unknown from --raw
+            if not include:
+                continue  # junk dir / lockfile / binary etc. (mirror repo_files hygiene)
+            if report._repo_file_rank(path, is_doc) not in (0, 1):
+                continue  # keep ONLY the doc (0) + manifest (1) tiers; source (2) is dropped
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO repo_file_versions"
+                "(repo_id, path, blob_sha, sha, authored_utc) VALUES (?,?,?,?,?)",
+                (repo_id, path, f["blob_sha"], rec["sha"], utc))
+            added += cur.rowcount
+
+    if max_utc:
+        set_highwater(conn, repo_id, max_utc, run_utc or dbmod._utc_now(),
+                      source=SOURCE_VERSIONS)
+
+    cov["versions_added"] = added
+    cov["covered"] = True
+    return cov
+
+
 def count_pending_local_repos(conn) -> int:
     """Local-only repos (repo_id LIKE 'local:%', not excluded) with commits but NO repo_files
     rows yet - the tail the git_ssh file-fetch (ticket 43) covers whenever each repo's machine
@@ -605,6 +744,13 @@ def _print_coverage_summary(conn, coverage) -> None:
     commit_file_rows = conn.execute("SELECT COUNT(*) FROM commit_files").fetchone()[0]
     print(f"commit_files: {commit_file_rows} per-file churn rows from mirror commits "
           f"(local-only SSH-scanned repos stay aggregate-only - no numstat, no per-file rows)")
+    # repo_file_versions doc/manifest evolution index coverage (ticket 53). Populated only from
+    # bare mirrors, so local-only (SSH-scanned) repos are SNAPSHOT-ONLY: repo_files carries their
+    # HEAD state, but there is no version index and no on-demand diffs for them.
+    version_rows = conn.execute("SELECT COUNT(*) FROM repo_file_versions").fetchone()[0]
+    print(f"repo_file_versions: {version_rows} doc/manifest version-index rows from mirror "
+          f"history (local-only SSH-scanned repos are snapshot-only - no version index, no "
+          f"on-demand diffs)")
 
 
 # --------------------------------------------------------------- GitHub discovery
@@ -671,6 +817,14 @@ def main(argv=None) -> int:
                                                         full=args.full, run_utc=run_utc))
             except Exception as e:  # noqa: BLE001 - per-repo snapshot isolation
                 print(f"git_mirror: SKIP snapshot {remote}: {e}", file=sys.stderr)
+            # 7.5 doc/manifest evolution index, same per-repo isolation - a failure logs and
+            # skips only THIS repo's version index without touching its commits or snapshot.
+            try:
+                with conn:
+                    harvest_file_versions(conn, path, remote, meta=meta,
+                                          full=args.full, run_utc=run_utc)
+            except Exception as e:  # noqa: BLE001 - per-repo version-index isolation
+                print(f"git_mirror: SKIP file-versions {remote}: {e}", file=sys.stderr)
     else:
         # No explicit --mirror specs: discover every repo for the configured GitHub
         # accounts, ensure a local bare mirror for each under --mirrors-root, then harvest
@@ -715,6 +869,15 @@ def main(argv=None) -> int:
                             github_full_name=full_name, run_utc=run_utc))
                 except Exception as e:  # noqa: BLE001 - per-repo snapshot isolation
                     print(f"git_mirror: SKIP snapshot {full_name}: {e}", file=sys.stderr)
+                # 7.5 doc/manifest evolution index AFTER the snapshot, its own transaction + try
+                # so a version-index failure logs and skips only THIS repo's index.
+                try:
+                    with conn:
+                        harvest_file_versions(
+                            conn, mirror_dir, clone_url, meta=meta, full=args.full,
+                            github_full_name=full_name, run_utc=run_utc)
+                except Exception as e:  # noqa: BLE001 - per-repo version-index isolation
+                    print(f"git_mirror: SKIP file-versions {full_name}: {e}", file=sys.stderr)
             except Exception as e:  # noqa: BLE001 - intentional per-repo isolation
                 failed += 1
                 print(f"git_mirror: SKIP {full_name}: {e}", file=sys.stderr)

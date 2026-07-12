@@ -642,7 +642,25 @@ reflects what a project IS and how it changed over time.
       project dict, exposed at `GET /api/project/{slug}/profile` (`query.project_profile`), and displayed on the
       Project Spotlight page. `seed._seed_projects` now `COALESCE`s the description so a NULL from worklog.toml
       does not wipe the profile-written `projects.description`.
-- [ ] 7.5 `repo_file_versions` index + a doc-evolution slice (diffs derived on demand from the bare mirrors) (ticket 53).
+- [x] 7.5 `repo_file_versions` index + a windowed doc-evolution slice (ticket 53): migration 0010 adds
+      `repo_file_versions(repo_id, path, blob_sha, sha, authored_utc)` - an INDEX only, NO diff/patch text
+      and NO blob content stored (any version's content is recoverable from the mirror via `git cat-file`,
+      any diff via `git diff <blobA> <blobB>`). `harvest_git_mirror.harvest_file_versions` populates it
+      incrementally from the bare mirrors by walking `git log --all --no-merges --raw --no-abbrev`, keeping
+      only DOC/MANIFEST-tier paths (`classify_file` junk gate + `report._repo_file_rank` in `(0, 1)` -
+      reusing the 7.1 tiering); a dedicated version high-water (`git_mirror_versions`) keeps the FIRST run a
+      full history walk even though it runs after `harvest_mirror` advanced git_mirror's own high-water, and
+      `INSERT OR IGNORE` + the 0010 unique index make it idempotent (an unchanged file emits no raw line ->
+      no row; a re-harvest adds zero rows). `report.build_slice(..., mirrors_root=None)` attaches a per-project
+      `evolution` section: changed docs/manifests (version history in window, churn-ranked from `commit_files`),
+      churn-by-area (`query.churn_by_area` dir + lang), tickets completed / PRs merged / tags released in the
+      window, a `local_only` flag, and - when `mirrors_root` is supplied - on-demand `git diff` summaries for
+      the top-churn few, derived at CALL TIME from the LOCAL mirrors (char-bounded, NO stored text, NO network,
+      best-effort: a missing mirror / git failure / local-only repo degrades to snapshot-only and NEVER raises).
+      `report_agent._build_project_corpus` appends a compact, bounded evolution chunk AFTER the release chunks
+      (with a `dropped_evolution` per-kind drop counter), and the harvest coverage summary reports the
+      version-index row count and that local-only (SSH-scanned) repos are snapshot-only. Deterministic numbers
+      (headline/hours/timeline/oracle) UNCHANGED.
 
 ---
 
