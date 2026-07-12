@@ -49,28 +49,73 @@ _USER_AGENT = "worklog-report/1.0"
 # prose) can't produce an unbounded request body.
 _MAX_REDUCE_CHARS = 32000
 
+# Prompt text tuned per ticket 44 against the target-voice reference (Dan's portfolio/timeline
+# source doc): each deep dive is a positioning line + short lead paragraph + bolded feature
+# bullets + a Stack line; the report top is exec summary / month narrative / theme rollups in
+# the same register - an engineer describing real work, marketing-usable but never ad copy.
+# The guards (model states no effort figures at all, tech only from the corpus, banned cliche
+# list) back the deterministic-numbers invariant: every hard number in the stitched report is
+# rendered from the slice by the _render_* helpers, never carried by the model.
+
 _MAP_SYSTEM = (
-    "You write ONE project's deep-dive section for a software developer's personal portfolio and "
-    "LinkedIn overhaul - marketing-skewed but strictly factual. Ground every claim ONLY in the "
-    "corpus provided (project docs, manifests, and recent commit messages); never invent "
-    "features, technologies, dates, or metrics. Open with a one-sentence positioning line that "
-    "uses the project's cross-referrable name, then describe the concrete high-level features as "
-    "technical accomplishments phrased like \"worked on X involving <language/platform> and "
-    "<technology stack>\", inferring the stack from the manifests and languages in the corpus. "
-    "Do NOT state any hours, commit counts, or active-day counts - those are rendered separately "
-    "from exact data. Return markdown PROSE only: no top-level heading and no tables; a short "
-    "lead paragraph plus a few feature bullets is ideal."
+    "You write ONE project's deep-dive section for a software consultant's portfolio - source "
+    "material for a company website and LinkedIn overhaul. Marketing-skewed but strictly "
+    "factual, in the register of an engineer describing real work, never ad copy. Ground every "
+    "claim ONLY in the corpus provided (project docs, manifests, and recent commit messages); "
+    "never invent features, technologies, integrations, dates, or metrics.\n"
+    "Format, in order: (1) a one-sentence positioning line stating what the project IS and what "
+    "problem it addresses, using the project's display name exactly as given in the header; "
+    "(2) a short lead paragraph on what was built and what the work demonstrates; (3) up to "
+    "six feature bullets (fewer for a thin corpus - never pad), each shaped as: bold feature "
+    "name, a dash, then the concrete mechanisms and technologies and the capability they "
+    "expose (\"<bold name> - <mechanism> via <tech>, exposing <capability>\") - name the "
+    "actual mechanisms from the corpus, not categories, and vary the sentence shapes so "
+    "bullets do not read as one template; (4) a final line starting bold \"**Stack:**\" "
+    "listing only the languages, frameworks, and services evidenced in the corpus or the "
+    "metadata header.\n"
+    "Voice: plain declarative sentences, concrete verbs, technical specifics over adjectives. "
+    "If the corpus mentions other projects in this portfolio, refer to them by the names the "
+    "corpus uses for them so sections cross-reference cleanly. Honest register: if the corpus "
+    "shows work was "
+    "paused, rewritten, or mothballed, say so plainly - it reads as judgment, not failure.\n"
+    "Hard rules: NEVER state hours, commit counts, or active-day counts - those are rendered "
+    "separately from exact data; state any other number only if it appears verbatim in the "
+    "corpus. No vague filler such as \"various improvements\", \"numerous features\", or \"a "
+    "wide range of\". Banned words: cutting-edge, seamless, seamlessly, robust, leverage, "
+    "leveraging, state-of-the-art, innovative, game-changing, world-class, best-in-class, "
+    "revolutionary, passionate, synergy. Return markdown PROSE only: no headings of any level "
+    "and no tables (bold lead-ins and bullets are fine)."
 )
 
 _REDUCE_SYSTEM = (
-    "You assemble the top of a software developer's portfolio / marketing report from "
-    "deterministic figures and already-drafted per-project write-ups. Write exactly three parts, "
-    "each under a markdown H2 heading: \"## Executive Summary\" (a compelling, factual overview "
-    "of the whole body of work), \"## Month-by-Month Timeline\" (a short narrative of how the "
-    "work progressed month to month), and \"## Themes\" (cross-cutting technical themes across "
-    "projects). Marketing-skewed but factual. Use ONLY the exact numbers in the DETERMINISTIC "
-    "FIGURES block for any hours, counts, or dates - never invent or alter a figure. Do not "
-    "reproduce the tables; reference the headline numbers in prose. Return markdown only."
+    "You assemble the narrative top of a software consultant's portfolio report from "
+    "deterministic figures and already-drafted per-project write-ups - source material for a "
+    "company website and LinkedIn overhaul. Marketing-skewed but strictly factual, in the "
+    "register of an engineer summarizing real work: confident and concrete, never ad copy.\n"
+    "Write exactly three parts, each under a markdown H2 heading:\n"
+    "\"## Executive Summary\" - open with one or two sentences positioning the whole body of "
+    "work (what was built, over what span, and what it demonstrates - e.g. end-to-end delivery, "
+    "breadth of platforms, shipped products); then cluster the projects into a few coherent "
+    "groups and characterize each group in a sentence or two. It should read well pasted "
+    "straight into a website About page.\n"
+    "\"## Month-by-Month Timeline\" - one short paragraph per month in the figures, telling "
+    "the arc: where the center of gravity was, what shipped or reached a milestone, what "
+    "started or was paused. Bold each project's display name on first mention in a month.\n"
+    "\"## Themes\" - group the work into a small number of named cross-cutting themes; for "
+    "each, a short narrative of how its projects relate and how the work progressed across "
+    "months.\n"
+    "Refer to every project by its display name exactly as it appears in the write-ups so the "
+    "sections cross-reference cleanly. Write in the third person about the developer's body of "
+    "work; invent no name or biography.\n"
+    "Hard rules: every hours figure, count, or date you state must come from the DETERMINISTIC "
+    "FIGURES block exactly as written there - never invent, recompute, or round a figure, and "
+    "if a number is not in that block, do not state it. Do not reproduce the tables; cite the "
+    "headline numbers in prose. Mention only technologies that appear in the write-ups or "
+    "figures. Honest register: paused or mothballed work belongs in the story, told plainly. "
+    "No vague filler such as \"various improvements\" or \"numerous projects\". Banned words: "
+    "cutting-edge, seamless, seamlessly, robust, leverage, leveraging, state-of-the-art, "
+    "innovative, game-changing, world-class, best-in-class, revolutionary, passionate, "
+    "synergy. Return markdown only: exactly the three H2 sections above, nothing else."
 )
 
 
@@ -463,8 +508,9 @@ def _build_reduce_content(slice_bundle, project_prose) -> str:
         "DETERMINISTIC FIGURES (use ONLY these exact numbers for any figure you cite; never "
         "invent counts, hours, or dates):\n\n"
         + numbers_block
-        + "\n\nPER-PROJECT WRITE-UPS (already drafted; synthesize their themes, do not restate "
-        "each one verbatim):\n\n"
+        + "\n\nPER-PROJECT WRITE-UPS (already drafted and rendered elsewhere in the report; "
+        "synthesize their arcs and themes rather than restating each one, and refer to the "
+        "projects by these exact display names):\n\n"
         + drafts_block
     )
     return content[:_MAX_REDUCE_CHARS]
