@@ -625,7 +625,23 @@ reflects what a project IS and how it changed over time.
       per-file churn over `v_dan_commits` (Dan-credited, windowed, project-filterable; dir bucket computed in
       Python). Local-only (SSH scan.sh) repos stay AGGREGATE-ONLY - subject-only rows, no numstat, no per-file
       rows - and the harvest coverage summary says so.
-- [ ] 7.4 Baseline `project_profiles`: a per-project shape/tech/status snapshot the deep dives anchor to (ticket 52).
+- [x] 7.4 Baseline `project_profiles`: a per-project shape/tech/status snapshot the deep dives anchor to (ticket 52):
+      migration 0009 adds `project_profiles(project_slug PK, generated_utc, corpus_fingerprint, profile_md,
+      sources_json, coverage_json)`. `worklog/profile.py` builds each profile in two halves - DETERMINISTIC
+      extraction (language mix, parsed manifest deps from package.json/requirements.txt/go.mod/pyproject.toml/
+      cargo.toml/*.csproj, a top-level directory sketch, repos+remotes, first/last commit dates, ticket/PR
+      counts) plus ONE smart-tier `report_agent._dispatch` that distills the README + top-value-ranked docs
+      (7.1 `_doc_subrank`) into short profile prose (SAME degradation contract as 6.9 - router down -> deterministic
+      half, never raises). `corpus_fingerprint` is a sha256 over the project's non-excluded `repo_files`
+      blob_shas + commit high-water, so `refresh_profile` is idempotent: an unchanged project regenerates NOTHING
+      and makes zero api-router calls. `refresh_all` runs at the END of a harvest (both `cli.cmd_harvest` and
+      `web._run_harvest`), guarded so a profile failure never fails the harvest. `coverage_json` records the
+      found-vs-missing context (readme, docs count, manifests, commit bodies, file source mirror|ssh|none) so
+      reports SAY "built without README" instead of fabricating. The profile is injected into the map header
+      (`report_agent._build_map_content`, sized out of the corpus budget), attached to each `report.build_slice`
+      project dict, exposed at `GET /api/project/{slug}/profile` (`query.project_profile`), and displayed on the
+      Project Spotlight page. `seed._seed_projects` now `COALESCE`s the description so a NULL from worklog.toml
+      does not wipe the profile-written `projects.description`.
 - [ ] 7.5 `repo_file_versions` index + a doc-evolution slice (diffs derived on demand from the bare mirrors) (ticket 53).
 
 ---

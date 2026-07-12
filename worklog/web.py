@@ -175,6 +175,7 @@ from . import auth
 from . import cli
 from . import db as dbmod
 from . import harvest_run
+from . import profile
 from . import query
 from . import report
 from . import report_agent
@@ -391,6 +392,16 @@ def api_project(
     return query.project(conn, slug, by=by, since=since, until=until)
 
 
+@app.get("/api/project/{slug}/profile")
+def api_project_profile(slug: str, conn: sqlite3.Connection = Depends(get_conn)):
+    """The project's baseline profile (ticket 52, 7.4): {profile_md, coverage, generated_utc} or
+    null when none has been generated yet. A SEPARATE route from api_project above so query.project
+    keeps its locked return shape (a test asserts api_project's body == query.project verbatim).
+    Auto-gated by AuthMiddleware like every other /api route. The Spotlight page renders profile_md
+    plus a short 'what was unavailable' line from coverage."""
+    return query.project_profile(conn, slug)
+
+
 @app.get("/api/simultaneous")
 def api_simultaneous(
     by: str = "week",
@@ -468,6 +479,20 @@ def _run_harvest(
         module = cli._SOURCE_MODULES[name]
         rc = module.main(argv)
         results.append({"source": name, "rc": rc, "ok": rc == 0})
+
+    # Phase 7 (ticket 52, 7.4): regenerate baseline project_profiles for any project whose
+    # corpus_fingerprint changed this harvest - MIRRORS cli.cmd_harvest's post-loop step so a
+    # web-triggered harvest builds profiles identically to a scheduled/CLI one. Fingerprint-gated
+    # + never-raises, wrapped so a profile failure can never fail the harvest or the harvest_runs
+    # recording below. Opens its own conn (each harvester main() opened + closed its own).
+    try:
+        pconn = dbmod.connect(db_path, check_same_thread=False)
+        try:
+            profile.refresh_all(pconn)
+        finally:
+            pconn.close()
+    except Exception:  # noqa: BLE001 - a profile failure must not fail the harvest
+        pass
 
     harvest_run.record(
         db_path,

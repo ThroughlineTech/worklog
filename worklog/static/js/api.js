@@ -113,6 +113,12 @@ export const api = {
     return getJSON(`/api/project/${encodeURIComponent(slug)}`, { by, since, until });
   },
 
+  // GET /api/project/{slug}/profile -> {profile_md, coverage, generated_utc} | null (ticket 52).
+  // null = no baseline profile generated yet; the Spotlight page then renders nothing.
+  projectProfile(slug) {
+    return getJSON(`/api/project/${encodeURIComponent(slug)}/profile`);
+  },
+
   // GET /api/simultaneous?by=&since=&until= -> {by, buckets[], cooccurrence[]}
   simultaneous(by = "week", since = null, until = null) {
     return getJSON("/api/simultaneous", { by, since, until });

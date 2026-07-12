@@ -408,6 +408,7 @@ def build_slice(
                 "tags": tags,
                 "machines": machines,
                 "languages": languages,
+                "profile": query.project_profile(conn, slug),  # ticket 52 (7.4): None when absent
                 "size": {"chars": chars, "est_tokens": chars // 4},
             }
         )

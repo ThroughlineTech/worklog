@@ -30,6 +30,7 @@ from `authored_date_local` after fetching day-granularity rows from `v_daily_pro
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import date, timedelta
 
@@ -715,6 +716,35 @@ def project_list(conn: sqlite3.Connection) -> list[dict]:
         "SELECT project_slug, display_name, family, domain, status FROM projects "
         "ORDER BY project_slug",
     )
+
+
+def project_profile(conn: sqlite3.Connection, slug: str) -> dict | None:
+    """The stored baseline profile for one project (Section 9 / ticket 52, 7.4).
+
+    Returns {"profile_md", "coverage", "generated_utc"} - coverage_json parsed back into a dict
+    (or None if it is absent/unparseable) - or None when the project has no project_profiles row
+    yet. worklog.profile.refresh_all writes these at the end of a harvest for any project whose
+    corpus_fingerprint changed; report.build_slice and web.py's GET /api/project/{slug}/profile
+    both read through here so the profile has a single accessor.
+    """
+    rows = _rows(
+        conn,
+        "SELECT profile_md, coverage_json, generated_utc FROM project_profiles "
+        "WHERE project_slug = ?",
+        (slug,),
+    )
+    if not rows:
+        return None
+    r = rows[0]
+    try:
+        coverage = json.loads(r["coverage_json"]) if r["coverage_json"] else None
+    except (ValueError, TypeError):
+        coverage = None
+    return {
+        "profile_md": r["profile_md"],
+        "coverage": coverage,
+        "generated_utc": r["generated_utc"],
+    }
 
 
 def resolve_projects(

@@ -42,6 +42,7 @@ from . import harvest_git_ssh
 from . import harvest_github
 from . import harvest_plane
 from . import harvest_run
+from . import profile
 from . import query
 
 DEFAULT_DB = "worklog.db"
@@ -415,6 +416,20 @@ def cmd_harvest(args: argparse.Namespace) -> int:
         module = _SOURCE_MODULES[name]
         rc = module.main(argv)
         results.append((name, rc))
+
+    # Phase 7 (ticket 52, 7.4): regenerate the baseline project_profiles for any project whose
+    # corpus_fingerprint changed this harvest. Fingerprint-gated + never-raises, so an unchanged
+    # project costs nothing (zero api-router calls) and a profile failure (router down, malformed
+    # manifest) can NEVER fail the harvest or the harvest_runs recording below. Opens its own conn
+    # (each harvester module.main above opened + closed its own).
+    try:
+        pconn = dbmod.connect(args.db)
+        try:
+            profile.refresh_all(pconn)
+        finally:
+            pconn.close()
+    except Exception as e:  # noqa: BLE001 - a profile failure must not fail the harvest
+        print(f"  profiles: skipped ({e})")
 
     harvest_run.record(
         args.db,

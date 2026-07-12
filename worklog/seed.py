@@ -59,12 +59,19 @@ def _seed_projects(conn: sqlite3.Connection, cfg: dict) -> int:
         slug = proj["slug"]
         # Upsert (not INSERT OR REPLACE) so a re-seed updates the row in place rather than
         # delete+insert - the latter would risk FK-cascading away referencing rows.
+        # description uses COALESCE(excluded, existing) so a NULL from worklog.toml does NOT wipe a
+        # description written by the profile generator (ticket 52, 7.4) - the same
+        # enrichment-preserving pattern store.upsert_repo uses for its remote/name/language columns.
+        # seed runs at the top of EVERY harvester main(), so a plain excluded.description would
+        # re-NULL the profile's baseline blurb on every harvest. The other columns keep the seed as
+        # the source of truth (they are always present in worklog.toml).
         conn.execute(
             "INSERT INTO projects(project_slug, display_name, family, description, status, domain) "
             "VALUES (?,?,?,?,?,?) "
             "ON CONFLICT(project_slug) DO UPDATE SET display_name=excluded.display_name, "
-            "family=excluded.family, description=excluded.description, status=excluded.status, "
-            "domain=excluded.domain",
+            "family=excluded.family, "
+            "description=COALESCE(excluded.description, projects.description), "
+            "status=excluded.status, domain=excluded.domain",
             (
                 slug,
                 proj.get("display_name") or slug,

@@ -12,6 +12,21 @@ import { api } from "../api.js";
 import { chartCard, barChart, dataTable, emptyState, cssVar } from "../charts.js";
 import { buttonGroup, dateRangeControl } from "../filters.js";
 import { hoursFmt, fmtDate, compactNumber } from "../format.js";
+import { renderMarkdown } from "../markdown.js";
+
+// Short "what the profile could NOT be built from" line, from a project_profiles coverage dict
+// (ticket 52, 7.4). Empty string when coverage is absent or complete, so the caller renders no note.
+function profileCoverageNote(coverage) {
+  if (!coverage) return "";
+  const missing = [];
+  if (!coverage.readme_found) missing.push("README");
+  if (!coverage.commit_bodies) missing.push("commit message bodies");
+  if (!coverage.manifests_found || coverage.manifests_found.length === 0)
+    missing.push("dependency manifests");
+  if (coverage.file_source === "none") missing.push("file snapshots");
+  if (missing.length === 0) return "";
+  return "Profile built without " + missing.join(", ") + ".";
+}
 
 export function renderSpotlight(params, query, root) {
   let cancelled = false;
@@ -28,6 +43,35 @@ export function renderSpotlight(params, query, root) {
   sub.className = "page-sub";
   sub.textContent = "Full history for this project.";
   root.appendChild(sub);
+
+  // Baseline project profile (ticket 52, 7.4). WINDOW-INDEPENDENT, so it is fetched ONCE here,
+  // right after the subtitle and OUTSIDE render() (which is re-run on every bucket/date filter
+  // change and clears `body`, not this box). Renders nothing when the project has no profile yet
+  // or the fetch fails - it must never break the page.
+  const profileBox = document.createElement("div");
+  profileBox.className = "project-profile";
+  root.appendChild(profileBox);
+  (async () => {
+    let profile;
+    try {
+      profile = await api.projectProfile(slug);
+    } catch (_) {
+      return;
+    }
+    if (cancelled || !profile || !profile.profile_md) return;
+    const heading = document.createElement("div");
+    heading.className = "section-heading";
+    heading.textContent = "Baseline profile";
+    profileBox.appendChild(heading);
+    profileBox.appendChild(renderMarkdown(profile.profile_md));
+    const note = profileCoverageNote(profile.coverage);
+    if (note) {
+      const p = document.createElement("p");
+      p.className = "page-sub";
+      p.textContent = note;
+      profileBox.appendChild(p);
+    }
+  })();
 
   const filterRow = document.createElement("div");
   filterRow.className = "filter-row";

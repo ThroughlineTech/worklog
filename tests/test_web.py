@@ -1116,3 +1116,87 @@ def test_api_groups_unauthenticated_is_401(tmp_path, monkeypatch):
     client = _client(db_path, monkeypatch)  # never logged in
 
     assert client.get("/api/groups").status_code == 401
+
+
+# ================================================================================= ticket 52
+# 7.4 - GET /api/project/{slug}/profile: the baseline project profile (worklog/profile.py), a
+# SEPARATE route from GET /api/project/{slug} so query.project keeps its locked return shape. Auto-
+# gated by AuthMiddleware like every other /api route; returns the stored row or null when absent.
+
+
+def _seed_profile_row(db_path, slug="pA"):
+    conn = dbmod.connect(db_path)
+    conn.execute(
+        "INSERT INTO project_profiles(project_slug, generated_utc, corpus_fingerprint, "
+        "profile_md, sources_json, coverage_json) VALUES (?,?,?,?,?,?)",
+        (
+            slug,
+            "2026-07-12T00:00:00+00:00",
+            "fp1",
+            "## Project A - baseline profile\n\nAlpha is a tooling project.",
+            json.dumps(["README.md"]),
+            json.dumps({
+                "readme_found": True, "docs_count": 1, "manifests_found": ["package.json"],
+                "commit_bodies": True, "file_source": "mirror",
+            }),
+        ),
+    )
+    conn.commit()
+    conn.close()
+    return db_path
+
+
+def test_api_project_profile_returns_stored(tmp_path, monkeypatch):
+    db_path = _seed_profile_row(_fixture_db(tmp_path))
+    client = _authed_client(db_path, monkeypatch)
+
+    resp = client.get("/api/project/pA/profile")
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["profile_md"].startswith("## Project A - baseline profile")
+    assert body["coverage"]["readme_found"] is True
+    assert body["coverage"]["manifests_found"] == ["package.json"]
+    assert body["generated_utc"] == "2026-07-12T00:00:00+00:00"
+    # matches the query core called directly on the same db
+    conn = _query_conn(db_path)
+    try:
+        expected = query.project_profile(conn, "pA")
+    finally:
+        conn.close()
+    assert body == expected
+
+
+def test_api_project_profile_absent_is_null(tmp_path, monkeypatch):
+    db_path = _fixture_db(tmp_path)  # no project_profiles row
+    client = _authed_client(db_path, monkeypatch)
+
+    resp = client.get("/api/project/pA/profile")
+
+    assert resp.status_code == 200
+    assert resp.json() is None
+
+
+def test_api_project_profile_unauthenticated_is_401(tmp_path, monkeypatch):
+    db_path = _seed_profile_row(_fixture_db(tmp_path))
+    client = _client(db_path, monkeypatch)  # never logged in
+
+    assert client.get("/api/project/pA/profile").status_code == 401
+
+
+def test_api_project_route_shape_unchanged_by_profile_route(tmp_path, monkeypatch):
+    """The base GET /api/project/{slug} must still equal query.project verbatim - the profile
+    lives on a SEPARATE route, so api_project's locked shape is untouched."""
+    db_path = _seed_profile_row(_fixture_db(tmp_path))
+    client = _authed_client(db_path, monkeypatch)
+
+    resp = client.get("/api/project/pA", params={"by": "month"})
+
+    assert resp.status_code == 200
+    conn = _query_conn(db_path)
+    try:
+        expected = query.project(conn, "pA", by="month", since=None, until=None)
+    finally:
+        conn.close()
+    assert resp.json() == expected
+    assert "profile" not in resp.json()  # profile is NOT folded into query.project

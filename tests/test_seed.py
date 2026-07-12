@@ -99,3 +99,35 @@ def test_report_groups_idempotent(tmp_path):
     seedmod.seed(conn, configmod.load())  # re-seed
     after = conn.execute("SELECT COUNT(*) FROM report_groups").fetchone()[0]
     assert before == after  # stable count, no duplicate group rows
+
+
+def test_reseed_preserves_profile_written_description(tmp_path):
+    """Ticket 52 (7.4): _seed_projects now COALESCEs description, so a NULL from worklog.toml does
+    NOT wipe a description written by the profile generator. seed runs at the top of EVERY
+    harvester main(), so a plain excluded.description would re-NULL the profile blurb each harvest.
+    A NON-None toml description still wins (the seed stays source of truth when it has one)."""
+    conn = dbmod.connect(tmp_path / "w.db")
+    dbmod.apply_migrations(conn)
+    cfg_no_desc = {"projects": [{"slug": "pX", "display_name": "Project X"}]}  # description absent
+    with conn:
+        seedmod._seed_projects(conn, cfg_no_desc)
+
+    # the profile generator writes a description
+    conn.execute("UPDATE projects SET description=? WHERE project_slug='pX'", ("profile blurb",))
+    conn.commit()
+
+    # re-seed with a NULL toml description must NOT wipe it
+    with conn:
+        seedmod._seed_projects(conn, cfg_no_desc)
+    assert conn.execute(
+        "SELECT description FROM projects WHERE project_slug='pX'"
+    ).fetchone()[0] == "profile blurb"
+
+    # a NON-None toml description still wins (seed remains authoritative when it provides one)
+    cfg_with_desc = {"projects": [{"slug": "pX", "display_name": "Project X", "description": "toml desc"}]}
+    with conn:
+        seedmod._seed_projects(conn, cfg_with_desc)
+    assert conn.execute(
+        "SELECT description FROM projects WHERE project_slug='pX'"
+    ).fetchone()[0] == "toml desc"
+    conn.close()

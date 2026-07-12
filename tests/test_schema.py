@@ -10,6 +10,8 @@ EXPECTED_TABLES = {
     "repo_files", "plane_comments", "github_tags", "report_groups",
     # Phase 6 follow-up (0006_report_cache.sql, ticket 45) map/reduce response cache.
     "report_cache",
+    # Phase 7 (0009_project_profiles.sql, ticket 52) first-encounter baseline profile.
+    "project_profiles",
 }
 
 # Phase 6 (0005) columns added to existing tables via ALTER TABLE ... ADD COLUMN,

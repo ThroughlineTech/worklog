@@ -631,22 +631,65 @@ def _build_project_corpus(project, budget) -> tuple:
     return corpus, dropped
 
 
+# Defensive cap on the baseline profile text placed in the MAP header (ticket 52, 7.4). The
+# header is sized OUT of the corpus budget, so the profile survives corpus truncation - but a
+# pathological profile must not consume the whole request either, hence this ceiling.
+_MAX_PROFILE_HEADER_CHARS = 4000
+
+
+def _profile_coverage_note(coverage) -> str:
+    """A compact 'what is missing' note from a project_profiles coverage dict, so the model knows
+    what the profile could NOT be built from and does not fabricate it. Kept local (not imported
+    from worklog.profile) so report_agent stays free of that module's import. Empty string for a
+    None/non-dict coverage."""
+    if not isinstance(coverage, dict):
+        return ""
+    missing = []
+    if not coverage.get("readme_found"):
+        missing.append("README not found")
+    if not coverage.get("commit_bodies"):
+        missing.append("no commit message bodies")
+    if not coverage.get("manifests_found"):
+        missing.append("no dependency manifests")
+    if coverage.get("file_source") == "none":
+        missing.append("no file snapshots")
+    return "; ".join(missing) if missing else "full (README, docs, manifests, commit bodies)"
+
+
 def _build_map_content(project, budget) -> tuple:
     """Build the MAP user content for one project, guaranteed <= `budget` chars.
 
-    A compact metadata header (name, cross-ref id, domain, status, languages) plus the
-    budget-bounded corpus. All the instructions live in _MAP_SYSTEM, so the user content is
-    almost entirely corpus - the header is sized out of the budget so header+corpus <= budget.
+    A compact metadata header (name, cross-ref id, domain, status, languages), then - when the
+    project carries a stored baseline profile (ticket 52, 7.4) - the profile_md + a compact
+    coverage note, then the budget-bounded corpus. All the instructions live in _MAP_SYSTEM, so
+    the user content is almost entirely corpus - the header (profile included) is sized out of the
+    budget so header+corpus <= budget, meaning the profile survives corpus truncation.
     """
     slug = project.get("project_slug")
     name = project.get("display_name") or slug
     domain = project.get("domain") or "unspecified"
     status = project.get("status") or "unspecified"
     langs = ", ".join(project.get("languages") or []) or "unspecified"
+
+    profile_block = ""
+    profile = project.get("profile")
+    if isinstance(profile, dict) and profile.get("profile_md"):
+        profile_md = str(profile["profile_md"])[:_MAX_PROFILE_HEADER_CHARS]
+        note = _profile_coverage_note(profile.get("coverage"))
+        profile_block = (
+            "Baseline profile (background on what this project IS - use it to ground the write-up, "
+            "do NOT restate it verbatim):\n"
+            + profile_md
+            + "\n"
+            + (f"Profile coverage: {note}\n" if note else "")
+            + "\n"
+        )
+
     header = (
         f"Project: {name} (cross-ref id: {slug})\n"
         f"Domain: {domain}; Status: {status}; Languages: {langs}\n\n"
-        "Corpus (project docs, manifests, recent commit messages, and ticket / PR / release "
+        + profile_block
+        + "Corpus (project docs, manifests, recent commit messages, and ticket / PR / release "
         "text - ground your write-up ONLY in the text below):\n\n"
     )
     corpus, dropped = _build_project_corpus(project, max(0, budget - len(header)))
