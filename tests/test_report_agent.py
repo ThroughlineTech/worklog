@@ -250,6 +250,131 @@ def test_budget_bounds_content_and_records_dropped():
     assert "pB" not in drops
 
 
+# ------------------------- ticket/PR/release corpus + build-noise filter (ticket 50, 7.2)
+
+
+def test_is_build_noise_positive():
+    # review-bot verdicts, the [implemented_at:] marker, and a synthetic verbatim build brief
+    assert report_agent._is_build_noise("Reviewed: PASS")
+    assert report_agent._is_build_noise("reviewed: rework - see findings")
+    assert report_agent._is_build_noise("did the thing\n\n[implemented_at: 2026-07-10T12:00:00Z]")
+    brief = (
+        "## Scope\nWire the exporter.\n\n## Acceptance criteria\n- [ ] it works\n\n"
+        "[implemented_at: 2026-07-11T09:00:00Z]\nReviewed: PASS\n"
+    )
+    assert report_agent._is_build_noise(brief)
+
+
+def test_is_build_noise_negative():
+    # a genuine human ticket description (resembling ticket 49's real body: ## Acceptance criteria
+    # + - [ ] checklists) must be KEPT - structural markdown alone is never a noise signal
+    human_ticket = (
+        "Ticket 47's investigation found the hollow deep dives were starved by selection.\n\n"
+        "## Acceptance criteria\n"
+        "- [ ] classify_file excludes the agent-tooling dirs\n"
+        "- [ ] docs rank by value within the doc tier\n"
+    )
+    assert not report_agent._is_build_noise(human_ticket)
+    # a normal PR body and a human comment are kept
+    assert not report_agent._is_build_noise("Adds the share button and link modal; fixes CI.")
+    assert not report_agent._is_build_noise("Nice, this looks good. Shipping it.")
+    # empty / whitespace / None is not noise (just yields no body)
+    assert not report_agent._is_build_noise("")
+    assert not report_agent._is_build_noise("   \n  ")
+    assert not report_agent._is_build_noise(None)
+
+
+def _corpus_project():
+    """A project carrying files, commits, tickets (human + build-brief), a PR, and a release."""
+    return {
+        "project_slug": "pA", "display_name": "Project Alpha", "domain": "tooling",
+        "status": "active", "languages": ["Python"],
+        "repo_files": [
+            {"path": "README.md", "lang": "Markdown", "is_doc": 1,
+             "content": "alpha readme narrative"},
+        ],
+        "commits": [
+            {"authored_date_local": "2026-02-03", "subject": "add sharing",
+             "body": "sharing feature body"},
+        ],
+        "tickets": [
+            {"id": "t1", "identifier": "ALPHA-1", "title": "Add sharing", "state": "Done",
+             "description": "Users can share a saved view via a signed link.",
+             "comments": [
+                 {"at_utc": "2026-02-01", "actor": "dan", "body": "Started on this."},
+                 {"at_utc": "2026-02-02", "actor": "build-bot", "body": "reviewed: pass"},
+             ]},
+            {"id": "t2", "identifier": "ALPHA-2", "title": "Wire the exporter", "state": "InReview",
+             "description": "## Scope\nExporter.\n\n[implemented_at: 2026-02-05T10:00:00Z]\n"
+                            "Reviewed: PASS",
+             "comments": []},
+        ],
+        "prs": [
+            {"number": 7, "title": "Sharing UI", "body": "Adds the share button and link modal.",
+             "state": "merged"},
+        ],
+        "issues": [],
+        "tags": [
+            {"name": "v1.0", "is_release": 1, "release_name": "1.0 Sharing",
+             "release_body": "First public release with saved-view sharing."},
+            {"name": "internal", "is_release": 0, "release_name": None, "release_body": None},
+        ],
+    }
+
+
+def test_corpus_includes_tickets_prs_releases_after_files_and_commits():
+    content, dropped = report_agent._build_map_content(_corpus_project(), 20000)
+    assert dropped is None
+    # both ticket one-liners survive (identifier + state + title), even the build-brief ticket
+    assert "[ticket ALPHA-1 (Done)] Add sharing" in content
+    assert "[ticket ALPHA-2 (InReview)] Wire the exporter" in content
+    # the human description, the human comment, the PR title, and the release body are present
+    assert "Users can share a saved view via a signed link." in content
+    assert "[comment dan] Started on this." in content
+    assert "[PR #7 (merged)] Sharing UI" in content
+    assert "First public release with saved-view sharing." in content
+    # the build-brief body and the "reviewed: pass" bot comment are EXCLUDED
+    assert "[implemented_at:" not in content
+    assert "reviewed" not in content.lower()
+    assert "Exporter." not in content  # brief body dropped; only ALPHA-2's one-liner survives
+    # ordering: ticket/PR/release text lands AFTER the file and commit text
+    assert content.index("[file: README.md") < content.index("[commit 2026-02-03]")
+    assert content.index("[commit 2026-02-03]") < content.index("[ticket ALPHA-1")
+    assert content.index("[ticket ALPHA-2") < content.index("[PR #7")
+    assert content.index("[PR #7") < content.index("[release 1.0 Sharing]")
+
+
+def test_dropped_counts_per_kind():
+    # A tight budget that keeps the file + commit chunks but forces every ticket/PR/release to
+    # drop from the tail; the returned dict carries all five per-kind counters.
+    proj = {
+        "project_slug": "pC",
+        "repo_files": [{"path": "R.md", "lang": "md", "is_doc": 1, "content": "aaa"}],
+        "commits": [{"authored_date_local": "2026-02-01", "subject": "c", "body": "bbb"}],
+        "tickets": [
+            {"id": "t1", "identifier": "C-1", "title": "one", "state": "Done",
+             "description": "d" * 50, "comments": []},
+            {"id": "t2", "identifier": "C-2", "title": "two", "state": "Done",
+             "description": "e" * 50, "comments": []},
+        ],
+        "prs": [{"number": 1, "title": "pr one", "body": "f" * 50, "state": "open"}],
+        "issues": [],
+        "tags": [{"name": "v1", "is_release": 1, "release_name": "v1", "release_body": "g" * 50}],
+    }
+    corpus, dropped = report_agent._build_project_corpus(proj, 60)
+    assert "[file: R.md" in corpus and "[commit 2026-02-01]" in corpus
+    assert dropped is not None
+    # the pre-existing keys survive (as 0 here) alongside the three new per-kind counters
+    assert dropped["dropped_files"] == 0
+    assert dropped["dropped_commits"] == 0
+    assert dropped["dropped_tickets"] == 2
+    assert dropped["dropped_prs"] == 1
+    assert dropped["dropped_releases"] == 1
+    assert "ticket(s)" in dropped["note"]
+    assert "PR(s)" in dropped["note"]
+    assert "release(s)" in dropped["note"]
+
+
 # ----------------------------------------------------------------- narrate=False path
 
 

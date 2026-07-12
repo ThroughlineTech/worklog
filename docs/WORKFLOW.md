@@ -605,7 +605,15 @@ reflects what a project IS and how it changed over time.
       (`report.char_budget_{total,min,max}`, code defaults, no seeding) and SCALED by selection size - a
       pool split across the selection, so a single-project deep dive gets ~64-128 KB while a large portfolio
       selection settles back at the 8000-char floor (`store.get_config` + `report_agent._scaled_project_budget`).
-- [ ] 7.2 Ticket + PR/issue corpus into the map prompt with a machine-brief noise filter (ticket 50).
+- [x] 7.2 Ticket + PR/issue corpus into the map prompt with a machine-brief noise filter (ticket 50):
+      `report_agent._build_project_corpus` now appends ticket, then PR, then release chunks AFTER the
+      files and commits it already carried, so the 6.4/6.5 qualitative corpus that build_slice assembled
+      (and previously dropped) reaches the model. A unit-tested `_is_build_noise` gate excludes machine
+      build-pipeline text - review-bot verdicts (`reviewed: pass|rework`), the `[implemented_at:` marker,
+      and verbatim machine briefs keyed on those same markers (conservatively marker-based, so real
+      hand-written tickets that use `## Acceptance criteria` + `- [ ]` are kept). A ticket's identifier +
+      state + title survive as a one-liner even when its body is filtered. The tail-drop mechanism now
+      counts per kind (`dropped_files/commits/tickets/prs/releases`) and the note names every dropped kind.
 - [ ] 7.3 Per-file churn: populate `commit_files` from the numstat `parse_log` currently discards (ticket 51).
 - [ ] 7.4 Baseline `project_profiles`: a per-project shape/tech/status snapshot the deep dives anchor to (ticket 52).
 - [ ] 7.5 `repo_file_versions` index + a doc-evolution slice (diffs derived on demand from the bare mirrors) (ticket 53).

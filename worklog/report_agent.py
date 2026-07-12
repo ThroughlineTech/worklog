@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import sqlite3
 import urllib.error
 from datetime import datetime, timezone
@@ -472,14 +473,53 @@ def render_deterministic(slice_bundle) -> str:
 
 # ---------------------------------------------------------------- map / reduce prompt builders
 
+# Machine markers of the Throughline build CLI's pipeline output (ticket 50). A review-bot
+# verdict ("Reviewed: PASS" / "reviewed: rework ...") and the "[implemented_at:" implementation
+# footer are the two unambiguous machine signatures we filter on. These same markers ALSO serve
+# as the "verbatim machine-written build brief" signature: a ticket DESCRIPTION that carries one
+# is a generated brief, not hand-written prose. The brief heuristic is deliberately MARKER-based
+# and conservative - it does NOT key on structural markdown (`## Acceptance criteria`, `- [ ]`
+# checklists), because this repo's real hand-written tickets use that too (e.g. ticket 49's own
+# body), and dropping a real product doc is worse than keeping a stray brief. Can be tightened
+# once the live corpus is inspected.
+_BUILD_REVIEW_RE = re.compile(r"reviewed:\s*(pass|rework)", re.I)
+_BUILD_IMPL_MARKER = "[implemented_at:"
+
+
+def _is_build_noise(text) -> bool:
+    """True when `text` is machine-generated build-pipeline output to exclude from the corpus.
+
+    Catches a review-bot verdict (`reviewed: pass|rework`, case-insensitive, tolerant of
+    surrounding text/whitespace) and the `[implemented_at:` implementation marker (case-
+    insensitive). A ticket description that carries either is treated as a verbatim build brief
+    and dropped - the marker IS the brief signature (see the module comment above). Conservative
+    by design: structural markdown alone is never a signal. Empty/whitespace text is NOT noise
+    (returns False) - the caller simply emits no body for it.
+    """
+    if not text or not text.strip():
+        return False
+    if _BUILD_IMPL_MARKER.lower() in text.lower():
+        return True
+    if _BUILD_REVIEW_RE.search(text):
+        return True
+    return False
+
 
 def _build_project_corpus(project, budget) -> tuple:
     """Return (corpus_text, dropped_or_None), corpus capped to `budget` chars.
 
     Priority (drop the TAIL, never silently): the already-ranked repo_files (docs -> manifests
-    -> source), then commit subjects+bodies (most-recent-first). Whatever does not fit is dropped
-    and counted by kind so the caller can log it. A single first chunk larger than the whole
-    budget is hard-truncated rather than dropped, so the model still gets some grounding.
+    -> source), then commit subjects+bodies (most-recent-first), then the 6.4/6.5 qualitative
+    corpus - ticket, then PR, then release text (ticket 50). Whatever does not fit is dropped and
+    counted PER KIND so the caller can log it. A single first chunk larger than the whole budget
+    is hard-truncated rather than dropped, so the model still gets some grounding.
+
+    Ticket/PR/release text is the slice's ALREADY-selected text, consumed as-is: build_slice
+    deliberately does NOT date-filter tickets/PRs (a ticket's timestamps are a different axis than
+    commit activity - see report._project_tickets), so this adds no new windowing. Each body is
+    run through the _is_build_noise gate so machine-written briefs and review-bot verdicts never
+    reach the model, but a ticket's identifier/state/title one-liner ALWAYS survives (signal at
+    deep-dive altitude even when the body is generated).
     """
     slug = project.get("project_slug")
     chunks = []  # (kind, text)
@@ -496,11 +536,46 @@ def _build_project_corpus(project, budget) -> tuple:
         if body:
             text += "\n" + body
         chunks.append(("commit", text))
+    for t in project.get("tickets") or []:
+        ident = t.get("identifier") or t.get("id") or ""
+        state = t.get("state") or ""
+        title = t.get("title") or ""
+        # The one-liner ALWAYS survives; the description only if it is not a machine brief.
+        text = f"[ticket {ident} ({state})] {title}"
+        desc = t.get("description") or ""
+        if desc and not _is_build_noise(desc):
+            text += "\n" + desc
+        for cm in t.get("comments") or []:
+            body = cm.get("body") or ""
+            if body and not _is_build_noise(body):  # drops reviewed:pass/rework + [implemented_at:]
+                actor = cm.get("actor") or ""
+                text += f"\n[comment {actor}] {body}"
+        chunks.append(("ticket", text))
+    for p in project.get("prs") or []:
+        number = p.get("number")
+        state = p.get("state") or ""
+        title = p.get("title") or ""
+        text = f"[PR #{number} ({state})] {title}"
+        body = p.get("body") or ""
+        if body and not _is_build_noise(body):
+            text += "\n" + body
+        chunks.append(("pr", text))
+    for tag in project.get("tags") or []:
+        # Only true releases with a real body; non-release tags carry no narrative.
+        if not tag.get("is_release"):
+            continue
+        release_body = tag.get("release_body") or ""
+        if not release_body:
+            continue
+        name = tag.get("release_name") or tag.get("name") or ""
+        text = f"[release {name}]"
+        if not _is_build_noise(release_body):  # release notes are usually human, gate anyway
+            text += "\n" + release_body
+        chunks.append(("release", text))
 
     kept: list = []
     used = 0
-    dropped_files = 0
-    dropped_commits = 0
+    dropped_by_kind: dict = {}
     stop = False
     for kind, text in chunks:
         add = len(text) + (2 if kept else 0)  # 2 = the "\n\n" join
@@ -509,33 +584,48 @@ def _build_project_corpus(project, budget) -> tuple:
             used += add
         else:
             stop = True
-            if kind == "file":
-                dropped_files += 1
-            else:
-                dropped_commits += 1
+            dropped_by_kind[kind] = dropped_by_kind.get(kind, 0) + 1
 
     if not kept and chunks:
         # First chunk alone exceeds the budget: keep a hard-truncated head so there is grounding.
         kind0, text0 = chunks[0]
         kept = [text0[:budget]]
-        if kind0 == "file":
-            dropped_files -= 1
-        else:
-            dropped_commits -= 1
+        dropped_by_kind[kind0] = dropped_by_kind.get(kind0, 0) - 1
 
     corpus = "\n\n".join(kept)
     if len(corpus) > budget:
         corpus = corpus[:budget]
 
+    dropped_files = dropped_by_kind.get("file", 0)
+    dropped_commits = dropped_by_kind.get("commit", 0)
+    dropped_tickets = dropped_by_kind.get("ticket", 0)
+    dropped_prs = dropped_by_kind.get("pr", 0)
+    dropped_releases = dropped_by_kind.get("release", 0)
+
     dropped = None
-    if dropped_files or dropped_commits:
+    if any((dropped_files, dropped_commits, dropped_tickets, dropped_prs, dropped_releases)):
+        # note mentions every non-zero dropped kind, in corpus order (files -> ... -> releases).
+        parts = []
+        for count, label in (
+            (dropped_files, "file(s)"),
+            (dropped_commits, "commit(s)"),
+            (dropped_tickets, "ticket(s)"),
+            (dropped_prs, "PR(s)"),
+            (dropped_releases, "release(s)"),
+        ):
+            if count:
+                parts.append(f"{count} {label}")
         dropped = {
             "project_slug": slug,
             "dropped_commits": dropped_commits,
             "dropped_files": dropped_files,
+            "dropped_tickets": dropped_tickets,
+            "dropped_prs": dropped_prs,
+            "dropped_releases": dropped_releases,
             "note": (
                 f"corpus for {slug} exceeded the {budget}-char project budget; dropped "
-                f"{dropped_files} file(s) and {dropped_commits} commit(s) from the tail"
+                + ", ".join(parts)
+                + " from the tail"
             ),
         }
     return corpus, dropped
@@ -556,8 +646,8 @@ def _build_map_content(project, budget) -> tuple:
     header = (
         f"Project: {name} (cross-ref id: {slug})\n"
         f"Domain: {domain}; Status: {status}; Languages: {langs}\n\n"
-        "Corpus (project docs, manifests, and recent commit messages - ground your write-up "
-        "ONLY in the text below):\n\n"
+        "Corpus (project docs, manifests, recent commit messages, and ticket / PR / release "
+        "text - ground your write-up ONLY in the text below):\n\n"
     )
     corpus, dropped = _build_project_corpus(project, max(0, budget - len(header)))
     content = header + corpus
