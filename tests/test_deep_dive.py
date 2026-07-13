@@ -1195,3 +1195,220 @@ def test_revise_mdx_format_stores_mdx_column(tmp_path):
     fm = yaml.safe_load(_frontmatter_block(row["mdx"]))
     assert fm["title"] == "Project Alpha"               # looked up from the projects table
     conn.close()
+
+
+# =============================================================== brief 08: site content (ticket 64)
+# The site's own published prose about a project (its deep-dive .mdx, project-card .json, and case
+# .json) is read out of repo_files - under the site project's repo_id - as PRIOR ART: the current
+# published framing + a voice reference, CLEARLY distinct from the git corpus (ground truth). A cfg
+# dict is INJECTED so no worklog.toml on disk is touched; the api-router uses the same injected
+# capturing/counting fetch as brief 04 so no network is touched.
+
+# A deep-dive .mdx with a YAML frontmatter carrying date_updated, plus distinctive body markers a
+# test can grep out of the assembled draft user content. ASCII only (dashes stay out of the body).
+_SITE_DIVE_MDX = (
+    "---\n"
+    'title: "Johnny Alpha"\n'
+    "section: \"Project Deep Dives\"\n"
+    "date_updated: 2026-03-05\n"
+    "---\n\n"
+    "PUBLISHED_ALPHA_MARKER - this is the current live framing of Project Alpha.\n"
+)
+_SITE_CARD_JSON = '{"name": "Alpha", "tagline": "CARD_MARKER a solo build"}'
+_SITE_CASE_JSON = '{"case": "CASE_MARKER peak shaver"}'
+
+# Maps the fixture project "pA" to the seeded site files. site_project matches the seeded site repo.
+_SITE_CFG = {
+    "site_content": {
+        "site_project": "throughlinetech-site",
+        "projects": [
+            {
+                "project_slug": "pA",
+                "dive_mdx": "src/content/pages/deep-dives/alpha.mdx",
+                "card_json": "src/content/projects/alpha.json",
+                "case_json": ["src/content/cases/alpha-one.json"],
+            }
+        ],
+    }
+}
+
+
+def _seed_site(conn, *, dive_mdx=_SITE_DIVE_MDX,
+               dive_updated="2026-04-01T00:00:00+00:00"):
+    """Insert a throughlinetech-site project + repo + the three mapped repo_files (dive/card/case)."""
+    conn.execute(
+        "INSERT INTO projects(project_slug, display_name, domain, status) VALUES "
+        "('throughlinetech-site','Throughline website','company web','shipped')"
+    )
+    conn.execute(
+        "INSERT INTO repos(repo_id, project_slug, primary_language, canonical_name, "
+        "github_full_name, remote_url, is_excluded) VALUES "
+        "('r_site','throughlinetech-site','TypeScript','throughlinetech','tl/throughlinetech',"
+        "'https://github.com/tl/throughlinetech',0)"
+    )
+    conn.executemany(
+        "INSERT INTO repo_files(repo_id, path, blob_sha, lang, content, is_doc, updated_utc) VALUES "
+        "(?,?,?,?,?,?,?)",
+        [
+            ("r_site", "src/content/pages/deep-dives/alpha.mdx", "sm", "MDX", dive_mdx, 1,
+             dive_updated),
+            ("r_site", "src/content/projects/alpha.json", "sc", "JSON", _SITE_CARD_JSON, 0,
+             dive_updated),
+            ("r_site", "src/content/cases/alpha-one.json", "sk", "JSON", _SITE_CASE_JSON, 0,
+             dive_updated),
+        ],
+    )
+    conn.commit()
+
+
+# --------------------------- AC: a MAPPED project receives its site mdx as prior art in the draft
+
+
+def test_draft_includes_site_content_as_prior_art(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    _seed_site(conn)
+    captured = []
+    draft(conn, "pA", make_params(), "", cfg=_SITE_CFG,
+          apirouter_url="http://x", fetch=_capturing_fetch(captured))
+    content = captured[0]
+    # The site prose rode into the draft user content...
+    assert "PUBLISHED_ALPHA_MARKER" in content          # the deep-dive mdx body
+    assert "CARD_MARKER" in content                      # the project-card json
+    assert "CASE_MARKER" in content                      # the case-study json
+    # ... under a PRIOR-ART label that is VISIBLY DISTINCT from the ground-truth corpus label.
+    assert "PRIOR ART" in content
+    assert "current published framing" in content.lower()
+    assert "voice reference" in content.lower()
+    corpus_label = "Corpus (ground the write-up ONLY in the text below)"
+    assert corpus_label in content
+    # prior art is placed BEFORE the corpus label (distinct section, not part of the ground truth).
+    assert content.index("PRIOR ART") < content.index(corpus_label)
+    conn.close()
+
+
+# --------------------------- AC: an UNMAPPED project runs normally, no site content, no error
+
+
+def test_draft_unmapped_project_has_no_site_content_and_no_error(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    _seed_site(conn)
+    captured = []
+    # cfg maps "other", not "pA": pA is unmapped -> no site content, and no error.
+    cfg = {"site_content": {"site_project": "throughlinetech-site",
+                            "projects": [{"project_slug": "other",
+                                          "dive_mdx": "x.mdx"}]}}
+    result = draft(conn, "pA", make_params(), "", cfg=cfg,
+                   apirouter_url="http://x", fetch=_capturing_fetch(captured))
+    assert "PRIOR ART" not in captured[0]
+    assert result["markdown"]                            # the run completed normally
+    conn.close()
+
+
+def test_draft_no_site_content_config_at_all_runs_normally(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    captured = []
+    # cfg has no [site_content] table -> load returns None, draft proceeds with no site block.
+    result = draft(conn, "pA", make_params(), "", cfg={},
+                   apirouter_url="http://x", fetch=_capturing_fetch(captured))
+    assert "PRIOR ART" not in captured[0]
+    assert result["markdown"]
+    conn.close()
+
+
+# --------------------------- AC: recon reports the published-dive existence + date (mapped vs not)
+
+
+def test_recon_reports_published_dive_for_mapped_project(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    _seed_site(conn)
+    result = recon(conn, "pA", cfg=_SITE_CFG, env_path=str(tmp_path / "none.env"))
+    pd = result["published_dive"]
+    assert pd["exists"] is True
+    assert pd["updated"] == "2026-03-05"                 # from the mdx frontmatter date_updated
+    assert pd["path"] == "src/content/pages/deep-dives/alpha.mdx"
+    # the field round-trips through the stored recon JSON (reconstructable by id).
+    stored = json.loads(store.get_dive(conn, result["dive_id"])["markdown"])
+    assert stored["published_dive"]["exists"] is True
+    conn.close()
+
+
+def test_recon_reports_no_published_dive_for_unmapped_project(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    # cfg=None -> the real worklog.toml is read; "pA" is not mapped there -> no published dive.
+    result = recon(conn, "pA", env_path=str(tmp_path / "none.env"))
+    assert result["published_dive"] == {"exists": False, "updated": None, "path": None}
+    conn.close()
+
+
+# --------------------------- loader unit behavior: fallback date, missing file, unmapped
+
+
+def test_load_site_content_falls_back_to_harvest_timestamp(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    # A dive mdx whose frontmatter carries NO date_updated -> the harvest timestamp is used instead.
+    no_date_mdx = "---\ntitle: x\n---\n\nbody only, no updated date\n"
+    _seed_site(conn, dive_mdx=no_date_mdx, dive_updated="2026-05-09T00:00:00+00:00")
+    site = deep_dive.load_site_content(conn, "pA", cfg=_SITE_CFG)
+    assert site["published_dive"]["exists"] is True
+    assert site["published_dive"]["updated"] == "2026-05-09T00:00:00+00:00"
+    conn.close()
+
+
+def test_load_site_content_missing_file_degrades_not_error(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    conn.execute(
+        "INSERT INTO projects(project_slug, display_name) VALUES ('throughlinetech-site','Site')"
+    )
+    conn.execute(
+        "INSERT INTO repos(repo_id, project_slug, canonical_name, is_excluded) VALUES "
+        "('r_s3','throughlinetech-site','throughlinetech',0)"
+    )
+    conn.commit()
+    # The mapped path is not harvested: the dive degrades to ABSENT content, exists is False, no error.
+    cfg = {"site_content": {"site_project": "throughlinetech-site",
+                            "projects": [{"project_slug": "pA", "dive_mdx": "missing.mdx"}]}}
+    site = deep_dive.load_site_content(conn, "pA", cfg=cfg)
+    assert site is not None
+    assert site["dive"] is None
+    assert site["published_dive"]["exists"] is False
+    conn.close()
+
+
+def test_load_site_content_unmapped_returns_none(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    # slug not in projects -> None; no site_content table at all -> None.
+    empty = {"site_content": {"site_project": "throughlinetech-site", "projects": []}}
+    assert deep_dive.load_site_content(conn, "pA", cfg=empty) is None
+    assert deep_dive.load_site_content(conn, "pA", cfg={}) is None
+    conn.close()
+
+
+def test_load_site_content_excluded_site_repo_yields_no_files(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    conn.execute(
+        "INSERT INTO projects(project_slug, display_name) VALUES ('throughlinetech-site','Site')"
+    )
+    # An EXCLUDED site repo must not contribute files: exists degrades to False.
+    conn.execute(
+        "INSERT INTO repos(repo_id, project_slug, canonical_name, is_excluded) VALUES "
+        "('r_exsite','throughlinetech-site','throughlinetech',1)"
+    )
+    conn.execute(
+        "INSERT INTO repo_files(repo_id, path, blob_sha, lang, content, is_doc) VALUES "
+        "('r_exsite','d.mdx','s','MDX','---\ndate_updated: 2026-01-01\n---\nbody',1)"
+    )
+    conn.commit()
+    cfg = {"site_content": {"site_project": "throughlinetech-site",
+                            "projects": [{"project_slug": "pA", "dive_mdx": "d.mdx"}]}}
+    site = deep_dive.load_site_content(conn, "pA", cfg=cfg)
+    assert site["published_dive"]["exists"] is False     # the excluded repo does not contribute
+    conn.close()

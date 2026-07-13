@@ -50,6 +50,7 @@ import re
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timezone
 
+from . import config as configmod
 from . import profile
 from . import query
 from . import report
@@ -392,6 +393,181 @@ def build_system_prompt(params) -> str:
     return "\n\n".join(layers)
 
 
+# ========================================================= site content (brief 08, ticket 64)
+# A deep-dive run may read the SITE'S OWN published prose about a project - its deep-dive .mdx, its
+# project-card .json, and any case .json - as PRIOR ART: the CURRENT PUBLISHED FRAMING and a VOICE
+# REFERENCE, CLEARLY distinct from the git corpus (which is the ground truth). Those files are already
+# harvested into repo_files under the site project's repo_id(s) (the [site_content].site_project); this
+# loader pulls them out BY PATH and hands them to recon() and draft() labelled as prior art, never as
+# source truth. recon() additionally reports whether a published dive already exists for a project and
+# when it was last updated. NEVER raises: any missing config/table/row degrades to None (unmapped) or
+# to absent content, so an UNMAPPED project runs normally with no site content and no error.
+
+# The site's published deep dives, project cards, and case studies are the CURRENT published framing
+# and a voice reference - NOT source truth. The size cap keeps this block from crowding out the
+# ground-truth corpus (it is sized out of the same budget as the rest of the header).
+_SITE_CONTENT_CAP = 12000
+
+# Parses `date_updated: 2026-03-05` out of a deep-dive .mdx YAML frontmatter block. A ONE-FIELD reader
+# on purpose - brief 09/ticket 65 owns full frontmatter/origin/visibility extraction; here we need only
+# the last-updated date, so this deliberately is NOT a general MDX parser.
+_FRONTMATTER_DATE_RE = re.compile(r"(?m)^date_updated:\s*(\d{4}-\d{2}-\d{2})\b")
+
+
+def _dive_last_updated(content, updated_utc):
+    """The published dive's last-updated value: the mdx frontmatter `date_updated` when present, else
+    the repo_files harvest timestamp (`updated_utc`), else None. A tiny one-field frontmatter read, not
+    a general parser; never raises."""
+    if content:
+        m = _FRONTMATTER_DATE_RE.search(content)
+        if m:
+            return m.group(1)
+    return updated_utc or None
+
+
+def _site_repo_ids(conn, site_project) -> list:
+    """Non-excluded repo_ids for the configured site project, or [] on any failure (a missing repos
+    table or an empty result). Mirrors report._project_repo_files' repo-resolution query."""
+    if not site_project:
+        return []
+    try:
+        rows = conn.execute(
+            "SELECT repo_id FROM repos WHERE project_slug = ? AND is_excluded = 0",
+            (site_project,),
+        ).fetchall()
+    except Exception:  # noqa: BLE001 - a missing repos table degrades to no site content
+        return []
+    return [r[0] for r in rows if r[0]]
+
+
+def _site_file(conn, repo_ids, path) -> tuple:
+    """(content, updated_utc) for the first repo_files row whose path matches `path` under any of the
+    site repo_ids, or (None, None) when the path is not harvested. A mapped path with no matching row
+    is ABSENT content, NOT an error. Never raises."""
+    if not repo_ids or not path:
+        return None, None
+    placeholders = ",".join("?" for _ in repo_ids)
+    try:
+        row = conn.execute(
+            "SELECT content, updated_utc FROM repo_files "
+            f"WHERE path = ? AND repo_id IN ({placeholders}) LIMIT 1",
+            (path, *repo_ids),
+        ).fetchone()
+    except Exception:  # noqa: BLE001 - a missing repo_files table degrades to absent content
+        return None, None
+    if row is None:
+        return None, None
+    return row[0], row[1]
+
+
+def load_site_content(conn, slug, *, cfg=None) -> dict | None:
+    """The site's own published prose about `slug` - its deep-dive .mdx, project-card .json, and any
+    case .json - pulled out of repo_files as PRIOR ART for a deep dive, or None when the project is not
+    mapped in the [site_content] config (an UNMAPPED project runs normally with NO site content).
+
+    Config: `cfg` (a tomllib dict) is used as-is when given, else config.load() reads the repo-root
+    worklog.toml (the injectable `cfg` lets tests supply a dict without touching disk). The mapping is
+    the [site_content] table: a `site_project` scalar (the worklog slug whose repo hosts the files) plus
+    a `projects` array-of-tables keyed on `project_slug`, each carrying `dive_mdx`, an optional
+    `card_json`, and an optional `case_json` list.
+
+    Returns {"dive": {"path","content","updated"} or None, "card": {...} or None,
+    "cases": [ {...}, ... ], "published_dive": {"exists": bool, "updated": <date or ts>, "path": <path>}}.
+    published_dive.exists is True ONLY when the dive_mdx path resolved to real harvested content; its
+    `updated` is the frontmatter date_updated, else the harvest timestamp, else None.
+
+    NEVER raises: a missing/unreadable config, a missing repos/repo_files table, or an unharvested path
+    all degrade to None or to absent content - never an exception (an unmapped project must run normally
+    with no site content and no error)."""
+    try:
+        cfg = cfg if cfg is not None else configmod.load()
+    except Exception as e:  # noqa: BLE001 - an unreadable config is not an error here; no site content
+        _log.warning("deep_dive: site content config load failed for %s: %s", slug, e)
+        return None
+    try:
+        sc = cfg.get("site_content") if isinstance(cfg, dict) else None
+        if not sc:
+            return None
+        site_project = sc.get("site_project")
+        mapping = None
+        for entry in sc.get("projects") or []:
+            if isinstance(entry, dict) and entry.get("project_slug") == slug:
+                mapping = entry
+                break
+        if mapping is None:
+            return None
+
+        repo_ids = _site_repo_ids(conn, site_project)
+
+        dive_path = mapping.get("dive_mdx")
+        dive = None
+        if dive_path:
+            content, updated = _site_file(conn, repo_ids, dive_path)
+            if content is not None:
+                dive = {"path": dive_path, "content": content, "updated": updated}
+
+        card_path = mapping.get("card_json")
+        card = None
+        if card_path:
+            content, updated = _site_file(conn, repo_ids, card_path)
+            if content is not None:
+                card = {"path": card_path, "content": content, "updated": updated}
+
+        cases = []
+        for cpath in mapping.get("case_json") or []:
+            if not cpath:
+                continue
+            content, updated = _site_file(conn, repo_ids, cpath)
+            if content is not None:
+                cases.append({"path": cpath, "content": content, "updated": updated})
+
+        published_dive = {
+            "exists": dive is not None,
+            "updated": _dive_last_updated(dive["content"], dive["updated"]) if dive else None,
+            "path": dive_path,
+        }
+        return {"dive": dive, "card": card, "cases": cases, "published_dive": published_dive}
+    except Exception as e:  # noqa: BLE001 - never raise; degrade to no site content
+        _log.warning("deep_dive: site content load failed for %s: %s", slug, e)
+        return None
+
+
+def _site_content_block(site) -> str:
+    """The labelled PRIOR-ART site-content block for the draft header, or "" when there is no site
+    content. Renders the project's CURRENTLY PUBLISHED prose (deep-dive mdx, then project card, then any
+    case studies) under a header that is VISIBLY DISTINCT from the ground-truth corpus label: this is
+    the current published framing and a VOICE REFERENCE, NOT source truth, and a rewrite may contradict
+    it ONLY where the newer corpus shows it is out of date. Bounded to _SITE_CONTENT_CAP chars total
+    (with an explicit truncation note) so it never crowds out the actual corpus. Never raises."""
+    if not site:
+        return ""
+    parts = []
+    dive = site.get("dive") if isinstance(site, dict) else None
+    if dive and dive.get("content"):
+        parts.append("[published deep-dive mdx: " + (dive.get("path") or "") + "]\n" + dive["content"])
+    card = site.get("card") if isinstance(site, dict) else None
+    if card and card.get("content"):
+        parts.append("[project card json: " + (card.get("path") or "") + "]\n" + card["content"])
+    for case in (site.get("cases") if isinstance(site, dict) else None) or []:
+        if isinstance(case, dict) and case.get("content"):
+            parts.append("[case study json: " + (case.get("path") or "") + "]\n" + case["content"])
+    if not parts:
+        return ""
+    body = "\n\n".join(parts)
+    note = ""
+    if len(body) > _SITE_CONTENT_CAP:
+        body = body[:_SITE_CONTENT_CAP].rstrip()
+        note = "\n\n(prior-art site content truncated to fit)"
+    header = (
+        "PRIOR ART - the site's CURRENTLY PUBLISHED prose about this project (its live deep-dive page, "
+        "project card, and any case studies). This is the CURRENT PUBLISHED FRAMING and a VOICE "
+        "REFERENCE, NOT source truth - the corpus below is the ground truth. Match its voice, but a "
+        "rewrite may CONTRADICT this published text ONLY where the newer corpus shows it is out of "
+        "date. Do NOT treat any claim here as a fact to reproduce unless the corpus also supports it.\n\n"
+    )
+    return header + body + note + "\n\n"
+
+
 # ============================================================== recon-pass (brief 03, Plan A)
 # recon() is the fast, cheap-dispatch structured read of one project. It reads the STORED baseline
 # profile (query.project_profile / query.project / store.get_seed), NOT the repo and NOT
@@ -617,6 +793,7 @@ def recon(
     no_cache: bool = False,
     now_utc=None,
     progress=None,
+    cfg=None,
 ) -> dict:
     """A fast, cheap-dispatch structured read of ONE project for a deep dive (brief 03).
 
@@ -685,6 +862,18 @@ def recon(
         "gaps": _build_gaps(seed, profile_present, coverage, visibility_guess),
         "positioning": _positioning_fallback(profile_md, display_name),
     }
+
+    # Published-dive prior art (ticket 64): whether the site ALREADY publishes a deep dive for this
+    # project and when it was last updated. load_site_content never raises, but wrap defensively so a
+    # surprise still degrades to "no published dive" rather than failing the recon (never-raises).
+    published_dive = {"exists": False, "updated": None, "path": None}
+    try:
+        site = load_site_content(conn, slug, cfg=cfg)
+        if site and site.get("published_dive"):
+            published_dive = site["published_dive"]
+    except Exception as e:  # noqa: BLE001 - never raise; degrade to no published dive
+        _log.warning("deep_dive: recon published-dive read failed for %s: %s", slug, e)
+    result["published_dive"] = published_dive
 
     # ---------------------------------------- prose half (optional, cached, NEVER raises) -----
     # Copies generate_report's cached_dispatch shape: resolve router -> dispatch_enabled = bool(url);
@@ -875,12 +1064,14 @@ def _origin_block(seed) -> str:
     )
 
 
-def _build_draft_content(conn, slug, project, recon_id, budget) -> tuple:
+def _build_draft_content(conn, slug, project, recon_id, budget, site=None) -> tuple:
     """Assemble the draft USER CONTENT, sizing the HEADER out of `budget` so it survives corpus
     truncation (mirrors report_agent._build_map_content). Order: SEED first (the only admissible
     origin, or the not-on-file instruction), then a compact metadata line, then the prior RECON
-    summary (when recon_id is given), then the budget-bounded CORPUS last under a ground-truth
-    label. Returns (content <= budget chars, dropped_or_None, seed)."""
+    summary (when recon_id is given), then the labelled PRIOR-ART site content (when the project is
+    mapped in [site_content] - the current published framing + a voice reference, distinct from the
+    corpus), then the budget-bounded CORPUS last under a ground-truth label. Returns
+    (content <= budget chars, dropped_or_None, seed)."""
     seed = store.get_seed(conn, slug)
     origin_block = _origin_block(seed)
 
@@ -895,9 +1086,13 @@ def _build_draft_content(conn, slug, project, recon_id, budget) -> tuple:
 
     recon_block = _recon_context_block(conn, recon_id) if recon_id is not None else ""
 
+    # PRIOR ART (ticket 64): the site's currently published prose, AFTER the recon and BEFORE the
+    # ground-truth corpus label, so it is visibly distinct from the corpus it must not be confused with.
+    site_block = _site_content_block(site)
+
     corpus_label = "Corpus (ground the write-up ONLY in the text below):\n\n"
 
-    header = origin_block + meta_line + recon_block + corpus_label
+    header = origin_block + meta_line + recon_block + site_block + corpus_label
     corpus, dropped = report_agent._build_project_corpus(project, max(0, budget - len(header)))
     content = header + corpus
     return content[:budget], dropped, seed
@@ -1406,6 +1601,7 @@ def draft(
     no_cache=False,
     now_utc=None,
     progress=None,
+    cfg=None,
 ) -> dict:
     """Turn ONE project's full corpus + its recon, seed, params, and steer into a deep dive.
 
@@ -1447,7 +1643,12 @@ def draft(
     )
     project = (slice_bundle.get("projects") or [{}])[0]
 
-    user_content, dropped, _seed = _build_draft_content(conn, slug, project, recon_id, effective)
+    # Load the site's published prose about this project (None when unmapped) and thread it into the
+    # header as a labelled PRIOR-ART block. load_site_content never raises.
+    site = load_site_content(conn, slug, cfg=cfg)
+    user_content, dropped, _seed = _build_draft_content(
+        conn, slug, project, recon_id, effective, site
+    )
 
     system = build_system_prompt(p)
     mt = max_tokens or max_tokens_for(p)
