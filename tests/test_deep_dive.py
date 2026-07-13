@@ -12,8 +12,9 @@ import urllib.error
 from worklog import db as dbmod
 from worklog import deep_dive
 from worklog import report as reportmod
+from worklog import report_agent
 from worklog import store
-from worklog.deep_dive import build_system_prompt, make_params, max_tokens_for, recon
+from worklog.deep_dive import build_system_prompt, draft, make_params, max_tokens_for, recon, revise
 
 
 _VIS_MARKERS = {
@@ -491,4 +492,277 @@ def test_recon_visibility_guess_annotates_outline(tmp_path):
     assert result["visibility_guess"] == "private-active"
     what = next(s for s in result["outline"] if s["title"] == "What it does")
     assert "no architecture" in what["note"].lower()
+    conn.close()
+
+
+# =============================================================== brief 04: draft() + revise()
+# Reuses the brief-03 _seed fixture (projects/repos/repo_files/commits/profile/seed) - it is
+# already a real single-project corpus, so report.build_slice(projects=["pA"]) returns a populated
+# project dict. The api-router is exercised with an injected fetch that captures
+# body["messages"][0]["content"] (the Messages envelope, exactly as tests/test_report_agent.py),
+# so no network is touched and the seed/recon/corpus assembly and the cache/never-raises
+# acceptances are asserted directly off the dispatched user content and call counts.
+
+
+def _capturing_fetch(captured, text="A deep dive about Project Alpha."):
+    """Records each dispatched user content (messages[0].content) and replies with `text`."""
+    def fake_fetch(url, body, headers, timeout):
+        captured.append(body["messages"][0]["content"])
+        return _messages_reply(text)
+    return fake_fetch
+
+
+def _draft_dive_count(conn, slug="pA"):
+    return conn.execute(
+        "SELECT COUNT(*) FROM deep_dives WHERE project_slug=? AND kind='draft'", (slug,)
+    ).fetchone()[0]
+
+
+# --------------------------- AC1: draft consumes the FULL single-project budget, not the floor
+
+
+def test_draft_uses_full_single_project_budget_not_floor(tmp_path, monkeypatch):
+    conn = _db(tmp_path)
+    _seed(conn)
+    captured_budget = {}
+    scaled_ns = []
+    real_corpus = report_agent._build_project_corpus
+    real_scaled = report_agent._scaled_project_budget
+
+    def spy_corpus(project, budget):
+        captured_budget["budget"] = budget
+        return real_corpus(project, budget)
+
+    def spy_scaled(conn_, n):
+        scaled_ns.append(n)
+        return real_scaled(conn_, n)
+
+    monkeypatch.setattr(report_agent, "_build_project_corpus", spy_corpus)
+    monkeypatch.setattr(report_agent, "_scaled_project_budget", spy_scaled)
+
+    draft(conn, "pA", make_params(), "keep it tight",
+          apirouter_url="http://x", fetch=_capturing_fetch([]))
+
+    # draft asked _scaled_project_budget for the SINGLE-project pool (n=1), not a portfolio split.
+    assert scaled_ns == [1], scaled_ns
+    # The budget handed to the corpus builder is that full pool (>> the 8000 floor), minus only a
+    # small header carved out of it - never the flat 8000-char floor.
+    assert captured_budget["budget"] > 8000
+    assert real_scaled(conn, 1) > 100000                      # the single-project cap
+    assert real_scaled(conn, 1) - captured_budget["budget"] < 5000  # only the header was removed
+    conn.close()
+
+
+# --------------------------- AC2: a draft WITH a seed reproduces the seeded origin verbatim
+
+
+def test_draft_with_seed_reproduces_origin_and_forbids_others(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn, origin_note="Started as a scratch tool for my own workflow.")
+    captured = []
+    result = draft(conn, "pA", make_params(), "lead with the origin",
+                   apirouter_url="http://x", fetch=_capturing_fetch(captured))
+    assert len(captured) == 1
+    content = captured[0]
+    assert "Started as a scratch tool for my own workflow." in content  # verbatim seed origin
+    assert "only admissible origin" in content.lower()                  # the honesty instruction
+    assert result["kind"] == "draft"
+    assert result["markdown"]
+    conn.close()
+
+
+# --------------------------- AC3: a draft with NO seed instructs "origin not on file, do not invent"
+
+
+def test_draft_without_seed_instructs_no_invention(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn, with_seed=False)
+    captured = []
+    draft(conn, "pA", make_params(), "",
+          apirouter_url="http://x", fetch=_capturing_fetch(captured))
+    content = captured[0].lower()
+    assert "no origin story is on file" in content   # the origin is not on file
+    assert "do not invent" in content                # ... and the model must not invent one
+    assert "not yet recorded" in content
+    conn.close()
+
+
+# --------------------------- AC4: revise makes NO call to build_slice
+
+
+def test_revise_makes_no_build_slice_call(tmp_path, monkeypatch):
+    conn = _db(tmp_path)
+    _seed(conn)
+    first = draft(conn, "pA", make_params(), "v1",
+                  apirouter_url="http://x", fetch=_capturing_fetch([]))
+
+    def _boom(*a, **k):
+        raise AssertionError("revise must not call report.build_slice")
+
+    monkeypatch.setattr(reportmod, "build_slice", _boom)
+    captured = []
+    rev = revise(conn, first["dive_id"], "make it shorter",
+                 apirouter_url="http://x", fetch=_capturing_fetch(captured))
+
+    assert rev["kind"] == "revision"
+    row = store.get_dive(conn, rev["dive_id"])
+    assert row["parent_id"] == first["dive_id"]
+    # The revise content is the PARENT markdown + the new steer, and no corpus was rebuilt.
+    assert "A deep dive about Project Alpha." in captured[0]  # parent markdown replayed in
+    assert "make it shorter" in captured[0]                   # the new steer
+    conn.close()
+
+
+# --------------------------- AC5: a second IDENTICAL draft is a cache hit (zero api calls)
+
+
+def test_draft_identical_second_call_hits_cache(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    calls = []
+    fetch = _counting_fetch(calls, text="Deep dive prose about Alpha.")
+
+    first = draft(conn, "pA", make_params(), "same steer",
+                  apirouter_url="http://x", fetch=fetch)
+    assert len(calls) == 1                                    # one dispatch on the miss
+
+    second = draft(conn, "pA", make_params(), "same steer",
+                   apirouter_url="http://x", fetch=fetch)
+    assert len(calls) == 1, "second identical draft must be a cache HIT (no api call)"
+    assert second["markdown"] == first["markdown"]           # replayed verbatim
+
+    # Both calls still write a draft dive row; only the api call is cached.
+    assert _draft_dive_count(conn) == 2
+    conn.close()
+
+
+# --------------------------- AC6: an unreachable router leaves the run without prose, no raise
+
+
+def test_draft_unreachable_router_no_prose_no_raise(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    calls = []
+    result = draft(conn, "pA", make_params(), "x",
+                   apirouter_url="http://x", fetch=_raising_fetch(calls))
+    assert len(calls) == 1                 # it did attempt one dispatch
+    assert not result["markdown"]          # None/empty - degraded
+    assert result["narrated"] == 0
+    assert _draft_dive_count(conn) == 1    # the row is still written
+    conn.close()
+
+
+def test_draft_unconfigured_router_no_prose_no_dispatch(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    # No apirouter_url and a nonexistent env file -> the router never resolves; no dispatch.
+    result = draft(conn, "pA", make_params(), "x", env_path=str(tmp_path / "none.env"))
+    assert not result["markdown"]
+    assert result["narrated"] == 0
+    assert _draft_dive_count(conn) == 1
+    conn.close()
+
+
+# --------------------------- draft row shape, recon context, and error surfaces
+
+
+def test_draft_writes_row_with_expected_shape(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    result = draft(conn, "pA", make_params(length="short"), "tight",
+                   apirouter_url="http://x", fetch=_capturing_fetch([]))
+    row = store.get_dive(conn, result["dive_id"])
+    assert row["kind"] == "draft"
+    assert row["parent_id"] is None
+    assert row["narrated"] == 1
+    assert row["prompt_version"] == deep_dive.PROMPT_VERSION
+    assert row["steer"] == "tight"
+    stored_params = json.loads(row["params_json"])
+    assert stored_params["length"] == "short"
+    assert stored_params["steer"] == "tight"            # steer rode into the params
+    assert row["corpus_fingerprint"]                    # a real fingerprint was stamped
+    conn.close()
+
+
+def test_draft_includes_prior_recon_context(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    rec = recon(conn, "pA", env_path=str(tmp_path / "none.env"))
+    captured = []
+    draft(conn, "pA", make_params(), "", recon_id=rec["dive_id"],
+          apirouter_url="http://x", fetch=_capturing_fetch(captured))
+    content = captured[0]
+    assert "recon" in content.lower()                   # labelled as a prior recon
+    assert rec["positioning"][:20] in content           # the recon positioning rode in as context
+    conn.close()
+
+
+def test_draft_unknown_slug_surfaces_build_slice_valueerror(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    try:
+        draft(conn, "nope", make_params(), "", env_path=str(tmp_path / "none.env"))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError for an unknown slug (from build_slice)")
+    conn.close()
+
+
+def test_draft_accepts_partial_kwargs_dict_as_params(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    # A partial-kwargs dict must normalize via _as_params, filling defaults.
+    result = draft(conn, "pA", {"visibility": "private-active"}, "hush",
+                   apirouter_url="http://x", fetch=_capturing_fetch([]))
+    stored = json.loads(store.get_dive(conn, result["dive_id"])["params_json"])
+    assert stored["visibility"] == "private-active"
+    assert stored["length"] == "medium"                 # default filled
+    conn.close()
+
+
+# --------------------------- revise: params inheritance, overrides, and error surfaces
+
+
+def test_revise_inherits_parent_params_and_applies_overrides(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    first = draft(conn, "pA", make_params(length="long", register="technical"), "v1",
+                  apirouter_url="http://x", fetch=_capturing_fetch([]))
+    rev = revise(conn, first["dive_id"], "shorter please",
+                 params_overrides={"length": "short"},
+                 apirouter_url="http://x", fetch=_capturing_fetch([]))
+    stored = json.loads(store.get_dive(conn, rev["dive_id"])["params_json"])
+    assert stored["length"] == "short"          # override applied
+    assert stored["register"] == "technical"    # inherited from the parent
+    assert stored["steer"] == "shorter please"  # new steer set
+    assert rev["dropped"] is None               # revise never carries a corpus-drop note
+    conn.close()
+
+
+def test_revise_missing_dive_raises_valueerror(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    try:
+        revise(conn, 999999, "anything", env_path=str(tmp_path / "none.env"))
+    except ValueError as e:
+        assert "999999" in str(e)
+    else:
+        raise AssertionError("expected ValueError for a missing dive id")
+    conn.close()
+
+
+def test_revise_unreachable_router_degrades_and_still_writes_row(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    first = draft(conn, "pA", make_params(), "v1",
+                  apirouter_url="http://x", fetch=_capturing_fetch([]))
+    calls = []
+    rev = revise(conn, first["dive_id"], "shorter",
+                 apirouter_url="http://x", fetch=_raising_fetch(calls))
+    assert len(calls) == 1
+    assert not rev["markdown"]                  # degraded to no prose
+    assert rev["narrated"] == 0
+    row = store.get_dive(conn, rev["dive_id"])
+    assert row["kind"] == "revision" and row["parent_id"] == first["dive_id"]
     conn.close()

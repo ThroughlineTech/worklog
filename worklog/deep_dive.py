@@ -52,6 +52,7 @@ from datetime import datetime, timezone
 
 from . import profile
 from . import query
+from . import report
 from . import report_agent
 from . import store
 
@@ -748,3 +749,361 @@ def recon(
     )
     result["dive_id"] = dive_id
     return result
+
+
+# ============================================================ draft + revise (brief 04, Plan A)
+# draft() turns ONE project's FULL corpus (report.build_slice, single-project) plus its recon,
+# seed, params, and steer into a deep dive. revise() turns an existing dive + a NEW steer into the
+# next version WITHOUT touching the corpus at all (no build_slice), so "make it shorter" is one
+# cheap dispatch rather than a full regeneration. Both share the recon() never-raises shape: the
+# router is resolved, one dispatch is fronted by report_cache, and ANY router/cache/parse failure
+# degrades to NO prose (markdown=None, narrated=0) and raises nothing. Both always append one
+# deep_dives row (kind="draft" / "revision"); the dispatch is on report_agent's SMART tier.
+
+DEFAULT_DRAFT_TIMEOUT = 120.0
+
+
+def _cached_prose(
+    conn,
+    system,
+    user_content,
+    kind,
+    *,
+    apirouter_url,
+    apirouter_key,
+    tier,
+    env_path,
+    fetch,
+    timeout,
+    max_tokens,
+    no_cache,
+):
+    """ONE api-router dispatch fronted by report_cache, in recon()'s never-raises shape.
+
+    Resolves the router (report_agent._resolve_router); when no url resolves there is no dispatch
+    and this returns None. On a cache HIT the cached text is replayed with NO api call; on a MISS a
+    single _dispatch runs and a NON-None response is stored (a failed dispatch never poisons the
+    cache). `no_cache` skips only the cache READ. Returns the stripped prose, or None when there is
+    no router, an empty/whitespace response, or ANY router/cache/parse failure - the whole body is
+    wrapped so it degrades to None and never raises (the router-down acceptance). Tier defaults to
+    report_agent.DEFAULT_REPORT_TIER ("smart") inside _resolve_router.
+    """
+    try:
+        url, key, resolved_tier = report_agent._resolve_router(
+            apirouter_url, apirouter_key, tier, env_path
+        )
+        if not url:
+            return None
+        try:
+            ckey = report_agent._cache_key(system, user_content)
+        except ValueError:  # un-encodable input (lone surrogate) - degrade to uncached
+            ckey = None
+        prose = None
+        if ckey is not None and not no_cache:
+            prose = report_agent._cache_get(conn, ckey)
+        if prose is None:
+            prose = report_agent._dispatch(
+                system,
+                user_content,
+                url=url,
+                key=key,
+                tier=resolved_tier,
+                fetch=fetch,
+                timeout=timeout,
+                max_tokens=max_tokens,
+            )
+            if ckey is not None and prose is not None:
+                report_agent._cache_put(conn, ckey, kind, prose)
+        if prose and prose.strip():
+            return prose.strip()
+        return None
+    except Exception as e:  # noqa: BLE001 - router/cache/parse failure must degrade, never raise
+        _log.warning("deep_dive: %s dispatch failed: %s", kind, e)
+        return None
+
+
+def _recon_context_block(conn, recon_id) -> str:
+    """A COMPACT summary of a prior recon (kind="recon" dive) as draft context, or "" on any
+    failure. store.get_dive(recon_id) + json.loads(markdown) rebuilds the recon result (brief 03
+    stores the JSON in the markdown column); positioning, the proposed outline, and the gaps ride
+    in labelled as a PRIOR recon (context, not ground truth - the corpus is ground truth). Never
+    raises: a missing/malformed recon row degrades to no block."""
+    try:
+        row = store.get_dive(conn, recon_id)
+        if row is None or not row.get("markdown"):
+            return ""
+        recon_result = json.loads(row["markdown"])
+    except (ValueError, TypeError):  # bad id shape / non-JSON markdown - skip, do not fabricate
+        return ""
+    if not isinstance(recon_result, dict):
+        return ""
+    lines = ["Prior recon read (CONTEXT ONLY - the corpus below is the ground truth):"]
+    positioning = (recon_result.get("positioning") or "").strip()
+    if positioning:
+        lines.append("Positioning: " + positioning)
+    outline = recon_result.get("outline") or []
+    if outline:
+        lines.append("Proposed outline:")
+        for sec in outline:
+            if not isinstance(sec, dict):
+                continue
+            title = (sec.get("title") or "").strip()
+            note = (sec.get("note") or "").strip()
+            if title:
+                lines.append(f"- {title}: {note}" if note else f"- {title}")
+    gaps = recon_result.get("gaps") or []
+    if gaps:
+        lines.append("Known gaps (do NOT invent to fill these): " + "; ".join(str(g) for g in gaps))
+    return "\n".join(lines) + "\n\n"
+
+
+def _origin_block(seed) -> str:
+    """The SEED origin line for the draft header. When the seed carries an origin_note, it rides in
+    VERBATIM labelled as the ONLY admissible origin. When there is no seed (or an empty
+    origin_note), an explicit instruction tells the model the origin is NOT on file and it must say
+    so rather than invent one (acceptance: no-seed draft instructs no invention)."""
+    origin_note = (seed.get("origin_note") or "").strip() if seed else ""
+    if origin_note:
+        return (
+            "Origin (the ONLY admissible origin - use THIS, invent no other): "
+            + origin_note
+            + "\n\n"
+        )
+    return (
+        "No origin story is on file for this project. Do NOT invent one - state plainly that the "
+        "origin is not yet recorded.\n\n"
+    )
+
+
+def _build_draft_content(conn, slug, project, recon_id, budget) -> tuple:
+    """Assemble the draft USER CONTENT, sizing the HEADER out of `budget` so it survives corpus
+    truncation (mirrors report_agent._build_map_content). Order: SEED first (the only admissible
+    origin, or the not-on-file instruction), then a compact metadata line, then the prior RECON
+    summary (when recon_id is given), then the budget-bounded CORPUS last under a ground-truth
+    label. Returns (content <= budget chars, dropped_or_None, seed)."""
+    seed = store.get_seed(conn, slug)
+    origin_block = _origin_block(seed)
+
+    name = project.get("display_name") or slug
+    domain = project.get("domain") or "unspecified"
+    status = project.get("status") or "unspecified"
+    langs = ", ".join(project.get("languages") or []) or "unspecified"
+    meta_line = (
+        f"Project: {name} (cross-ref id: {slug})\n"
+        f"Domain: {domain}; Status: {status}; Languages: {langs}\n\n"
+    )
+
+    recon_block = _recon_context_block(conn, recon_id) if recon_id is not None else ""
+
+    corpus_label = "Corpus (ground the write-up ONLY in the text below):\n\n"
+
+    header = origin_block + meta_line + recon_block + corpus_label
+    corpus, dropped = report_agent._build_project_corpus(project, max(0, budget - len(header)))
+    content = header + corpus
+    return content[:budget], dropped, seed
+
+
+def draft(
+    conn,
+    slug,
+    params,
+    steer,
+    *,
+    recon_id=None,
+    since=None,
+    until=None,
+    mirrors_root=None,
+    fetch=None,
+    apirouter_url=None,
+    apirouter_key=None,
+    tier=None,
+    env_path=None,
+    timeout: float = DEFAULT_DRAFT_TIMEOUT,
+    max_tokens=None,
+    project_char_budget=None,
+    no_cache=False,
+    now_utc=None,
+    progress=None,
+) -> dict:
+    """Turn ONE project's full corpus + its recon, seed, params, and steer into a deep dive.
+
+    `params` may be a DeepDiveParams or a partial-kwargs dict (normalized via _as_params); `steer`
+    is applied onto it (params.steer = steer) so the steer rides into build_system_prompt's STEER
+    layer AND thus into the cache key. Builds a SINGLE-project slice via
+    report.build_slice(conn, since=since, until=until, projects=[slug], mirrors_root=mirrors_root)
+    and takes the one project dict; an unknown slug surfaces build_slice's plain ValueError. The
+    corpus budget is the FULL single-project pool, report_agent._scaled_project_budget(conn, 1)
+    (the ~131072 cap, NOT the 8000 floor), unless project_char_budget overrides it. build_slice
+    runs REGARDLESS of the router (it needs none).
+
+    The USER CONTENT is SEED (the only admissible origin, or a not-on-file instruction) + metadata
+    + prior RECON summary (when recon_id is given) + the budget-bounded CORPUS, with the header
+    sized out of the budget. ONE smart-tier dispatch, fronted by report_cache (kind="draft"), in
+    the recon() never-raises shape: any router/cache/parse failure degrades to NO prose and raises
+    nothing. Always appends one deep_dives row (kind="draft", parent_id=None). Returns at least
+    {dive_id, slug, markdown, narrated, kind, dropped} (dropped = the corpus-drop note or None).
+    `progress` is an optional one-string callback (no-op default) fired at the corpus + draft
+    stages.
+    """
+    report_progress = progress or (lambda _m: None)
+    p = _as_params(params) if params is not None else DeepDiveParams()
+    p.steer = steer or ""
+
+    # Budget: the FULL single-project pool (n=1) -> the cap, NOT the 8000 floor (acceptance #1),
+    # unless the caller pins an explicit project_char_budget.
+    effective = (
+        project_char_budget
+        if project_char_budget is not None
+        else report_agent._scaled_project_budget(conn, 1)
+    )
+
+    # The corpus is built REGARDLESS of the router (build_slice needs none). An unknown slug raises
+    # build_slice's plain ValueError - a programming error, not a router problem.
+    report_progress(f"building corpus for {slug}")
+    slice_bundle = report.build_slice(
+        conn, since=since, until=until, projects=[slug], mirrors_root=mirrors_root
+    )
+    project = (slice_bundle.get("projects") or [{}])[0]
+
+    user_content, dropped, _seed = _build_draft_content(conn, slug, project, recon_id, effective)
+
+    system = build_system_prompt(p)
+    mt = max_tokens or max_tokens_for(p)
+
+    report_progress(f"drafting {slug}")
+    prose = _cached_prose(
+        conn,
+        system,
+        user_content,
+        "draft",
+        apirouter_url=apirouter_url,
+        apirouter_key=apirouter_key,
+        tier=tier,
+        env_path=env_path,
+        fetch=fetch,
+        timeout=timeout,
+        max_tokens=mt,
+        no_cache=no_cache,
+    )
+
+    created = now_utc or datetime.now(timezone.utc).isoformat()
+    dive_id = store.insert_dive(
+        conn,
+        slug,
+        created_utc=created,
+        kind="draft",
+        parent_id=None,
+        params_json=json.dumps(p.to_dict()),
+        steer=p.steer,
+        prompt_version=PROMPT_VERSION,
+        corpus_fingerprint=profile.compute_fingerprint(conn, slug),
+        markdown=prose,
+        narrated=1 if prose else 0,
+    )
+    return {
+        "dive_id": dive_id,
+        "slug": slug,
+        "markdown": prose,
+        "narrated": 1 if prose else 0,
+        "kind": "draft",
+        "dropped": dropped.get("note") if dropped else None,
+    }
+
+
+def revise(
+    conn,
+    dive_id,
+    steer,
+    *,
+    params_overrides=None,
+    fetch=None,
+    apirouter_url=None,
+    apirouter_key=None,
+    tier=None,
+    env_path=None,
+    timeout: float = DEFAULT_DRAFT_TIMEOUT,
+    max_tokens=None,
+    no_cache=False,
+    now_utc=None,
+    progress=None,
+) -> dict:
+    """Turn an existing dive + a NEW steer into the next version WITHOUT touching the corpus.
+
+    Loads the parent via store.get_dive(dive_id) (plain ValueError if missing). Its project_slug is
+    the slug; its params_json is the base params (params_overrides applied on top, then
+    params.steer = steer). The USER CONTENT is the PARENT dive's markdown + the new steer and
+    NOTHING ELSE - NO build_slice, NO corpus - so a revision is one cheap dispatch, not a full
+    regeneration. ONE smart-tier dispatch, fronted by report_cache (kind="revision"), in the same
+    never-raises shape as draft. Appends one deep_dives row (kind="revision", parent_id=dive_id).
+    Returns the same dict shape as draft (dropped is always None - no corpus). Never calls
+    report.build_slice.
+    """
+    report_progress = progress or (lambda _m: None)
+    parent = store.get_dive(conn, dive_id)
+    if parent is None:
+        raise ValueError(f"unknown dive id: {dive_id!r}")
+
+    slug = parent["project_slug"]
+
+    base = {}
+    if parent.get("params_json"):
+        try:
+            loaded = json.loads(parent["params_json"])
+            if isinstance(loaded, dict):
+                base = loaded
+        except (ValueError, TypeError):
+            base = {}
+    if params_overrides:
+        base.update(params_overrides)
+    p = _as_params(base)
+    p.steer = steer or ""
+
+    parent_md = parent.get("markdown") or ""
+    user_content = (
+        "Here is the current deep dive. Revise it per the steer that follows.\n\n"
+        + parent_md
+        + "\n\nSteer: "
+        + (steer or "")
+    )
+
+    system = build_system_prompt(p)
+    mt = max_tokens or max_tokens_for(p)
+
+    report_progress(f"revising dive {dive_id} ({slug})")
+    prose = _cached_prose(
+        conn,
+        system,
+        user_content,
+        "revision",
+        apirouter_url=apirouter_url,
+        apirouter_key=apirouter_key,
+        tier=tier,
+        env_path=env_path,
+        fetch=fetch,
+        timeout=timeout,
+        max_tokens=mt,
+        no_cache=no_cache,
+    )
+
+    created = now_utc or datetime.now(timezone.utc).isoformat()
+    new_id = store.insert_dive(
+        conn,
+        slug,
+        created_utc=created,
+        kind="revision",
+        parent_id=dive_id,
+        params_json=json.dumps(p.to_dict()),
+        steer=p.steer,
+        prompt_version=PROMPT_VERSION,
+        corpus_fingerprint=profile.compute_fingerprint(conn, slug),
+        markdown=prose,
+        narrated=1 if prose else 0,
+    )
+    return {
+        "dive_id": new_id,
+        "slug": slug,
+        "markdown": prose,
+        "narrated": 1 if prose else 0,
+        "kind": "revision",
+        "dropped": None,
+    }
