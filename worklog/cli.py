@@ -34,9 +34,10 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from datetime import date
+from datetime import date, datetime, timezone
 
 from . import db as dbmod
+from . import deep_dive
 from . import harvest_git_mirror
 from . import harvest_git_ssh
 from . import harvest_github
@@ -44,6 +45,7 @@ from . import harvest_plane
 from . import harvest_run
 from . import profile
 from . import query
+from . import store
 
 DEFAULT_DB = "worklog.db"
 
@@ -453,6 +455,193 @@ def cmd_harvest(args: argparse.Namespace) -> int:
     return 0 if all(rc == 0 for _, rc in results) else 1
 
 
+# ----------------------------------------------------------------------- deep-dive command
+#
+# The deep-dive engine (worklog/deep_dive.py, briefs 01-06) wired to the shell (brief 07). ONE
+# verb covers recon/draft/revise and the origin-seed read/write; stdout carries ONLY the artifact
+# (the dive markdown or a --json blob) so `worklog deep-dive <slug> > dive.md` yields a clean file,
+# while lint violations, progress, warnings, and the router-down degradation note ALL go to stderr
+# (mirrors _emit_narration). A router that will not resolve degrades to no prose and a NON-ZERO
+# exit, never a traceback.
+
+# The knob flags whose CLI defaults equal DeepDiveParams()'s defaults (see worklog/deep_dive.py):
+# on the revise path only the ones the user actually changed become params_overrides, so an
+# untouched knob keeps the PARENT dive's value instead of being clobbered by a CLI default.
+_DIVE_KNOBS = ("length", "register", "stack", "audience", "emphasis", "format")
+
+
+def _knob_overrides(args: argparse.Namespace) -> dict:
+    """The knob flags the user actually changed from their defaults, as a params_overrides dict.
+
+    Comparing against a fresh DeepDiveParams() (whose defaults are identical to these flags' argparse
+    defaults) means an unpassed knob is omitted, so revise() inherits the parent dive's value for it
+    rather than overwriting it with a CLI default.
+    """
+    defaults = deep_dive.make_params()
+    return {
+        knob: getattr(args, knob)
+        for knob in _DIVE_KNOBS
+        if getattr(args, knob) != getattr(defaults, knob)
+    }
+
+
+def _seed_card(seed: dict) -> str:
+    """One origin seed as a plain ASCII key/value card (stdout, non-json read path)."""
+    return "\n".join(
+        [
+            f"seed: {seed.get('project_slug')}",
+            f"  visibility:   {seed.get('visibility')}",
+            f"  origin_note:  {seed.get('origin_note')}",
+            f"  must_include: {seed.get('must_include')}",
+            f"  must_avoid:   {seed.get('must_avoid')}",
+            f"  updated_utc:  {seed.get('updated_utc')}",
+        ]
+    )
+
+
+def _recon_card(result: dict) -> str:
+    """A recon result as a plain ASCII card for stdout (non-json). No box-drawing characters."""
+    lines = [
+        f"recon: {result.get('display_name')} ({result.get('slug')})  "
+        f"[dive #{result.get('dive_id')}, prompt {result.get('prompt_version')}]",
+        "",
+        "positioning:",
+        f"  {result.get('positioning', '')}",
+        "",
+    ]
+    counts = result.get("counts") or {}
+    lines.append("counts: " + (", ".join(f"{k}={v}" for k, v in counts.items()) or "(none)"))
+    lines.append(f"profile_present: {result.get('profile_present')}")
+    lines.append(f"visibility_guess: {result.get('visibility_guess')}")
+    stack = result.get("stack") or []
+    lines.append("stack: " + (", ".join(stack) if stack else "(none)"))
+    lines.append("")
+    lines.append("outline:")
+    for sec in result.get("outline") or []:
+        note = sec.get("note", "")
+        lines.append(f"  - {sec.get('title', '')}: {note}" if note else f"  - {sec.get('title', '')}")
+    lines.append("")
+    lines.append("notable_activity:")
+    lines.append(f"  {result.get('notable_activity', '')}")
+    lines.append("")
+    origins = result.get("origin_candidates") or []
+    lines.append("origin_candidates:")
+    lines.extend([f"  - {o}" for o in origins] or ["  (none)"])
+    lines.append("")
+    gaps = result.get("gaps") or []
+    lines.append("gaps:")
+    lines.extend([f"  - {g}" for g in gaps] or ["  (none)"])
+    return "\n".join(lines)
+
+
+def _emit_dive(args: argparse.Namespace, result: dict) -> int:
+    """The shared draft/revise ARTIFACT-OUTPUT block: lint to stderr, artifact to stdout.
+
+    Every lint violation goes to STDERR (one per line); then stdout carries ONLY the artifact - the
+    full --json result, else the dive markdown ALONE. When there is no prose (the router would not
+    resolve), a degradation note goes to stderr and the command exits NON-ZERO (1) with no traceback.
+    """
+    for v in result.get("lint") or []:
+        print(
+            f"lint {v.get('severity', '')} {v.get('rule', '')}: {v.get('text', '')}",
+            file=sys.stderr,
+        )
+    if not result.get("markdown"):
+        # No prose (the router did not resolve / was unreachable). Under --json still emit the
+        # result dict (it self-reports "markdown": null), but ALWAYS note the degradation on
+        # stderr and exit NON-ZERO so a script - json or not - can detect router-down via $?.
+        if args.json:
+            print(json.dumps(result, indent=2))
+        print(
+            "deep-dive generation unavailable (api-router not configured or unreachable); "
+            "no dive produced",
+            file=sys.stderr,
+        )
+        return 1
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    print(result["markdown"])
+    return 0
+
+
+def cmd_deep_dive(args: argparse.Namespace) -> int:
+    """recon/draft/revise a project deep dive, or read/write its origin seed (deep_dive engine).
+
+    Branches on the positional `target`: the literal `seed` reads or writes deep_dive_seeds;
+    otherwise --revise / --recon / (default) draft drive deep_dive.revise/recon/draft. stdout carries
+    ONLY the artifact; progress + lint + degradation notes go to stderr (progress is the stderr
+    callback below).
+    """
+    conn = dbmod.connect(args.db)
+    progress = lambda m: print(m, file=sys.stderr)  # noqa: E731 - a one-line stderr progress sink
+    try:
+        # ------------------------------------------------------- seed subcommand (read/write)
+        if args.target == "seed":
+            slug = args.slug
+            if slug is None:
+                print("error: `deep-dive seed` needs a project slug: deep-dive seed <slug>",
+                      file=sys.stderr)
+                return 2
+            # WRITE path: --origin given -> upsert then READ IT BACK (the round-trip).
+            if args.origin is not None:
+                store.upsert_seed(
+                    conn, slug,
+                    visibility=args.visibility,
+                    origin_note=args.origin,
+                    must_include=args.must_include,
+                    must_avoid=args.must_avoid,
+                    updated_utc=datetime.now(timezone.utc).isoformat(),
+                )
+                conn.commit()
+            seed = store.get_seed(conn, slug)
+            if seed is None:
+                print(f"(no seed on file for {slug})")
+                return 0
+            print(json.dumps(seed, indent=2) if args.json else _seed_card(seed))
+            return 0
+
+        # ------------------------------------------------------- revise an existing dive by id
+        if args.revise is not None:
+            result = deep_dive.revise(
+                conn, args.revise, steer=args.steer,
+                params_overrides=_knob_overrides(args),
+                no_cache=args.no_cache, progress=progress,
+            )
+            conn.commit()
+            return _emit_dive(args, result)
+
+        # The typed knobs, common to recon + draft (visibility comes from the seed, not a flag).
+        params = deep_dive.make_params(
+            length=args.length, register=args.register, stack=args.stack,
+            audience=args.audience, emphasis=args.emphasis, format=args.format,
+        )
+        slug = args.target
+        seed = store.get_seed(conn, slug)
+        if seed and seed.get("visibility"):
+            params.visibility = seed["visibility"]
+
+        # ------------------------------------------------------- recon (deterministic; no router)
+        if args.recon:
+            result = deep_dive.recon(
+                conn, slug, params=params, no_cache=args.no_cache, progress=progress,
+            )
+            conn.commit()
+            print(json.dumps(result, indent=2) if args.json else _recon_card(result))
+            return 0
+
+        # ------------------------------------------------------- draft (default)
+        result = deep_dive.draft(
+            conn, slug, params, steer=args.steer,
+            since=args.since, until=args.until,
+            no_cache=args.no_cache, progress=progress,
+        )
+        conn.commit()
+        return _emit_dive(args, result)
+    finally:
+        conn.close()
+
+
 # ------------------------------------------------------------------------------- argparse
 
 def build_parser() -> argparse.ArgumentParser:
@@ -522,6 +711,42 @@ def build_parser() -> argparse.ArgumentParser:
         help="comma list of machine names, passed through to git_ssh only",
     )
     p_harvest.set_defaults(func=cmd_harvest)
+
+    # deep-dive (Plan A, brief 07): recon/draft/revise a project deep dive, or read/write its
+    # origin seed. `target` is a project slug OR the literal `seed`; when it is `seed`, the
+    # optional `slug` positional names the project. stdout is artifact-only (see cmd_deep_dive).
+    p_dive = sub.add_parser(
+        "deep-dive",
+        help="recon/draft/revise a project deep dive, or read/write its origin seed",
+    )
+    p_dive.add_argument("target", help="a project slug, OR the literal 'seed'")
+    p_dive.add_argument("slug", nargs="?", help="the project slug when target is 'seed'")
+    p_dive.add_argument("--recon", action="store_true", help="a fast structured recon read, no draft")
+    p_dive.add_argument("--revise", type=int, default=None, metavar="ID",
+                        help="revise an existing dive by id with a new --steer")
+    p_dive.add_argument("--length", choices=["short", "medium", "long"], default="medium")
+    p_dive.add_argument("--register", choices=["narrative", "balanced", "technical"],
+                        default="balanced")
+    p_dive.add_argument("--stack", choices=["hidden", "inline", "explicit"], default="inline")
+    p_dive.add_argument("--audience", choices=["client", "recruiter", "peer"], default="client")
+    p_dive.add_argument("--emphasis", default="", help="free text: what to foreground")
+    p_dive.add_argument("--steer", default="", help="free text: the last, subordinate steer layer")
+    p_dive.add_argument("--format", choices=["md", "mdx"], default="md")
+    p_dive.add_argument("--since", default=None)
+    p_dive.add_argument("--until", default=None)
+    p_dive.add_argument("--no-cache", action="store_true", help="skip the response-cache READ")
+    p_dive.add_argument("--json", action="store_true", help="emit the raw result dict as JSON")
+    # seed write flags (only used on the `seed` subcommand; --origin present => WRITE path).
+    p_dive.add_argument("--origin", default=None,
+                        help="on `seed <slug>`: write this origin_note (triggers the seed WRITE path)")
+    p_dive.add_argument(
+        "--visibility",
+        choices=["public-live", "public-prototype", "private-active", "backlog"],
+        default=None, help="on `seed <slug>`: the visibility to store",
+    )
+    p_dive.add_argument("--must-include", default=None, help="on `seed <slug>`: must-include steer text")
+    p_dive.add_argument("--must-avoid", default=None, help="on `seed <slug>`: must-avoid steer text")
+    p_dive.set_defaults(func=cmd_deep_dive)
 
     return ap
 

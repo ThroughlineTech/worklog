@@ -563,3 +563,242 @@ def test_harvest_nonzero_exit_when_a_source_fails(tmp_path, monkeypatch):
     rc = cli.main(["--db", str(db_path), "harvest", "--sources", "github,plane"])
 
     assert rc == 1
+
+
+# ===================================================================== deep-dive (brief 07)
+# The deep-dive verb wired to the CLI (worklog/deep_dive.py briefs 01-06). Fixture mirrors the
+# brief-04 corpus in tests/test_deep_dive.py minimally (project pA + repo + repo_files + a commit +
+# a baseline project_profiles row + a deep_dive_seeds row), so recon/draft have real input. The
+# api-router transport is patched MODULE-QUALIFIED on report_agent per the brief recipe - deep_dive
+# calls report_agent._resolve_router / _dispatch qualified, so patching those makes the REAL
+# draft/revise produce deterministic prose with NO network. All dash chars stay referenced by escape
+# (chr(0x2014)) so this file remains pure ASCII.
+
+from worklog import report_agent  # noqa: E402 - imported here beside the deep-dive tests that use it
+
+_DD_PROFILE_MD = (
+    "## Project Alpha - baseline profile\n"
+    "\n"
+    "- **Languages:** Python (12), JavaScript (3)\n"
+    "\n"
+    "Alpha is a developer-tooling CLI with a small web API.\n"
+)
+
+_DD_COVERAGE = {
+    "readme_found": True,
+    "docs_count": 1,
+    "manifests_found": ["requirements.txt"],
+    "commit_bodies": True,
+    "file_source": "mirror",
+}
+
+# A LINT-CLEAN dive: both required H2 sections, no em-dash/ZRT/banned word/number. No trailing
+# whitespace so the dispatch path's .strip() is a no-op and stdout == this text + one newline.
+_DD_CLEAN_DIVE = (
+    "I built Project Alpha to scratch my own itch.\n\n"
+    "## Origin\n\n"
+    "It started as a quick tool for my own workflow.\n\n"
+    "## Throughline\n\n"
+    "It connects to the larger body of work on this site.\n\n"
+    "## Current Status\n\n"
+    "Public and live today."
+)
+
+# The same dive but with an em-dash in the opening: one residual FAIL after the single repair.
+_DD_DIRTY_DIVE = (
+    "I built Project Alpha " + chr(0x2014) + " a small tool.\n\n"
+    "## Throughline\n\n"
+    "It connects to the larger body of work.\n\n"
+    "## Current Status\n\n"
+    "Public and live today."
+)
+
+
+def _seed_dive_db(tmp_path):
+    """A minimal single-project corpus for the deep-dive CLI. Returns the db PATH (the CLI opens
+    its own connection); the row/seed assertions below re-open the file."""
+    conn = dbmod.connect(tmp_path / "dive.db")
+    dbmod.apply_migrations(conn)
+    conn.execute("INSERT INTO authors(email, canonical_name, is_primary) VALUES ('dan@x','Dan',1)")
+    conn.execute(
+        "INSERT INTO projects(project_slug, display_name, domain, status) VALUES "
+        "('pA','Project Alpha','tooling','active')"
+    )
+    conn.execute(
+        "INSERT INTO repos(repo_id, project_slug, primary_language, canonical_name, "
+        "github_full_name, remote_url, is_excluded) VALUES "
+        "('r_a','pA','Python','dan/alpha','dan/alpha','https://github.com/dan/alpha',0)"
+    )
+    conn.executemany(
+        "INSERT INTO repo_files(repo_id, path, blob_sha, lang, content, is_doc) VALUES "
+        "(?,?,?,?,?,?)",
+        [
+            ("r_a", "README.md", "s1", "Markdown", "Alpha readme", 1),
+            ("r_a", "app.py", "s2", "Python", "print(1)", 0),
+        ],
+    )
+    conn.execute(
+        "INSERT INTO commits(sha, repo_id, author_email, authored_utc, authored_date_local, "
+        "body, is_merge) VALUES "
+        "('c1','r_a','dan@x','2026-03-05T00:00:00+00:00','2026-03-05','real body',0)"
+    )
+    conn.execute(
+        "INSERT INTO project_profiles(project_slug, generated_utc, corpus_fingerprint, "
+        "profile_md, sources_json, coverage_json) VALUES (?,?,?,?,?,?)",
+        ("pA", "2026-03-06T00:00:00+00:00", "fp-x", _DD_PROFILE_MD,
+         json.dumps(["README.md"]), json.dumps(_DD_COVERAGE)),
+    )
+    conn.execute(
+        "INSERT INTO deep_dive_seeds(project_slug, visibility, origin_note, must_include, "
+        "must_avoid, updated_utc) VALUES (?,?,?,?,?,?)",
+        ("pA", "public-live", "Started as a scratch tool for my own workflow.", None, None,
+         "2026-03-06T00:00:00+00:00"),
+    )
+    conn.commit()
+    conn.close()
+    return tmp_path / "dive.db"
+
+
+def _patch_transport(monkeypatch, text):
+    """Force the REAL draft/revise to produce `text` deterministically (no network) by patching the
+    module-qualified transport report_agent._resolve_router / _dispatch that deep_dive calls."""
+    monkeypatch.setattr(report_agent, "_resolve_router",
+                        lambda u, k, t, e: ("http://fake", "key", "smart"))
+    monkeypatch.setattr(report_agent, "_dispatch", lambda system, content, **kw: text)
+
+
+def _patch_no_router(monkeypatch):
+    """Force NO router to resolve (deterministic, no network on any machine): the prose half never
+    dispatches, so draft degrades to no prose and recon returns its deterministic half only."""
+    monkeypatch.setattr(report_agent, "_resolve_router", lambda u, k, t, e: (None, None, "smart"))
+
+
+def _dd_count(db_path, kind):
+    conn = dbmod.connect(db_path)
+    try:
+        return conn.execute(
+            "SELECT COUNT(*) FROM deep_dives WHERE project_slug='pA' AND kind=?", (kind,)
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+
+# --------------------------- AC: recon prints a recon and stores a kind="recon" row (no router)
+
+
+def test_deep_dive_recon_prints_and_stores_recon_row(tmp_path, capsys, monkeypatch):
+    db_path = _seed_dive_db(tmp_path)
+    _patch_no_router(monkeypatch)  # deterministic half only; recon needs no router
+    rc = cli.main(["--db", str(db_path), "deep-dive", "pA", "--recon"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert out.strip()             # a non-empty recon card
+    assert "recon:" in out
+    assert _dd_count(db_path, "recon") == 1
+
+
+# --------------------------- AC: a draft prints the markdown ALONE and stores a kind="draft" row
+
+
+def test_deep_dive_draft_prints_markdown_and_stores_draft_row(tmp_path, capsys, monkeypatch):
+    db_path = _seed_dive_db(tmp_path)
+    _patch_transport(monkeypatch, _DD_CLEAN_DIVE)
+    rc = cli.main(["--db", str(db_path), "deep-dive", "pA", "--length", "short",
+                   "--steer", "keep it tight"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.out == _DD_CLEAN_DIVE + "\n"   # the canned markdown, alone, on stdout
+    assert _dd_count(db_path, "draft") == 1
+
+
+# --------------------------- AC: revise stores a kind="revision" row whose parent_id is the draft
+
+
+def test_deep_dive_revise_stores_revision_with_parent_id(tmp_path, capsys, monkeypatch):
+    db_path = _seed_dive_db(tmp_path)
+    _patch_transport(monkeypatch, _DD_CLEAN_DIVE)
+    assert cli.main(["--db", str(db_path), "deep-dive", "pA", "--steer", "v1"]) == 0
+    capsys.readouterr()
+    conn = dbmod.connect(db_path)
+    draft_id = conn.execute("SELECT id FROM deep_dives WHERE kind='draft'").fetchone()[0]
+    conn.close()
+
+    rc = cli.main(["--db", str(db_path), "deep-dive", "pA", "--revise", str(draft_id),
+                   "--steer", "make it shorter"])
+    assert rc == 0
+    conn = dbmod.connect(db_path)
+    row = conn.execute("SELECT kind, parent_id FROM deep_dives WHERE kind='revision'").fetchone()
+    conn.close()
+    assert row["kind"] == "revision"
+    assert row["parent_id"] == draft_id
+
+
+# --------------------------- AC: `deep-dive seed <slug> --origin` round-trips through the read path
+
+
+def test_deep_dive_seed_round_trips_origin(tmp_path, capsys):
+    db_path = _seed_dive_db(tmp_path)
+    rc = cli.main(["--db", str(db_path), "deep-dive", "seed", "pA",
+                   "--origin", "Round-trip origin story", "--visibility", "public-live"])
+    out_write = capsys.readouterr().out
+    assert rc == 0
+    assert "Round-trip origin story" in out_write     # WRITE path reads it back and prints it
+
+    rc2 = cli.main(["--db", str(db_path), "deep-dive", "seed", "pA"])
+    out_read = capsys.readouterr().out
+    assert rc2 == 0
+    assert "Round-trip origin story" in out_read       # a follow-up READ shows the stored origin
+
+
+def test_deep_dive_seed_without_slug_is_a_clean_error(tmp_path, capsys):
+    db_path = _seed_dive_db(tmp_path)
+    rc = cli.main(["--db", str(db_path), "deep-dive", "seed"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""                          # nothing on stdout
+    assert "needs a project slug" in captured.err
+
+
+# --------------------------- AC: lint violations to STDERR, markdown ALONE to STDOUT
+
+
+def test_deep_dive_draft_lint_to_stderr_markdown_to_stdout(tmp_path, capsys, monkeypatch):
+    db_path = _seed_dive_db(tmp_path)
+    _patch_transport(monkeypatch, _DD_DIRTY_DIVE)  # an em-dash survives the single repair
+    rc = cli.main(["--db", str(db_path), "deep-dive", "pA", "--steer", "x"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    # the residual violation is surfaced on STDERR ...
+    assert "lint fail em-dash" in captured.err
+    # ... and stdout is ONLY the markdown - no lint text leaked onto stdout.
+    assert captured.out == _DD_DIRTY_DIVE + "\n"
+    assert "lint" not in captured.out
+
+
+# --------------------------- AC: an unreachable api-router degrades with a note and exits non-zero
+
+
+def test_deep_dive_draft_router_down_degrades_nonzero_no_traceback(tmp_path, capsys, monkeypatch):
+    db_path = _seed_dive_db(tmp_path)
+    _patch_no_router(monkeypatch)  # the router never resolves -> no prose
+    rc = cli.main(["--db", str(db_path), "deep-dive", "pA", "--steer", "x"])
+    captured = capsys.readouterr()
+    assert rc == 1                                     # NON-ZERO
+    assert captured.out == ""                          # no artifact on stdout
+    assert "unavailable" in captured.err               # the degradation note
+    assert "Traceback" not in captured.err             # no traceback
+    assert _dd_count(db_path, "draft") == 1            # the row is still written
+
+
+def test_deep_dive_draft_json_router_down_still_exits_nonzero(tmp_path, capsys, monkeypatch):
+    # --json must still surface router-down via $?: the dict goes to stdout (self-reporting
+    # markdown: null) but the degradation note is on stderr and the exit code is NON-ZERO.
+    db_path = _seed_dive_db(tmp_path)
+    _patch_no_router(monkeypatch)
+    rc = cli.main(["--db", str(db_path), "deep-dive", "pA", "--steer", "x", "--json"])
+    captured = capsys.readouterr()
+    assert rc == 1                                     # NON-ZERO even under --json
+    assert '"markdown": null' in captured.out          # the dict still self-reports the miss
+    assert "unavailable" in captured.err               # the degradation note on stderr
+    assert "Traceback" not in captured.err
+    assert _dd_count(db_path, "draft") == 1            # the row is still written
