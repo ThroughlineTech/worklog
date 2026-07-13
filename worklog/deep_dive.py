@@ -568,6 +568,256 @@ def _site_content_block(site) -> str:
     return header + body + note + "\n\n"
 
 
+# ========================================================= seed backfill (brief 09, ticket 65)
+# The origin stories are ALREADY written across the published deep dives; this backfill lifts them
+# VERBATIM into deep_dive_seeds so the generator starts from real origins instead of asking the
+# operator to retype what the site already says. PURE PYTHON: no model dispatch, no api-router - the
+# seed is the one artifact that is never model-written, so we extract prose exactly (a raw-reading
+# extracted origin is correct; a smoothed one is a fabrication).
+#
+# For each project MAPPED in [site_content] that has a harvested published dive, we take the ORIGIN
+# section (the FIRST H2 '## ' section of the body, prose verbatim) and INFER the VISIBILITY from the
+# dive's own '## Current Status' framing (conservative - anything ambiguous is left UNSET/None, never
+# guessed). The written seed's updated_utc is STAMPED with the DIVE's own date (frontmatter
+# date_updated, normalized to an ISO datetime), so a plain re-run writes the identical value and is
+# idempotent, while a hand edit (the CLI stamps updated_utc=now(), which is strictly newer) is left
+# untouched. When we WRITE over an older existing seed we PRESERVE its must_include/must_avoid: the
+# backfill owns only origin_note + visibility + updated_utc. NEVER raises: a bad dive degrades and is
+# recorded in the summary. No schema change, no model call, no dive edited.
+
+# An H2 heading line ('## Foo'), NOT '### Foo' (the char after '##' must be a space/tab, so a deeper
+# heading never matches). group(1) is the heading text; a bare '## ' with no text does not match.
+_H2_LINE_RE = re.compile(r"##[ \t]+(\S.*)")
+
+# A leading YAML frontmatter block: '---' ... '---' at the very top of the file. Stripped before the
+# H2 scan so a frontmatter field can never be mistaken for a section (and the origin is the body's
+# first real section, not the title).
+_FRONTMATTER_BLOCK_RE = re.compile(r"(?s)\A\s*---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|\Z)")
+
+
+def _strip_body(content) -> str:
+    """The body of an mdx/md file with any leading YAML frontmatter block removed. When there is no
+    well-formed frontmatter the text is returned unchanged. Never raises."""
+    text = content or ""
+    m = _FRONTMATTER_BLOCK_RE.match(text)
+    if m:
+        return text[m.end():]
+    return text
+
+
+def _first_h2_section(content) -> tuple:
+    """(heading_text, body_prose) of the FIRST H2 ('## ') section of the file body, or (None, None)
+    when the body has no H2 section. body_prose is the section's prose VERBATIM (trimmed), taken up to
+    the next H2 - never a summary. An empty/whitespace body yields ("", "") so the caller treats it as
+    no extractable origin. Never raises."""
+    body = _strip_body(content)
+    lines = body.splitlines()
+    start = None
+    heading = None
+    for i, line in enumerate(lines):
+        m = _H2_LINE_RE.match(line)
+        if m:
+            start = i
+            heading = m.group(1).strip()
+            break
+    if start is None:
+        return None, None
+    collected = []
+    for line in lines[start + 1:]:
+        if _H2_LINE_RE.match(line):
+            break
+        collected.append(line)
+    return heading, "\n".join(collected).strip()
+
+
+def _section_body(content, title) -> str | None:
+    """The prose body of the H2 section whose heading text is `title` (case-insensitive,
+    inner-whitespace-tolerant), or None when there is no such section. Never raises."""
+    body = _strip_body(content)
+    lines = body.splitlines()
+    want = " ".join((title or "").lower().split())
+    start = None
+    for i, line in enumerate(lines):
+        m = _H2_LINE_RE.match(line)
+        if m and " ".join(m.group(1).strip().lower().split()) == want:
+            start = i
+            break
+    if start is None:
+        return None
+    collected = []
+    for line in lines[start + 1:]:
+        if _H2_LINE_RE.match(line):
+            break
+        collected.append(line)
+    return "\n".join(collected).strip()
+
+
+# Public prototype signals (a PUBLIC prototype / experiment / heavy-dev status). Matched only when the
+# status is NOT private, so "Live at <url> ... in heavy dev" reads as public-prototype, not public-live.
+_PROTOTYPE_SIGNALS = ("prototype", "proof of concept", "heavy dev")
+
+
+def _infer_visibility(content):
+    """Infer the visibility CLASS from the dive's OWN '## Current Status' framing, or None when there
+    is no clear signal (the conservative default: an ambiguous or missing status is left UNSET, never
+    guessed). CONSERVATIVE, small rule set, each branch justified:
+      private + active            -> private-active   ("Private, active, and something I use every day")
+      backlog                     -> backlog          ("In the backlog, but actively designed")
+      (NOT private) + a prototype -> public-prototype ("Live at ... in heavy dev" - live but a prototype)
+        / proof-of-concept / heavy-dev signal
+      (NOT private) + 'live at'   -> public-live      (a clear live public URL, no prototype signal)
+      otherwise                   -> None             (bare "Active.", "thought experiment", "memorial")
+    No '## Current Status' section -> None. Never raises."""
+    status = _section_body(content, "Current Status")
+    if not status:
+        return None
+    text = " ".join(status.lower().split())
+    if "private" in text and "active" in text:
+        return "private-active"
+    if "backlog" in text:
+        return "backlog"
+    if "private" not in text and any(sig in text for sig in _PROTOTYPE_SIGNALS):
+        return "public-prototype"
+    if "private" not in text and "live at" in text:
+        return "public-live"
+    return None
+
+
+def _parse_dt(value):
+    """Parse an ISO date or datetime string to a timezone-aware datetime (a date-only value -> midnight
+    UTC; a naive datetime -> assumed UTC), or None when it cannot be parsed. Never raises."""
+    if not value:
+        return None
+    s = str(value).strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        try:
+            dt = datetime.strptime(s[:10], "%Y-%m-%d")
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _dive_date_stamp(dive_date, now_utc) -> str:
+    """The seed's updated_utc stamp for a backfilled row: the DIVE's own date normalized to an ISO
+    datetime string (a bare YYYY-MM-DD -> midnight UTC), else `now_utc` when the dive carries no date.
+    Stable across re-runs (the dive date does not move), so a plain re-run stamps the identical value
+    and the backfill is idempotent."""
+    dt = _parse_dt(dive_date)
+    if dt is not None:
+        return dt.isoformat()
+    return now_utc
+
+
+def backfill_seeds_from_dives(conn, *, cfg=None, now_utc=None) -> dict:
+    """Backfill deep_dive_seeds from the site's ALREADY-published deep dives. PURE PYTHON: no model
+    dispatch, no api-router. For every project MAPPED in cfg['site_content']['projects'] that has a
+    harvested published dive, extract the ORIGIN section (first H2, prose VERBATIM) and INFER the
+    visibility from its '## Current Status' framing, then write a deep_dive_seeds row.
+
+    Idempotent + never-overwrite: the written row's updated_utc is the DIVE's own date (normalized to
+    an ISO datetime). If an existing seed's updated_utc is STRICTLY NEWER than that stamp (e.g. a hand
+    edit the CLI stamped with now()), the seed is LEFT UNTOUCHED and counted as skipped. When we do
+    write over an OLDER existing seed we PRESERVE its must_include/must_avoid (the backfill owns only
+    origin_note + visibility + updated_utc); upsert_seed overwrites every column, so those are read off
+    the existing row and passed through unchanged.
+
+    NEVER raises: an unreadable config or a bad/edge dive degrades and is recorded in the summary
+    rather than raising. Returns a summary dict:
+      {"seeded": [...], "skipped_newer": [...], "no_origin": [...], "no_dive": [...],
+       "visibility_unset": [...], "errors": [...]}
+    - seeded: a seed was written (origin extracted); a subset also appears in visibility_unset.
+    - skipped_newer: a newer (hand-edited) seed was left in place.
+    - no_origin: a published dive with no extractable origin (no H2 section, or an empty first section)
+      - REPORTED, not guessed at, and no seed is written.
+    - no_dive: mapped but no harvested published dive (the operator writes those by hand); neither
+      seeded nor an error.
+    - visibility_unset: seeded, but the visibility framing was ambiguous, so visibility is left None.
+    - errors: a project whose backfill degraded on an unexpected error.
+    """
+    now_utc = now_utc or datetime.now(timezone.utc).isoformat()
+    summary = {
+        "seeded": [],
+        "skipped_newer": [],
+        "no_origin": [],
+        "no_dive": [],
+        "visibility_unset": [],
+        "errors": [],
+    }
+    try:
+        cfg = cfg if cfg is not None else configmod.load()
+    except Exception as e:  # noqa: BLE001 - an unreadable config is not an error here; nothing to seed
+        _log.warning("seed backfill: config load failed: %s", e)
+        return summary
+
+    sc = cfg.get("site_content") if isinstance(cfg, dict) else None
+    if not sc:
+        return summary
+
+    for entry in sc.get("projects") or []:
+        if not isinstance(entry, dict):
+            continue
+        slug = entry.get("project_slug")
+        if not slug:
+            continue
+        try:
+            site = load_site_content(conn, slug, cfg=cfg)
+            published = (site or {}).get("published_dive") or {}
+            dive = (site or {}).get("dive") or {}
+            if not published.get("exists"):
+                # Mapped but no harvested dive: the operator writes those by hand. Not an error.
+                summary["no_dive"].append(slug)
+                continue
+
+            _heading, origin = _first_h2_section(dive.get("content"))
+            if not origin:
+                # A published dive with no extractable origin is REPORTED, never guessed at.
+                summary["no_origin"].append(slug)
+                continue
+
+            visibility = _infer_visibility(dive.get("content"))
+            stamp = _dive_date_stamp(published.get("updated"), now_utc)
+
+            existing = store.get_seed(conn, slug)
+            if existing is not None:
+                ex_dt = _parse_dt(existing.get("updated_utc"))
+                stamp_dt = _parse_dt(stamp)
+                # Skip ONLY when the existing seed is PROVABLY newer than the dive stamp. On a parse
+                # failure we cannot prove it is strictly newer, so we fall through and write (a refresh
+                # of origin/visibility only - must_include/must_avoid are preserved below regardless).
+                if ex_dt is not None and stamp_dt is not None and ex_dt > stamp_dt:
+                    summary["skipped_newer"].append(slug)
+                    continue
+
+            # Preserve the operator-owned steering columns when writing over an older seed: upsert_seed
+            # sets EVERY column, so read them off the existing row and pass them through unchanged.
+            must_include = existing.get("must_include") if existing else None
+            must_avoid = existing.get("must_avoid") if existing else None
+
+            store.upsert_seed(
+                conn,
+                slug,
+                visibility=visibility,
+                origin_note=origin,
+                must_include=must_include,
+                must_avoid=must_avoid,
+                updated_utc=stamp,
+            )
+            summary["seeded"].append(slug)
+            if visibility is None:
+                summary["visibility_unset"].append(slug)
+        except Exception as e:  # noqa: BLE001 - a bad/edge dive must degrade, never raise
+            _log.warning("seed backfill: failed for %s: %s", slug, e)
+            summary["errors"].append(slug)
+
+    return summary
+
+
 # ============================================================== recon-pass (brief 03, Plan A)
 # recon() is the fast, cheap-dispatch structured read of one project. It reads the STORED baseline
 # profile (query.project_profile / query.project / store.get_seed), NOT the repo and NOT

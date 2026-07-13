@@ -1412,3 +1412,238 @@ def test_load_site_content_excluded_site_repo_yields_no_files(tmp_path):
     site = deep_dive.load_site_content(conn, "pA", cfg=cfg)
     assert site["published_dive"]["exists"] is False     # the excluded repo does not contribute
     conn.close()
+
+
+# =========================================================== brief 09: seed backfill (ticket 65)
+# The origin stories already written across the published deep dives are lifted VERBATIM into
+# deep_dive_seeds by backfill_seeds_from_dives - PURE python, no model dispatch. Fixtures are
+# synthetic dives modeled on the real ones: a leading YAML frontmatter (with date_updated), then the
+# ORIGIN as the first '## ' H2 section and a '## Current Status' section whose framing drives the
+# conservative visibility inference. A cfg dict is INJECTED so no worklog.toml on disk is touched.
+
+# solarseed-modeled: the CABIN-QUOTE origin (mentions building a cabin in Welches, Oregon + a ~$50K
+# solar quote) and a clearly-public Current Status.
+_BODY_SOLAR = (
+    "import Chart from '../../components/Chart.astro';\n\n"
+    "## The Origin\n\n"
+    "It started with a quote. We had built a cabin from scratch in Welches, Oregon, and when it "
+    "came time to power it the quotes came back: $30K, $42K, $50K. So I built my own controller "
+    "instead.\n\n"
+    "## What I Built\n\n"
+    "A home solar controller that runs on the edge.\n\n"
+    "## Current Status\n\n"
+    "Live at solarseed.example, and running every day.\n"
+)
+
+# rejog-modeled private-active framing.
+_BODY_PRIVATE = (
+    "## The Problem\n\n"
+    "I needed a context engine I could actually trust with my own daily notes.\n\n"
+    "## Current Status\n\n"
+    "Private, active, and something I use every day.\n"
+)
+
+# the-image-depot-modeled backlog framing (note 'actively designed' must NOT read as private-active).
+_BODY_BACKLOG = (
+    "## The Problem\n\n"
+    "Scanning a large image library for the shots worth keeping is tedious.\n\n"
+    "## Current Status\n\n"
+    "In the backlog, but actively designed.\n"
+)
+
+# codenoscopy-modeled AMBIGUOUS framing: a bare 'Active.' with no public/private signal -> UNSET.
+_BODY_AMBIGUOUS = (
+    "## The Origin\n\n"
+    "A scanner I wanted for myself, to read a codebase the way a reviewer would.\n\n"
+    "## Current Status\n\n"
+    "Active.\n"
+)
+
+# A published dive whose body has NO H2 section at all -> no extractable origin.
+_BODY_NO_ORIGIN = (
+    "Just a paragraph of prose with no section headings at all, so there is nothing to extract "
+    "as an origin section here.\n"
+)
+
+
+def _backfill_db(tmp_path):
+    """A migrated db with a throughlinetech-site project + repo (the site files' host)."""
+    conn = _db(tmp_path)
+    conn.execute(
+        "INSERT INTO projects(project_slug, display_name, domain, status) VALUES "
+        "('throughlinetech-site','Throughline website','company web','shipped')"
+    )
+    conn.execute(
+        "INSERT INTO repos(repo_id, project_slug, canonical_name, remote_url, is_excluded) VALUES "
+        "('r_site','throughlinetech-site','throughlinetech',"
+        "'https://github.com/tl/throughlinetech',0)"
+    )
+    return conn
+
+
+def _add_dive(conn, slug, body, *, date_updated="2026-03-05",
+              dive_updated="2026-04-01T00:00:00+00:00"):
+    """Insert a worklog project + its harvested site dive mdx (frontmatter + body); return the path."""
+    conn.execute("INSERT INTO projects(project_slug, display_name) VALUES (?,?)", (slug, slug))
+    if date_updated:
+        fm = '---\ntitle: "%s"\ndate_updated: %s\n---\n\n' % (slug, date_updated)
+    else:
+        fm = "---\ntitle: x\n---\n\n"
+    path = "src/content/pages/deep-dives/%s.mdx" % slug
+    conn.execute(
+        "INSERT INTO repo_files(repo_id, path, blob_sha, lang, content, is_doc, updated_utc) "
+        "VALUES ('r_site', ?, 's', 'MDX', ?, 1, ?)",
+        (path, fm + body, dive_updated),
+    )
+    return path
+
+
+def _setup_backfill(tmp_path):
+    """Five mapped projects: solarseed (cabin origin), a private, a backlog, an ambiguous, and a
+    no-H2 (no-origin) dive. Returns (conn, injected cfg)."""
+    conn = _backfill_db(tmp_path)
+    mapping = [
+        ("solarseed", _BODY_SOLAR),
+        ("rejog-core", _BODY_PRIVATE),
+        ("theimagedepot", _BODY_BACKLOG),
+        ("codenoscopy", _BODY_AMBIGUOUS),
+        ("nohead", _BODY_NO_ORIGIN),
+    ]
+    projects = []
+    for slug, body in mapping:
+        path = _add_dive(conn, slug, body)
+        projects.append({"project_slug": slug, "dive_mdx": path})
+    conn.commit()
+    cfg = {"site_content": {"site_project": "throughlinetech-site", "projects": projects}}
+    return conn, cfg
+
+
+# --------------------------- AC: every mapped project WITH a published dive gets a seed
+
+
+def test_backfill_seeds_every_mapped_project_with_a_dive(tmp_path):
+    conn, cfg = _setup_backfill(tmp_path)
+    summary = deep_dive.backfill_seeds_from_dives(conn, cfg=cfg)
+    for slug in ("solarseed", "rejog-core", "theimagedepot", "codenoscopy"):
+        assert store.get_seed(conn, slug) is not None       # a seed row per project with an origin
+        assert slug in summary["seeded"]
+    conn.close()
+
+
+# --------------------------- AC: the solarseed origin is the CABIN-QUOTE, verbatim (not summarized)
+
+
+def test_backfill_solarseed_origin_is_the_cabin_quote_verbatim(tmp_path):
+    conn, cfg = _setup_backfill(tmp_path)
+    deep_dive.backfill_seeds_from_dives(conn, cfg=cfg)
+    origin = store.get_seed(conn, "solarseed")["origin_note"]
+    assert "cabin" in origin
+    assert "$50K" in origin
+    # VERBATIM: the real dive text, not a paraphrase (and the heading line is not part of the prose).
+    assert "It started with a quote." in origin
+    assert "The Origin" not in origin
+    conn.close()
+
+
+# --------------------------- AC: a dive with no extractable origin is REPORTED, not guessed at
+
+
+def test_backfill_no_h2_dive_is_reported_not_seeded(tmp_path):
+    conn, cfg = _setup_backfill(tmp_path)
+    summary = deep_dive.backfill_seeds_from_dives(conn, cfg=cfg)
+    assert "nohead" in summary["no_origin"]                 # reported...
+    assert store.get_seed(conn, "nohead") is None           # ... and NO seed written (not guessed)
+    conn.close()
+
+
+# --------------------------- AC: visibility is conservative (clear -> class, ambiguous -> UNSET)
+
+
+def test_backfill_visibility_is_conservative(tmp_path):
+    conn, cfg = _setup_backfill(tmp_path)
+    summary = deep_dive.backfill_seeds_from_dives(conn, cfg=cfg)
+    assert store.get_seed(conn, "rejog-core")["visibility"] == "private-active"
+    assert store.get_seed(conn, "theimagedepot")["visibility"] == "backlog"
+    # an AMBIGUOUS "Active." framing is left UNSET (NULL), not guessed at.
+    assert store.get_seed(conn, "codenoscopy")["visibility"] is None
+    assert "codenoscopy" in summary["visibility_unset"]
+    conn.close()
+
+
+# --------------------------- AC: a hand-edited (newer) seed survives a re-run
+
+
+def test_backfill_does_not_overwrite_a_hand_edited_seed(tmp_path):
+    conn, cfg = _setup_backfill(tmp_path)
+    deep_dive.backfill_seeds_from_dives(conn, cfg=cfg)
+    # simulate a hand edit: the CLI stamps updated_utc=now(), strictly newer than the dive date.
+    store.upsert_seed(conn, "solarseed", visibility="public-live",
+                      origin_note="HAND EDITED ORIGIN", must_include="keep me",
+                      updated_utc="2030-01-01T00:00:00+00:00")
+    summary = deep_dive.backfill_seeds_from_dives(conn, cfg=cfg)
+    seed = store.get_seed(conn, "solarseed")
+    assert seed["origin_note"] == "HAND EDITED ORIGIN"      # the hand edit survived
+    assert seed["must_include"] == "keep me"
+    assert "solarseed" in summary["skipped_newer"]
+    conn.close()
+
+
+# --------------------------- data safety: writing over an OLDER seed preserves its steering columns
+
+
+def test_backfill_preserves_must_include_over_an_older_seed(tmp_path):
+    conn, cfg = _setup_backfill(tmp_path)
+    # an OLDER seed (2020) with operator-owned steering columns the backfill must not null out.
+    store.upsert_seed(conn, "solarseed", visibility=None, origin_note="stale placeholder",
+                      must_include="PRESERVE ME", must_avoid="avoid this",
+                      updated_utc="2020-01-01T00:00:00+00:00")
+    deep_dive.backfill_seeds_from_dives(conn, cfg=cfg)
+    seed = store.get_seed(conn, "solarseed")
+    assert "cabin" in seed["origin_note"]                   # origin refreshed from the dive...
+    assert seed["must_include"] == "PRESERVE ME"            # ... but the steering columns preserved
+    assert seed["must_avoid"] == "avoid this"
+    conn.close()
+
+
+# --------------------------- AC: a plain re-run is idempotent (no drift)
+
+
+def test_backfill_is_idempotent(tmp_path):
+    conn, cfg = _setup_backfill(tmp_path)
+    deep_dive.backfill_seeds_from_dives(conn, cfg=cfg)
+    slugs = ("solarseed", "rejog-core", "theimagedepot", "codenoscopy")
+    first = {s: store.get_seed(conn, s) for s in slugs}
+    summary2 = deep_dive.backfill_seeds_from_dives(conn, cfg=cfg)
+    second = {s: store.get_seed(conn, s) for s in slugs}
+    assert first == second                                  # identical content on a plain re-run
+    # the stamp is the stable dive date, so a re-run re-writes the identical value (not "newer").
+    assert "solarseed" in summary2["seeded"]
+    assert summary2["skipped_newer"] == []
+    conn.close()
+
+
+# --------------------------- mapped but no harvested dive: neither seeded nor an error
+
+
+def test_backfill_mapped_but_no_dive_is_not_an_error(tmp_path):
+    conn = _backfill_db(tmp_path)
+    conn.commit()
+    # mapped, but the dive_mdx path was never harvested -> no_dive, no seed, no crash.
+    cfg = {"site_content": {"site_project": "throughlinetech-site",
+                            "projects": [{"project_slug": "ghost", "dive_mdx": "missing.mdx"}]}}
+    summary = deep_dive.backfill_seeds_from_dives(conn, cfg=cfg)
+    assert summary["no_dive"] == ["ghost"]
+    assert summary["seeded"] == []
+    assert store.get_seed(conn, "ghost") is None
+    conn.close()
+
+
+# --------------------------- no [site_content] config at all -> empty summary, no crash
+
+
+def test_backfill_no_site_content_config_is_empty(tmp_path):
+    conn = _db(tmp_path)
+    summary = deep_dive.backfill_seeds_from_dives(conn, cfg={})
+    assert summary == {"seeded": [], "skipped_newer": [], "no_origin": [],
+                       "no_dive": [], "visibility_unset": [], "errors": []}
+    conn.close()
