@@ -9,6 +9,8 @@ the steer riding last after the subordination clause, and PROMPT_VERSION riding 
 import json
 import urllib.error
 
+import yaml  # dev/test env dependency only; worklog/ hand-emits frontmatter with NO runtime yaml.
+
 from worklog import db as dbmod
 from worklog import deep_dive
 from worklog import report as reportmod
@@ -984,4 +986,212 @@ def test_draft_router_down_skips_lint_null_lint_json(tmp_path):
     assert result["lint"] == []           # no prose -> lint skipped, empty for the caller
     row = store.get_dive(conn, result["dive_id"])
     assert row["lint_json"] is None       # ... and NULL on the row
+    conn.close()
+
+
+# =============================================================== brief 06: mdx render (render_dive)
+# render_dive is PURE (no conn, no dispatch), so it is exercised directly on hand-built bodies + a
+# yaml.safe_load round-trip that proves the emitted frontmatter is valid YAML with the exact site
+# contract (fixed section/template, unquoted dates, no dashes). The draft/revise wiring is exercised
+# with the same injected counting fetch used above, so "mdx stored when format==mdx, None otherwise"
+# is asserted straight off the stored row. All dash chars stay referenced by escape (chr(0x2014) /
+# chr(0x2013)) so this file remains pure ASCII.
+
+# A lint-clean body (no frontmatter): a real opening paragraph, then the two required H2 sections.
+_MDX_BODY = (
+    "I built Project Alpha to scratch my own itch, and it grew into a small tool.\n\n"
+    "## Origin\n\n"
+    "It started as a quick script for my own workflow.\n\n"
+    "## Throughline\n\n"
+    "It connects to the larger body of work on this site.\n\n"
+    "## Current Status\n\n"
+    "Public and live today.\n"
+)
+
+
+def _frontmatter_block(mdx):
+    """The YAML text between the first two '---' fences of a rendered MDX string."""
+    lines = mdx.splitlines()
+    assert lines[0] == "---", "mdx must open with a frontmatter fence"
+    end = lines.index("---", 1)
+    return "\n".join(lines[1:end])
+
+
+# --------------------------- AC: format=md emits NO frontmatter block, mdx is None
+
+
+def test_render_dive_md_has_no_frontmatter():
+    out = deep_dive.render_dive(_MDX_BODY, make_params(format="md"),
+                                slug="alpha", display_name="Project Alpha")
+    assert out["mdx"] is None                          # md -> no frontmatter emitted at all
+    assert not out["markdown"].startswith("---")       # body only
+    assert out["markdown"] == _MDX_BODY                # linted body, as-is
+
+
+# --------------------------- AC: format=mdx emits valid YAML with every required field
+
+
+def test_render_dive_mdx_frontmatter_is_valid_yaml_with_required_fields():
+    out = deep_dive.render_dive(
+        _MDX_BODY, make_params(format="mdx"),
+        slug="alpha", display_name="Project Alpha", now_date="2026-07-13",
+    )
+    assert out["mdx"].startswith("---")
+    fm = yaml.safe_load(_frontmatter_block(out["mdx"]))
+    for field in ("title", "description", "section", "nav_title",
+                  "template", "date_created", "date_updated"):
+        assert field in fm, f"{field} missing from frontmatter"
+    assert fm["section"] == "Project Deep Dives"        # fixed field
+    assert fm["template"] == "longform"                 # fixed field
+    assert fm["title"] == "Project Alpha"               # falls back to display_name
+    assert fm["nav_title"] == "Project Alpha"
+    assert "nav_order" not in fm                         # omitted, never fabricated
+    assert fm["description"].startswith("I built Project Alpha")  # derived from the body
+    # the body follows the closing fence.
+    assert out["mdx"].split("---", 2)[2].lstrip().startswith("I built Project Alpha")
+
+
+def test_render_dive_mdx_supplied_fields_win_and_nav_order_is_emitted():
+    out = deep_dive.render_dive(
+        _MDX_BODY, make_params(format="mdx"),
+        slug="alpha", display_name="Project Alpha",
+        title="Custom Title", description="A custom description.",
+        nav_title="Nav", nav_order=70,
+    )
+    fm = yaml.safe_load(_frontmatter_block(out["mdx"]))
+    assert fm["title"] == "Custom Title"
+    assert fm["description"] == "A custom description."
+    assert fm["nav_title"] == "Nav"
+    assert fm["nav_order"] == 70
+
+
+# --------------------------- AC: a colliding nav_order is reported as a violation
+
+
+def test_render_dive_nav_order_collision_is_a_violation():
+    out = deep_dive.render_dive(
+        _MDX_BODY, make_params(format="mdx"),
+        slug="alpha", display_name="Project Alpha",
+        nav_order=50, existing_nav_orders=[4, 50, 160],
+    )
+    assert any(v["rule"] == "nav-order-collision" and v["severity"] == "fail"
+               for v in out["violations"]), out["violations"]
+    # SURFACED, not dropped: the number is still emitted.
+    fm = yaml.safe_load(_frontmatter_block(out["mdx"]))
+    assert fm["nav_order"] == 50
+
+
+def test_render_dive_no_collision_when_unique_or_unchecked():
+    unique = deep_dive.render_dive(
+        _MDX_BODY, make_params(format="mdx"),
+        nav_order=51, existing_nav_orders=[4, 50, 160],
+    )
+    assert not any(v["rule"] == "nav-order-collision" for v in unique["violations"])
+    # no existing set supplied -> no collision check even on an otherwise-taken number.
+    unchecked = deep_dive.render_dive(_MDX_BODY, make_params(format="mdx"), nav_order=50)
+    assert not any(v["rule"] == "nav-order-collision" for v in unchecked["violations"])
+
+
+# --------------------------- AC: date_created preserved, date_updated is the run date
+
+
+def test_render_dive_preserves_date_created_and_stamps_updated():
+    out = deep_dive.render_dive(
+        _MDX_BODY, make_params(format="mdx"),
+        slug="alpha", display_name="Project Alpha",
+        date_created="2026-02-20", now_date="2026-07-13",
+    )
+    fm = yaml.safe_load(_frontmatter_block(out["mdx"]))
+    assert str(fm["date_created"]) == "2026-02-20"      # preserved from the existing dive
+    assert str(fm["date_updated"]) == "2026-07-13"      # always the run date
+    # unquoted YYYY-MM-DD parses to a date, not a string.
+    import datetime as _dt
+    assert isinstance(fm["date_created"], _dt.date)
+
+
+def test_render_dive_date_created_defaults_to_run_date_when_absent():
+    out = deep_dive.render_dive(
+        _MDX_BODY, make_params(format="mdx"), now_date="2026-07-13",
+    )
+    fm = yaml.safe_load(_frontmatter_block(out["mdx"]))
+    assert str(fm["date_created"]) == "2026-07-13"
+    assert str(fm["date_updated"]) == "2026-07-13"
+
+
+# --------------------------- AC: the rendered MDX contains no em-dash or en-dash
+
+
+def test_render_dive_mdx_has_no_dashes():
+    out = deep_dive.render_dive(
+        _MDX_BODY, make_params(format="mdx"),
+        slug="alpha", display_name="Project Alpha",
+    )
+    assert chr(0x2014) not in out["mdx"]                # em-dash
+    assert chr(0x2013) not in out["mdx"]                # en-dash
+
+
+def test_render_dive_description_is_truncated_and_dash_free():
+    # A long single-paragraph body forces truncation; the '...' marker is ASCII, never an em-dash.
+    long_body = ("word " * 80).strip() + _SECTIONS
+    out = deep_dive.render_dive(long_body, make_params(format="mdx"), slug="alpha")
+    fm = yaml.safe_load(_frontmatter_block(out["mdx"]))
+    assert len(fm["description"]) <= 170                # ~160 + the ASCII ellipsis
+    assert fm["description"].endswith("...")
+    assert chr(0x2014) not in out["mdx"] and chr(0x2013) not in out["mdx"]
+
+
+def test_render_dive_string_scalars_survive_embedded_quotes_and_colons():
+    # json.dumps makes a valid YAML double-quoted flow scalar even with quotes/colons inside.
+    tricky = 'Alpha: the "real" story'
+    out = deep_dive.render_dive(
+        _MDX_BODY, make_params(format="mdx"), title=tricky, description=tricky,
+    )
+    fm = yaml.safe_load(_frontmatter_block(out["mdx"]))
+    assert fm["title"] == tricky
+    assert fm["description"] == tricky
+
+
+# --------------------------- wiring: draft/revise store the mdx column only for format=mdx
+
+
+def test_draft_mdx_format_stores_mdx_column(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    result = draft(conn, "pA", make_params(format="mdx"), "steer",
+                   apirouter_url="http://x", fetch=_counting_fetch([], text=_CLEAN_DIVE))
+    row = store.get_dive(conn, result["dive_id"])
+    assert row["mdx"] is not None
+    assert row["mdx"].startswith("---")
+    fm = yaml.safe_load(_frontmatter_block(row["mdx"]))
+    assert fm["title"] == "Project Alpha"               # title from the project's display_name
+    assert fm["section"] == "Project Deep Dives"
+    # the markdown column is UNCHANGED (the body, no frontmatter). The dispatch path strips
+    # surrounding whitespace, so it is the stripped clean dive.
+    assert row["markdown"] == _CLEAN_DIVE.strip()
+    assert not row["markdown"].startswith("---")
+    conn.close()
+
+
+def test_draft_md_format_leaves_mdx_column_null(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    result = draft(conn, "pA", make_params(format="md"), "steer",
+                   apirouter_url="http://x", fetch=_counting_fetch([], text=_CLEAN_DIVE))
+    row = store.get_dive(conn, result["dive_id"])
+    assert row["mdx"] is None
+    conn.close()
+
+
+def test_revise_mdx_format_stores_mdx_column(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    first = draft(conn, "pA", make_params(format="mdx"), "v1",
+                  apirouter_url="http://x", fetch=_counting_fetch([], text=_CLEAN_DIVE))
+    rev = revise(conn, first["dive_id"], "tighten it",
+                 apirouter_url="http://x", fetch=_capturing_fetch([], text=_CLEAN_DIVE))
+    row = store.get_dive(conn, rev["dive_id"])
+    assert row["kind"] == "revision"
+    assert row["mdx"] is not None and row["mdx"].startswith("---")
+    fm = yaml.safe_load(_frontmatter_block(row["mdx"]))
+    assert fm["title"] == "Project Alpha"               # looked up from the projects table
     conn.close()

@@ -1198,6 +1198,193 @@ def lint_and_repair(
     return repaired, lint(repaired, params, facts), True
 
 
+# ================================================================ mdx render (brief 06, Plan A)
+# A finished dive is EMITTED either as plain Markdown (the body alone) or as an MDX file that drops
+# straight into the site's content tree with VALID frontmatter, so the later export path (Plan D) has
+# nothing left to decide. This is the ONE place the site's frontmatter contract is encoded, verified
+# against the real deep-dive .mdx files (johnny-solarseed.mdx, tradetrack2.mdx):
+#   - fixed fields: section = "Project Deep Dives", template = "longform";
+#   - dates are UNQUOTED YYYY-MM-DD; string scalars are double-quoted;
+#   - field order: title, description, section, nav_title, nav_order?, template, draft,
+#     date_created, date_updated.
+# String scalars are emitted with json.dumps(value): a JSON string is a valid YAML double-quoted flow
+# scalar (it escapes embedded quotes/colons and is ASCII-safe because json defaults to ensure_ascii),
+# so the block is guaranteed-valid YAML with NO PyYAML RUNTIME dependency (the hub is stdlib-first).
+# nav_order is a bare int, OMITTED when unknown (never fabricated); draft a bare true/false; dates
+# bare YYYY-MM-DD. A supplied nav_order that collides with existing_nav_orders is SURFACED as a
+# nav-order-collision violation (same dict shape as lint), never silently reassigned or dropped.
+
+_SECTION = "Project Deep Dives"
+_TEMPLATE = "longform"
+_DESC_LIMIT = 160
+
+
+def _as_ymd(value, default: str) -> str:
+    """Coerce a date value to a bare YYYY-MM-DD string. None -> `default`; a str is taken as-is (it
+    is YYYY-MM-DD by contract, e.g. a preserved date_created or a caller-supplied now_date); a
+    date/datetime is strftime'd. ASCII throughout."""
+    if value is None:
+        return default
+    if isinstance(value, str):
+        s = value.strip()
+        return s or default
+    try:
+        return value.strftime("%Y-%m-%d")
+    except AttributeError:
+        return str(value)
+
+
+def _first_body_paragraph(body) -> str:
+    """The first contiguous run of prose lines in `body`, skipping leading blank lines, ATX headings,
+    and MDX import/comment/JSX-only lines. Returns '' when the body carries no prose."""
+    para: list = []
+    for raw in (body or "").splitlines():
+        line = raw.strip()
+        is_break = (
+            not line
+            or line.startswith("#")
+            or line.startswith("import ")
+            or line.startswith("{/*")
+            or line.startswith("<")
+        )
+        if is_break:
+            if para:
+                break
+            continue
+        para.append(line)
+    return " ".join(para)
+
+
+def _derive_description(body, limit: int = _DESC_LIMIT) -> str:
+    """A one-line description derived from the dive: the first prose paragraph collapsed to a single
+    line and truncated to ~`limit` chars at a word boundary. A truncation is marked with ASCII '...'
+    - never an em-dash (the body is already linted, so this is the only text we introduce)."""
+    text = re.sub(r"\s+", " ", _first_body_paragraph(body)).strip()
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rstrip()
+    sp = cut.rfind(" ")
+    if sp > 40:  # only honor a word boundary when it is not absurdly early
+        cut = cut[:sp].rstrip()
+    return cut + "..."
+
+
+def render_dive(
+    markdown,
+    params,
+    *,
+    slug=None,
+    display_name=None,
+    title=None,
+    description=None,
+    nav_title=None,
+    nav_order=None,
+    draft=False,
+    date_created=None,
+    date_updated=None,
+    existing_nav_orders=None,
+    now_date=None,
+) -> dict:
+    """Render ONE dive as plain Markdown and (only when params.format == "mdx") as an MDX file with
+    VALID site frontmatter. PURE: no conn, no dispatch, no IO. Returns
+    {"markdown": <body, NO frontmatter>, "mdx": <str or None>, "violations": [...]}.
+
+    - "markdown" is the linted body as-is (no frontmatter block).
+    - "mdx" is a YAML frontmatter block ('---' ... '---') + a blank line + the body when the format
+      is mdx; None for md (or any non-mdx format) - no frontmatter is emitted at all.
+
+    Frontmatter fields are DERIVED DETERMINISTICALLY:
+      title        - supplied `title`, else `display_name`, else `slug`.
+      description  - supplied `description`, else the first prose paragraph of the body, one-lined
+                     and truncated to ~160 chars (see _derive_description).
+      section      - always "Project Deep Dives".
+      nav_title    - supplied `nav_title`, else `display_name`, else the resolved title.
+      nav_order    - the supplied int; OMITTED when None (an ordering is never fabricated).
+      template     - always "longform".
+      draft        - the bool, emitted as a bare true/false (always emitted, for a stable shape).
+      date_created - preserved from `date_created` when supplied, else the run date.
+      date_updated - ALWAYS the run date (`now_date` or today's UTC date), YYYY-MM-DD.
+
+    The run date is `now_date` (str YYYY-MM-DD or a date/datetime) or today's UTC date. Every string
+    scalar is emitted via json.dumps (valid, ASCII-safe YAML). When `nav_order` and
+    `existing_nav_orders` are both supplied and the chosen nav_order is already allocated, a
+    {"rule": "nav-order-collision", "severity": "fail", "text": ...} violation is appended and
+    SURFACED (the number is still emitted; it is never silently reassigned). No em-dashes or
+    en-dashes are ever introduced by the fields this function emits.
+    """
+    p = _as_params(params)
+    body = markdown or ""
+    violations: list = []
+    result = {"markdown": body, "mdx": None, "violations": violations}
+
+    # md (or anything not mdx): no frontmatter at all, mdx stays None.
+    if p.format != "mdx":
+        return result
+
+    run_date = _as_ymd(now_date, datetime.now(timezone.utc).strftime("%Y-%m-%d"))
+    created_date = _as_ymd(date_created, run_date)
+    updated_date = run_date
+
+    resolved_title = title or display_name or slug or "Untitled"
+    resolved_desc = description if description is not None else _derive_description(body)
+    if not resolved_desc:
+        resolved_desc = resolved_title
+    resolved_nav_title = nav_title or display_name or resolved_title
+
+    # nav_order collision: SURFACE it, never silently reassign or drop the number.
+    if nav_order is not None and existing_nav_orders is not None:
+        if int(nav_order) in {int(n) for n in existing_nav_orders}:
+            violations.append(
+                {
+                    "rule": "nav-order-collision",
+                    "severity": "fail",
+                    "text": f"nav_order {int(nav_order)} already allocated",
+                }
+            )
+
+    # Hand-emit the frontmatter (no PyYAML runtime dep). json.dumps for every string scalar makes a
+    # guaranteed-valid, ASCII-safe YAML double-quoted flow scalar; ints/bools/dates stay bare.
+    lines = [
+        "---",
+        "title: " + json.dumps(resolved_title),
+        "description: " + json.dumps(resolved_desc),
+        "section: " + json.dumps(_SECTION),
+        "nav_title: " + json.dumps(resolved_nav_title),
+    ]
+    if nav_order is not None:
+        lines.append("nav_order: " + str(int(nav_order)))
+    lines.append("template: " + json.dumps(_TEMPLATE))
+    lines.append("draft: " + ("true" if draft else "false"))
+    lines.append("date_created: " + created_date)
+    lines.append("date_updated: " + updated_date)
+    lines.append("---")
+
+    frontmatter = "\n".join(lines)
+    result["mdx"] = frontmatter + "\n\n" + body.lstrip("\n")
+    return result
+
+
+def _render_mdx_for_row(params, final_md, slug, display_name, created, lint_residual):
+    """Shared draft/revise wiring for the mdx column. When params.format == "mdx" and there is prose,
+    render the export-ready MDX from the FINAL body and MERGE any render violations into
+    `lint_residual` IN PLACE (so they land in both lint_json and result["lint"]); returns the mdx
+    string. Returns None when the format is not mdx or there is no prose. `created` is the row's
+    created_utc (ISO); its date part becomes now_date so date_updated matches the row's date."""
+    if params.format != "mdx" or not final_md:
+        return None
+    now_date = created[:10] if isinstance(created, str) else None
+    rendered = render_dive(
+        final_md,
+        params,
+        slug=slug,
+        display_name=display_name,
+        now_date=now_date,
+    )
+    if rendered["violations"]:
+        lint_residual.extend(rendered["violations"])
+    return rendered["mdx"]
+
+
 def draft(
     conn,
     slug,
@@ -1310,6 +1497,16 @@ def draft(
         )
 
     created = now_utc or datetime.now(timezone.utc).isoformat()
+
+    # When the caller asked for mdx and there is prose, render the export-ready MDX from the FINAL
+    # (possibly repaired) body with deterministic frontmatter (title/nav_title from the display name,
+    # description auto-derived, no nav_order, dated the row's created date). Any render violation
+    # (e.g. a nav_order collision) merges into the residual lint list so it is stored AND surfaced.
+    # For a non-mdx format the mdx column stays None; the markdown column is unchanged either way.
+    mdx_out = _render_mdx_for_row(
+        p, final_md, slug, project.get("display_name") or slug, created, lint_residual
+    )
+
     dive_id = store.insert_dive(
         conn,
         slug,
@@ -1321,6 +1518,7 @@ def draft(
         prompt_version=PROMPT_VERSION,
         corpus_fingerprint=profile.compute_fingerprint(conn, slug),
         markdown=final_md,
+        mdx=mdx_out,
         lint_json=json.dumps(lint_residual) if prose is not None else None,
         narrated=1 if final_md else 0,
     )
@@ -1433,6 +1631,19 @@ def revise(
         )
 
     created = now_utc or datetime.now(timezone.utc).isoformat()
+
+    # Same mdx wiring as draft: render the export-ready MDX from the FINAL body when the format is
+    # mdx, merging any render violation into the residual lint list. The display name is looked up
+    # only when it is actually needed. Non-mdx leaves the mdx column None.
+    display = slug
+    if p.format == "mdx" and final_md:
+        drow = conn.execute(
+            "SELECT display_name FROM projects WHERE project_slug = ?", (slug,)
+        ).fetchone()
+        if drow and drow[0]:
+            display = drow[0]
+    mdx_out = _render_mdx_for_row(p, final_md, slug, display, created, lint_residual)
+
     new_id = store.insert_dive(
         conn,
         slug,
@@ -1444,6 +1655,7 @@ def revise(
         prompt_version=PROMPT_VERSION,
         corpus_fingerprint=profile.compute_fingerprint(conn, slug),
         markdown=final_md,
+        mdx=mdx_out,
         lint_json=json.dumps(lint_residual) if prose is not None else None,
         narrated=1 if final_md else 0,
     )
