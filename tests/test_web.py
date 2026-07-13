@@ -1478,3 +1478,104 @@ def test_api_deep_dive_unknown_job_404(tmp_path, monkeypatch):
     resp = client.get(f"/api/deep-dive/job/{uuid.uuid4().hex}")
     assert resp.status_code == 404
     assert resp.json()["detail"] == "unknown deep-dive job"
+
+
+# ================================================================================= ticket 69
+# Plan C, brief 12 - staleness + history + diff backend. query.landed_since + GET /dive/{id} +
+# GET /{slug}/staleness. The staleness endpoint reports whether the latest dive's stored corpus
+# fingerprint differs from the project's current one, and what commits/releases/tickets landed
+# after the dive was written; /dive/{id} returns one older version for the history to render.
+
+
+def _insert_completed_ticket(db_path, ticket_id, slug, identifier, title, completed_utc):
+    conn = dbmod.connect(db_path)
+    _insert_ticket(conn, ticket_id, slug, identifier, title, state="Done",
+                   completed_utc=completed_utc, updated_utc=completed_utc)
+    conn.commit()
+    conn.close()
+
+
+def test_query_landed_since_counts_commits_and_tickets(tmp_path, monkeypatch):
+    db_path = _dd_seed_projects(_fixture_db(tmp_path))
+    _insert_completed_ticket(db_path, "t_pa_done", "pA", "PA-9", "ship pA", "2026-02-05T00:00:00+00:00")
+    conn = _query_conn(db_path)
+    try:
+        # since BEFORE the fixture's Feb commits -> all 3 pA commits + the completed ticket land
+        landed = query.landed_since(conn, "pA", "2026-01-01T00:00:00+00:00")
+        assert landed["commits"] == 3  # a1, a2, a3 (all on r_a / pA)
+        ids = {t["identifier"] for t in landed["tickets"]}
+        assert "PA-9" in ids and "PA-2" in ids  # both completed pA tickets landed after the dive
+        assert landed["releases"] == []  # no github_tags in the fixture
+        # since AFTER everything -> nothing landed
+        empty = query.landed_since(conn, "pA", "2027-01-01T00:00:00+00:00")
+        assert empty["commits"] == 0 and empty["tickets"] == []
+        # a null since bounds no interval -> zeroes
+        none = query.landed_since(conn, "pA", None)
+        assert none["commits"] == 0 and none["since"] is None
+    finally:
+        conn.close()
+
+
+def test_api_deep_dive_staleness_reports_stale_and_landed(tmp_path, monkeypatch):
+    db_path = _dd_seed_projects(_fixture_db(tmp_path))
+    _insert_completed_ticket(db_path, "t_pa_done", "pA", "PA-9", "ship pA", "2026-02-05T00:00:00+00:00")
+    # a dive written 2026-01-01 with a fabricated fingerprint -> stale (real fp differs), and the
+    # Feb commits + the completed ticket all land AFTER it
+    conn = dbmod.connect(db_path)
+    _store.insert_dive(conn, "pA", created_utc="2026-01-01T00:00:00+00:00", kind="draft",
+                       prompt_version="dd-1", corpus_fingerprint="stale-fp", markdown="# pA\n\nold")
+    conn.commit()
+    conn.close()
+
+    client = _authed_client(db_path, monkeypatch)
+    resp = client.get("/api/deep-dive/pA/staleness")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["has_dive"] is True
+    assert body["stale"] is True  # stale-fp != the project's real corpus fingerprint
+    assert body["dive_date"] == "2026-01-01T00:00:00+00:00"
+    assert body["landed_since"]["commits"] == 3
+    assert "PA-9" in {t["identifier"] for t in body["landed_since"]["tickets"]}
+    # no [site_content] config in the test env -> no published mdx / published_dive
+    assert body["published_mdx"] is None
+    assert body["published_dive"] is None
+
+
+def test_api_deep_dive_staleness_no_dive(tmp_path, monkeypatch):
+    db_path = _dd_seed_projects(_fixture_db(tmp_path))
+    client = _authed_client(db_path, monkeypatch)
+    body = client.get("/api/deep-dive/pA/staleness").json()
+    assert body["has_dive"] is False
+    assert body["stale"] is None
+    assert body["dive_date"] is None
+    assert body["landed_since"]["commits"] == 0
+
+
+def test_api_deep_dive_by_id_returns_full_dive(tmp_path, monkeypatch):
+    db_path = _dd_seed_projects(_fixture_db(tmp_path))
+    conn = dbmod.connect(db_path)
+    dive_id = _store.insert_dive(conn, "pA", created_utc="2026-02-01T00:00:00+00:00", kind="draft",
+                                 params_json=json.dumps({"format": "md", "length": "short"}),
+                                 steer="tight", prompt_version="dd-1", corpus_fingerprint="fp-x",
+                                 markdown="# pA\n\nbody", lint_json=json.dumps([]), narrated=1)
+    conn.commit()
+    conn.close()
+
+    client = _authed_client(db_path, monkeypatch)
+    resp = client.get(f"/api/deep-dive/dive/{dive_id}")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["id"] == dive_id
+    assert body["markdown"] == "# pA\n\nbody"
+    assert body["kind"] == "draft"
+    assert body["params"] == {"format": "md", "length": "short"}
+    assert body["lint"] == []
+
+    assert client.get("/api/deep-dive/dive/999999").status_code == 404
+
+
+def test_api_deep_dive_69_routes_require_auth(tmp_path, monkeypatch):
+    db_path = _dd_seed_projects(_fixture_db(tmp_path))
+    client = _client(db_path, monkeypatch)  # never logged in
+    assert client.get("/api/deep-dive/dive/1").status_code == 401
+    assert client.get("/api/deep-dive/pA/staleness").status_code == 401

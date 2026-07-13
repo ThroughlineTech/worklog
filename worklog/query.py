@@ -718,6 +718,61 @@ def project_list(conn: sqlite3.Connection) -> list[dict]:
     )
 
 
+def landed_since(conn: sqlite3.Connection, slug: str, since: str | None) -> dict:
+    """What has landed for one project in the interval (since, now] - the deep-dive staleness
+    banner's "what changed since this dive was written" (Plan C, brief 12).
+
+    `since` is an ISO timestamp (a dive's created_utc); a None/blank `since` bounds no interval and
+    returns zeroes (a dive with no stored date cannot anchor "since"). Only Dan's non-merge commits
+    count (v_dan_commits), consistent with the rest of the query core; releases are github_tags rows
+    flagged is_release; tickets are plane_tickets closed (completed_utc set) after `since`. Returns
+    {"since", "commits", "commit_subjects": [str], "releases": [{"name","release_name",
+    "created_utc"}], "tickets": [{"identifier","title","completed_utc"}]}.
+    """
+    empty = {"since": since, "commits": 0, "commit_subjects": [], "releases": [], "tickets": []}
+    if not since:
+        return empty
+    commits = conn.execute(
+        "SELECT COUNT(*) FROM v_dan_commits WHERE project_slug = ? AND authored_utc > ?",
+        (slug, since),
+    ).fetchone()[0]
+    subjects = [
+        r["subject"]
+        for r in _rows(
+            conn,
+            "SELECT c.subject AS subject FROM commits c "
+            "JOIN repos r ON r.repo_id = c.repo_id "
+            "JOIN authors a ON a.email = c.author_email AND a.is_primary = 1 "
+            "WHERE r.project_slug = ? AND r.is_excluded = 0 AND c.is_merge = 0 "
+            "AND c.authored_utc > ? ORDER BY c.authored_utc DESC LIMIT 8",
+            (slug, since),
+        )
+        if (r.get("subject") or "").strip()
+    ]
+    releases = _rows(
+        conn,
+        "SELECT t.name AS name, t.release_name AS release_name, t.created_utc AS created_utc "
+        "FROM github_tags t JOIN repos r ON r.repo_id = t.repo_id "
+        "WHERE r.project_slug = ? AND t.is_release = 1 AND t.created_utc > ? "
+        "ORDER BY t.created_utc DESC LIMIT 20",
+        (slug, since),
+    )
+    tickets = _rows(
+        conn,
+        "SELECT identifier, title, completed_utc FROM plane_tickets "
+        "WHERE project_slug = ? AND completed_utc IS NOT NULL AND completed_utc > ? "
+        "ORDER BY completed_utc DESC LIMIT 50",
+        (slug, since),
+    )
+    return {
+        "since": since,
+        "commits": commits,
+        "commit_subjects": subjects,
+        "releases": releases,
+        "tickets": tickets,
+    }
+
+
 def project_profile(conn: sqlite3.Connection, slug: str) -> dict | None:
     """The stored baseline profile for one project (Section 9 / ticket 52, 7.4).
 

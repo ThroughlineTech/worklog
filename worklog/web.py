@@ -22,6 +22,8 @@ Endpoints (docs/WORKFLOW.md Section 7's "Web endpoints mirror these" line):
   POST /api/deep-dive/{dive_id}/revise?steer=&<knobs>                (starts a revise job)
   GET  /api/deep-dive/job/{job_id}                                   (polls a deep-dive job)
   GET  /api/deep-dive/{slug}                                         (latest dive + lint + history)
+  GET  /api/deep-dive/dive/{dive_id}                                 (one dive by id, for history)
+  GET  /api/deep-dive/{slug}/staleness                              (staleness + landed-since + mdx)
   GET  /api/deep-dive/seed/{slug}  /  PUT /api/deep-dive/seed/{slug} (read/write the origin seed)
 
 Judgment calls (documented once here, not repeated per route):
@@ -937,6 +939,45 @@ def api_deep_dive_seed_put(
     )
     conn.commit()
     return store.get_seed(conn, slug)
+
+
+@app.get("/api/deep-dive/dive/{dive_id}")
+def api_deep_dive_by_id(dive_id: int, conn: sqlite3.Connection = Depends(get_conn)):
+    """One dive by id as the full public shape (markdown + mdx + parsed lint), for rendering a
+    selected OLDER version from the version history (Plan C, brief 12). Unknown id -> 404. Four
+    path segments, so it never collides with the 3-segment GET /api/deep-dive/{slug} below."""
+    dive = store.get_dive(conn, dive_id)
+    if dive is None:
+        raise HTTPException(status_code=404, detail="unknown dive")
+    return _dive_public(dive)
+
+
+@app.get("/api/deep-dive/{slug}/staleness")
+def api_deep_dive_staleness(slug: str, conn: sqlite3.Connection = Depends(get_conn)):
+    """Staleness of the project's latest dive, what has landed since it was written, and the site's
+    currently published mdx (Plan C, brief 12 - the staleness banner + the diff target).
+
+    `stale` is whether the latest dive's stored corpus fingerprint differs from the project's
+    CURRENT one (store.dive_is_stale); `dive_date` is that dive's created_utc; `landed_since` is
+    query.landed_since over the interval (dive_date, now] - the commits, releases, and completed
+    tickets the banner names. `published_dive` (meta) and `published_mdx` (raw text, for the diff)
+    come from the site content map (deep_dive.load_site_content), or null when the project is not
+    mapped / has no harvested published dive. `has_dive` is False when there is no DB dive at all -
+    the banner then has nothing to report. Four path segments; no collision with GET {slug}."""
+    latest = store.latest_dive(conn, slug)
+    since = latest.get("created_utc") if latest else None
+    site = deep_dive.load_site_content(conn, slug)  # never raises; None when unmapped
+    published_dive = site.get("published_dive") if site else None
+    published_mdx = site["dive"]["content"] if (site and site.get("dive")) else None
+    return {
+        "slug": slug,
+        "has_dive": latest is not None,
+        "stale": store.dive_is_stale(conn, latest) if latest else None,
+        "dive_date": since,
+        "landed_since": query.landed_since(conn, slug, since),
+        "published_dive": published_dive,
+        "published_mdx": published_mdx,
+    }
 
 
 @app.get("/api/deep-dive/{slug}")

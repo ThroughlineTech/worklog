@@ -226,6 +226,18 @@ export const api = {
     return getJSON(`/api/deep-dive/${encodeURIComponent(slug)}`);
   },
 
+  // GET /api/deep-dive/dive/{id} -> the full dive (_dive_public shape), for rendering an older
+  // version selected from the history (brief 12).
+  diveById(id) {
+    return getJSON(`/api/deep-dive/dive/${encodeURIComponent(id)}`);
+  },
+
+  // GET /api/deep-dive/{slug}/staleness -> {has_dive, stale, dive_date, landed_since,
+  // published_dive, published_mdx} - the staleness banner + the diff's published-mdx target.
+  diveStaleness(slug) {
+    return getJSON(`/api/deep-dive/${encodeURIComponent(slug)}/staleness`);
+  },
+
   // GET /api/deep-dive/seed/{slug} -> the seed row or null
   getSeed(slug) {
     return getJSON(`/api/deep-dive/seed/${encodeURIComponent(slug)}`);

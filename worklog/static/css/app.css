@@ -799,3 +799,68 @@ table.data-table tbody tr:hover { background: var(--hover-wash); }
 }
 
 .deepdive-revise .table-toggle { align-self: flex-start; }
+
+/* ---------------------------------------------------------------------- deep dive: staleness (69) */
+
+.deepdive-banner {
+  margin: 0 0 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--status-warning);
+  border-radius: 8px;
+  background: var(--surface-1);
+}
+
+.deepdive-banner-head {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--status-warning);
+  margin-bottom: 4px;
+}
+
+.deepdive-history { display: flex; flex-direction: column; gap: 6px; }
+
+.deepdive-history-row {
+  font-family: inherit;
+  text-align: left;
+  border: 1px solid var(--border);
+  background: var(--surface-1);
+  color: var(--text-secondary);
+  border-radius: 6px;
+  padding: 8px 10px;
+  cursor: pointer;
+}
+
+.deepdive-history-row:hover { background: var(--hover-wash); }
+
+.deepdive-history-row.active {
+  border-color: var(--series-1);
+  color: var(--text-primary);
+}
+
+.deepdive-history-line {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* diff vs published mdx */
+.deepdive-diffwrap { margin: 12px 0; }
+
+.deepdive-diff {
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.deepdive-diff > div {
+  white-space: pre;
+  padding: 0 8px;
+  border-left: 3px solid transparent;
+}
+
+.diff-add { border-left-color: var(--status-good); color: var(--text-primary); }
+.diff-del { border-left-color: var(--status-critical); color: var(--text-primary); }
+.diff-ctx { color: var(--text-muted); }

@@ -43,6 +43,8 @@ export function renderDeepDive(params, query, root) {
   let steer = "";
   let currentDiveId = null; // the id of the dive currently displayed (the revise target)
   let reviseBtn = null; // the in-dive Revise button, so setBusy can disable it too
+  let publishedMdx = null; // the site's currently published mdx (the diff target), or null
+  let historyRows = []; // the project's version history (brief 12), cached for re-highlighting
 
   // ------------------------------------------------------------------ shell
   const title = document.createElement("h2");
@@ -55,6 +57,10 @@ export function renderDeepDive(params, query, root) {
   sub.textContent =
     "Recon a project, turn the knobs, steer, and generate a deep dive. Revision happens on the rendered dive.";
   root.appendChild(sub);
+
+  // Staleness banner (brief 12): filled when the project's latest dive predates the current corpus.
+  const bannerSlot = document.createElement("div");
+  root.appendChild(bannerSlot);
 
   // Row 1: project picker + Recon
   const pickRow = document.createElement("div");
@@ -140,6 +146,10 @@ export function renderDeepDive(params, query, root) {
   const diveSlot = document.createElement("div");
   root.appendChild(diveSlot);
 
+  // Version history (brief 12): every dive for the project, each selectable for display.
+  const historySlot = document.createElement("div");
+  root.appendChild(historySlot);
+
   loadProjects();
 
   // ------------------------------------------------------------------ project picker
@@ -191,9 +201,13 @@ export function renderDeepDive(params, query, root) {
     progressBox.textContent = "";
     currentDiveId = null;
     reviseBtn = null;
+    publishedMdx = null;
+    historyRows = [];
     reconSlot.textContent = "";
     seedSlot.textContent = "";
     diveSlot.textContent = "";
+    bannerSlot.textContent = "";
+    historySlot.textContent = "";
     showError("");
   }
 
@@ -300,6 +314,9 @@ export function renderDeepDive(params, query, root) {
     }
     if (cancelled || jobSlug !== selSlug) return;
     renderSeedEditor(seed);
+    // Surface the staleness banner + version history for any EXISTING dive of this project.
+    await loadStaleness(jobSlug);
+    await loadHistory(jobSlug);
   }
 
   function renderReconCard(result) {
@@ -518,7 +535,131 @@ export function renderDeepDive(params, query, root) {
       emptyState(diveSlot, "No dive was produced.");
       return;
     }
+    // Load staleness (banner + the published mdx the diff needs) BEFORE rendering so renderDive's
+    // diff control knows whether a published version exists to diff against.
+    await loadStaleness(jobSlug);
+    if (cancelled || jobSlug !== selSlug) return;
+    historyRows = data.history || [];
     renderDive(data.latest);
+    renderHistory(historyRows, data.latest.id);
+  }
+
+  // ------------------------------------------------------------------ staleness + history (brief 12)
+
+  async function loadStaleness(jobSlug) {
+    let st = null;
+    try {
+      st = await api.diveStaleness(jobSlug);
+    } catch (_) {
+      /* staleness is an enhancement; never block the page if the endpoint fails */
+    }
+    if (cancelled || jobSlug !== selSlug) return;
+    publishedMdx = st ? st.published_mdx : null;
+    renderStalenessBanner(st);
+  }
+
+  async function loadHistory(jobSlug) {
+    let data = null;
+    try {
+      data = await api.diveLatest(jobSlug);
+    } catch (_) {
+      /* history is an enhancement; degrade silently */
+    }
+    if (cancelled || jobSlug !== selSlug) return;
+    historyRows = (data && data.history) || [];
+    renderHistory(historyRows, currentDiveId);
+  }
+
+  function renderStalenessBanner(st) {
+    bannerSlot.textContent = "";
+    if (!st || !st.has_dive || !st.stale) return; // only when the latest dive is actually stale
+    const banner = document.createElement("div");
+    banner.className = "deepdive-banner";
+
+    const head = document.createElement("div");
+    head.className = "deepdive-banner-head";
+    const when = st.dive_date ? ` (written ${String(st.dive_date).slice(0, 10)})` : "";
+    head.textContent = `The latest dive${when} predates the current corpus.`;
+    banner.appendChild(head);
+
+    const landed = st.landed_since || {};
+    const bits = [];
+    if (landed.commits) bits.push(`${landed.commits} commit${landed.commits === 1 ? "" : "s"}`);
+    if ((landed.releases || []).length) bits.push(`${landed.releases.length} release${landed.releases.length === 1 ? "" : "s"}`);
+    if ((landed.tickets || []).length) bits.push(`${landed.tickets.length} completed ticket${landed.tickets.length === 1 ? "" : "s"}`);
+    const summary = document.createElement("div");
+    summary.className = "hint";
+    summary.textContent = bits.length
+      ? `Since then: ${bits.join(", ")}.`
+      : "The corpus files changed since then (no new commits, releases, or completed tickets in the interval).";
+    banner.appendChild(summary);
+
+    if ((landed.tickets || []).length) {
+      banner.appendChild(sectionList("Completed since", landed.tickets.map((t) => `${t.identifier || ""} ${t.title || ""}`.trim())));
+    }
+    if ((landed.releases || []).length) {
+      banner.appendChild(sectionList("Released since", landed.releases.map((r) => r.release_name || r.name || "")));
+    }
+    if ((landed.commit_subjects || []).length) {
+      banner.appendChild(sectionList("Recent commits", landed.commit_subjects));
+    }
+    bannerSlot.appendChild(banner);
+  }
+
+  function renderHistory(history, activeId) {
+    historySlot.textContent = "";
+    if (!history.length) return;
+    const hd = document.createElement("div");
+    hd.className = "section-heading";
+    hd.textContent = "Version history";
+    historySlot.appendChild(hd);
+
+    const list = document.createElement("div");
+    list.className = "deepdive-history";
+    for (const h of history) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "deepdive-history-row";
+      if (h.id === activeId) row.classList.add("active");
+
+      const p = h.params || {};
+      const knobStr = ["length", "register", "stack", "audience", "format"].map((k) => p[k]).filter(Boolean).join("/");
+      const date = String(h.created_utc || "").slice(0, 16).replace("T", " ");
+      const bits = [`#${h.id}`, h.kind || "?", date];
+      if (knobStr) bits.push(knobStr);
+      if (h.prompt_version) bits.push(h.prompt_version);
+      if (h.stale) bits.push("stale");
+
+      const line = document.createElement("div");
+      line.className = "deepdive-history-line";
+      line.textContent = bits.join("  |  ");
+      row.appendChild(line);
+      if (h.steer) {
+        const st = document.createElement("div");
+        st.className = "hint";
+        st.textContent = `steer: ${h.steer}`;
+        row.appendChild(st);
+      }
+      row.addEventListener("click", () => onSelectVersion(h.id));
+      list.appendChild(row);
+    }
+    historySlot.appendChild(list);
+  }
+
+  async function onSelectVersion(id) {
+    const jobSlug = selSlug;
+    let dive;
+    try {
+      dive = await api.diveById(id);
+    } catch (err) {
+      if (cancelled || jobSlug !== selSlug) return;
+      showError(`Could not load dive #${id}: ${err.message}`);
+      return;
+    }
+    if (cancelled || jobSlug !== selSlug) return;
+    renderDive(dive); // sets currentDiveId = dive.id
+    renderHistory(historyRows, dive.id); // re-highlight the selected version
+    diveSlot.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
   function renderDive(dive) {
@@ -550,7 +691,90 @@ export function renderDeepDive(params, query, root) {
       diveSlot.appendChild(mdCard);
     }
 
+    renderDiffControl(dive);
     renderReviseControl();
+  }
+
+  // Diff this dive against the site's currently published mdx (brief 12). Only offered when the
+  // site actually publishes a dive for this project (publishedMdx set by loadStaleness); a toggle
+  // so the (potentially long) diff does not dominate the page until asked for.
+  function renderDiffControl(dive) {
+    if (!publishedMdx) return;
+    const wrap = document.createElement("div");
+    wrap.className = "deepdive-diffwrap";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "table-toggle";
+    btn.textContent = "Diff vs published";
+    const panel = document.createElement("div");
+    let shown = false;
+    btn.addEventListener("click", () => {
+      shown = !shown;
+      if (shown) {
+        renderDiff(panel, publishedMdx, dive.mdx || dive.markdown || "");
+        btn.textContent = "Hide diff";
+      } else {
+        panel.textContent = "";
+        btn.textContent = "Diff vs published";
+      }
+    });
+    wrap.append(btn, panel);
+    diveSlot.appendChild(wrap);
+  }
+
+  function renderDiff(container, oldText, newText) {
+    container.textContent = "";
+    const caption = document.createElement("div");
+    caption.className = "hint";
+    caption.textContent = "Removed (published) vs added (this dive), line by line.";
+    container.appendChild(caption);
+    const pre = document.createElement("div");
+    pre.className = "deepdive-diff";
+    for (const r of lineDiff(oldText, newText)) {
+      const line = document.createElement("div");
+      line.className = r.t === "add" ? "diff-add" : r.t === "del" ? "diff-del" : "diff-ctx";
+      line.textContent = (r.t === "add" ? "+ " : r.t === "del" ? "- " : "  ") + r.s;
+      pre.appendChild(line);
+    }
+    container.appendChild(pre);
+  }
+
+  // A plain LCS line diff (no dependency - build-free SPA). Returns [{t:'ctx'|'add'|'del', s}].
+  // 'del' lines are in oldText (published) only; 'add' lines are in newText (this dive) only.
+  function lineDiff(oldText, newText) {
+    const a = String(oldText || "").split("\n");
+    const b = String(newText || "").split("\n");
+    const m = a.length;
+    const n = b.length;
+    if (m * n > 4000000) {
+      // Too large for an O(mn) table; fall back to a coarse "replaced wholesale" view.
+      return [{ t: "del", s: "(published version too large to diff inline)" }, ...b.map((s) => ({ t: "add", s }))];
+    }
+    const dp = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    const out = [];
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (a[i] === b[j]) {
+        out.push({ t: "ctx", s: a[i] });
+        i++;
+        j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        out.push({ t: "del", s: a[i] });
+        i++;
+      } else {
+        out.push({ t: "add", s: b[j] });
+        j++;
+      }
+    }
+    while (i < m) out.push({ t: "del", s: a[i++] });
+    while (j < n) out.push({ t: "add", s: b[j++] });
+    return out;
   }
 
   function renderLintPanel(lint) {
