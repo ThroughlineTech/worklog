@@ -17,6 +17,12 @@ Endpoints (docs/WORKFLOW.md Section 7's "Web endpoints mirror these" line):
   POST /api/harvest?full=&sources=&machines=
   POST /api/report?since=&until=&group=&projects=&family=&narrate=  (starts a job)
   GET  /api/report/{job_id}                                          (polls that job)
+  POST /api/deep-dive/recon?slug=&<knobs>                            (starts a recon job)
+  POST /api/deep-dive?slug=&steer=&<knobs>&since=&until=             (starts a draft job)
+  POST /api/deep-dive/{dive_id}/revise?steer=&<knobs>                (starts a revise job)
+  GET  /api/deep-dive/job/{job_id}                                   (polls a deep-dive job)
+  GET  /api/deep-dive/{slug}                                         (latest dive + lint + history)
+  GET  /api/deep-dive/seed/{slug}  /  PUT /api/deep-dive/seed/{slug} (read/write the origin seed)
 
 Judgment calls (documented once here, not repeated per route):
 
@@ -158,10 +164,12 @@ Judgment calls (documented once here, not repeated per route):
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sqlite3
 import threading
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -174,11 +182,13 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from . import auth
 from . import cli
 from . import db as dbmod
+from . import deep_dive
 from . import harvest_run
 from . import profile
 from . import query
 from . import report
 from . import report_agent
+from . import store
 
 DEFAULT_DB = "worklog.db"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -650,6 +660,313 @@ def api_report_status(job_id: str):
         "progress": job["progress"],
         "result": job["result"],
         "detail": job["detail"],
+    }
+
+
+# ------------------------------------------------------------------------- deep-dive routes
+# Plan C, brief 10 (ticket 67): the deep-dive engine (worklog/deep_dive.py, Plans A/B) reached over
+# HTTP behind AuthMiddleware. recon/draft/revise are LONG (a draft is a full-corpus dispatch that
+# can take a couple of minutes) so - exactly like POST /api/report above - they do NOT block the
+# request: each VALIDATES its selection synchronously (an unknown slug / unknown dive id is an
+# immediate 400 via the ValueError handler, never a deferred job error), spawns a daemon thread
+# running _run_deep_dive_job, and returns {job_id, status:"running"}; the client polls
+# GET /api/deep-dive/job/{job_id}. recon is fast enough to have been synchronous, but it rides the
+# SAME job+poll path so the SPA (brief 11) has ONE code path to write and maintain. _DEEP_DIVE_JOBS
+# is the same in-process dict shape as _REPORT_JOBS, fine for the same reason (single uvicorn worker
+# on the hub; a multi-worker deploy would need a shared store, called out not built). Each worker
+# thread opens and closes its OWN connection and passes it to the engine so the response cache
+# (report_cache) is live from the web path, mirroring _run_report_job.
+#
+# Route ordering: the literal-prefixed GETs (/job/{id}, /seed/{slug}) are registered before the
+# generic /api/deep-dive/{slug}. They differ in segment count so Starlette would not confuse them
+# regardless, but specific-before-generic is the clearer contract. All of these sit ABOVE the
+# StaticFiles mount at the bottom, so /api/* always wins over the catch-all "/".
+
+_DEEP_DIVE_JOBS: dict[str, dict] = {}
+
+
+def _require_project(conn, slug: str) -> None:
+    """Raise ValueError (-> 400) when `slug` is not a known project, so an unknown selection fails
+    SYNCHRONOUSLY in the POST handler before any thread is spawned (acceptance #1), rather than
+    surfacing as deep_dive.recon/draft's deferred ValueError inside the worker thread."""
+    if conn.execute("SELECT 1 FROM projects WHERE project_slug = ?", (slug,)).fetchone() is None:
+        raise ValueError(f"unknown project slug: {slug!r}")
+
+
+def _dive_params_from_query(length, register, stack, audience, emphasis, format):
+    """A DeepDiveParams from the knob query params (defaults match the CLI's deep-dive flags, so a
+    bare call produces the canonical medium/balanced dive). Visibility is NOT a knob here - like the
+    CLI it comes from the project's seed, applied in the worker before dispatch."""
+    return deep_dive.make_params(
+        length=length, register=register, stack=stack, audience=audience,
+        emphasis=emphasis, format=format,
+    )
+
+
+def _parse_json_field(dive, key, empty):
+    """Parse a stored JSON column (params_json / lint_json) back into an object, degrading to
+    `empty` on a null/blank/malformed value (a stored dive should always be valid JSON, but a
+    read path must never 500 on a bad row)."""
+    raw = dive.get(key)
+    if not raw:
+        return empty
+    try:
+        val = json.loads(raw)
+    except (ValueError, TypeError):
+        return empty
+    return val if isinstance(val, type(empty)) else empty
+
+
+def _dive_public(dive) -> dict:
+    """A stored deep_dives row as a JSON-friendly dict for the SPA: the FULL row (markdown + mdx)
+    with params_json/lint_json parsed into objects and narrated coerced to a bool."""
+    return {
+        "id": dive.get("id"),
+        "project_slug": dive.get("project_slug"),
+        "created_utc": dive.get("created_utc"),
+        "kind": dive.get("kind"),
+        "parent_id": dive.get("parent_id"),
+        "params": _parse_json_field(dive, "params_json", {}),
+        "steer": dive.get("steer"),
+        "prompt_version": dive.get("prompt_version"),
+        "corpus_fingerprint": dive.get("corpus_fingerprint"),
+        "markdown": dive.get("markdown"),
+        "mdx": dive.get("mdx"),
+        "lint": _parse_json_field(dive, "lint_json", []),
+        "narrated": bool(dive.get("narrated")),
+    }
+
+
+def _dive_summary(dive, stale) -> dict:
+    """A LIGHTWEIGHT history row (no markdown/mdx bodies) with the metadata a version list needs,
+    plus this dive's own staleness. `stale` is passed in so the caller can compute the project's
+    CURRENT corpus fingerprint ONCE and reuse it across the whole history."""
+    return {
+        "id": dive.get("id"),
+        "created_utc": dive.get("created_utc"),
+        "kind": dive.get("kind"),
+        "parent_id": dive.get("parent_id"),
+        "params": _parse_json_field(dive, "params_json", {}),
+        "steer": dive.get("steer"),
+        "prompt_version": dive.get("prompt_version"),
+        "stale": stale,
+    }
+
+
+def _run_deep_dive_job(job_id, db_path, action, *, slug=None, dive_id=None, params=None,
+                       params_overrides=None, steer="", since=None, until=None):
+    """Worker-thread body for a recon/draft/revise job. Opens its OWN connection (the request's
+    get_conn conn is already closed by the time this runs), runs the requested engine action,
+    commits, and records the outcome under `job_id`. The SAME connection is passed to the engine so
+    the response cache (report_cache) works from the web path - a repeat over an unchanged corpus
+    replays cached prose with zero api-router calls (thread affinity respected: opened, used, and
+    closed all on THIS thread, never shared). Wrapped in try/except so any DB/engine crash becomes a
+    pollable status:"error"+detail rather than an unobserved thread hang.
+
+    recon always produces a result (its deterministic half never fails), so a recon job is always
+    "done". A draft/revise with no prose means the api-router would not resolve - the engine does
+    NOT raise (its graceful-degradation invariant), but there is no artifact to render, so that is
+    surfaced as status:"error" with the same message the CLI prints, giving the SPA a clean error
+    instead of a phantom empty dive."""
+    conn = dbmod.connect(db_path, check_same_thread=False)
+    job = _DEEP_DIVE_JOBS[job_id]
+    progress = lambda m: job["progress"].append(m)  # noqa: E731 - one-line progress sink
+    try:
+        if action in ("recon", "draft"):
+            # Visibility rides in from the seed, exactly as cli.cmd_deep_dive does (it is not a knob).
+            seed = store.get_seed(conn, slug)
+            if seed and seed.get("visibility"):
+                params.visibility = seed["visibility"]
+            if action == "recon":
+                result = deep_dive.recon(conn, slug, params=params, progress=progress)
+            else:
+                result = deep_dive.draft(
+                    conn, slug, params, steer=steer, since=since, until=until, progress=progress,
+                )
+        elif action == "revise":
+            result = deep_dive.revise(
+                conn, dive_id, steer=steer, params_overrides=params_overrides, progress=progress,
+            )
+        else:  # defensive - never reached from the routes below
+            raise ValueError(f"unknown deep-dive action: {action!r}")
+        conn.commit()
+
+        if action in ("draft", "revise") and not result.get("markdown"):
+            job["detail"] = (
+                "deep-dive generation unavailable (api-router not configured or unreachable); "
+                "no dive produced"
+            )
+            job["status"] = "error"
+        else:
+            job["result"] = result
+            job["status"] = "done"
+    except Exception as e:  # noqa: BLE001 - a thread crash must become a pollable error, not a hang
+        job["status"] = "error"
+        job["detail"] = str(e)
+    finally:
+        conn.close()
+
+
+def _start_deep_dive_job(action, **kwargs) -> dict:
+    """Register a new deep-dive job and spawn its daemon worker thread; return {job_id, status}."""
+    job_id = uuid.uuid4().hex
+    _DEEP_DIVE_JOBS[job_id] = {
+        "status": "running", "progress": [], "result": None, "detail": None
+    }
+    threading.Thread(
+        target=_run_deep_dive_job,
+        args=(job_id, _db_path(), action),
+        kwargs=kwargs,
+        daemon=True,
+    ).start()
+    return {"job_id": job_id, "status": "running"}
+
+
+@app.post("/api/deep-dive/recon")
+def api_deep_dive_recon(
+    slug: str,
+    length: str = "medium",
+    register: str = "balanced",
+    stack: str = "inline",
+    audience: str = "client",
+    emphasis: str = "",
+    format: str = "md",
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    """Start a recon job for one project. Unknown slug -> immediate 400 (see _require_project),
+    before any thread is spawned. Poll GET /api/deep-dive/job/{job_id}."""
+    _require_project(conn, slug)
+    params = _dive_params_from_query(length, register, stack, audience, emphasis, format)
+    return _start_deep_dive_job("recon", slug=slug, params=params)
+
+
+@app.post("/api/deep-dive")
+def api_deep_dive_draft(
+    slug: str,
+    steer: str = "",
+    length: str = "medium",
+    register: str = "balanced",
+    stack: str = "inline",
+    audience: str = "client",
+    emphasis: str = "",
+    format: str = "md",
+    since: str | None = None,
+    until: str | None = None,
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    """Start a draft job for one project. Unknown slug -> immediate 400. Poll the job endpoint."""
+    _require_project(conn, slug)
+    params = _dive_params_from_query(length, register, stack, audience, emphasis, format)
+    return _start_deep_dive_job(
+        "draft", slug=slug, params=params, steer=steer, since=since, until=until
+    )
+
+
+@app.post("/api/deep-dive/{dive_id}/revise")
+def api_deep_dive_revise(
+    dive_id: int,
+    steer: str = "",
+    length: str | None = None,
+    register: str | None = None,
+    stack: str | None = None,
+    audience: str | None = None,
+    emphasis: str | None = None,
+    format: str | None = None,
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    """Start a revision job against an existing dive. Unknown dive id -> immediate 400. Only the
+    knob params the caller actually sends become params_overrides (an omitted knob keeps the PARENT
+    dive's value, matching cli.cmd_deep_dive's revise path); a bare revise carries only the new
+    steer. The new dive's parent_id is `dive_id`."""
+    if store.get_dive(conn, dive_id) is None:
+        raise ValueError(f"unknown dive id: {dive_id!r}")
+    overrides = {
+        k: v
+        for k, v in (
+            ("length", length), ("register", register), ("stack", stack),
+            ("audience", audience), ("emphasis", emphasis), ("format", format),
+        )
+        if v is not None
+    }
+    return _start_deep_dive_job(
+        "revise", dive_id=dive_id, params_overrides=overrides, steer=steer
+    )
+
+
+@app.get("/api/deep-dive/job/{job_id}")
+def api_deep_dive_job(job_id: str):
+    """Poll a deep-dive job: {status, progress, result, detail}, mirroring GET /api/report/{job_id}.
+    Unknown job_id -> 404 (rather than a phantom "running" job that never resolves)."""
+    job = _DEEP_DIVE_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="unknown deep-dive job")
+    return {
+        "status": job["status"],
+        "progress": job["progress"],
+        "result": job["result"],
+        "detail": job["detail"],
+    }
+
+
+class SeedRequest(BaseModel):
+    """The editable origin-seed fields (all optional; a null field stores NULL for that column)."""
+    visibility: str | None = None
+    origin_note: str | None = None
+    must_include: str | None = None
+    must_avoid: str | None = None
+
+
+@app.get("/api/deep-dive/seed/{slug}")
+def api_deep_dive_seed_get(slug: str, conn: sqlite3.Connection = Depends(get_conn)):
+    """The project's origin seed as {project_slug, visibility, origin_note, must_include,
+    must_avoid, updated_utc}, or null when none is on file."""
+    return store.get_seed(conn, slug)
+
+
+@app.put("/api/deep-dive/seed/{slug}")
+def api_deep_dive_seed_put(
+    slug: str, body: SeedRequest, conn: sqlite3.Connection = Depends(get_conn)
+):
+    """Upsert the project's ONE origin seed (keyed on slug) and return the stored row (the
+    round-trip GET the SPA re-renders from). updated_utc is stamped server-side."""
+    store.upsert_seed(
+        conn, slug,
+        visibility=body.visibility, origin_note=body.origin_note,
+        must_include=body.must_include, must_avoid=body.must_avoid,
+        updated_utc=datetime.now(timezone.utc).isoformat(),
+    )
+    conn.commit()
+    return store.get_seed(conn, slug)
+
+
+@app.get("/api/deep-dive/{slug}")
+def api_deep_dive_latest(slug: str, conn: sqlite3.Connection = Depends(get_conn)):
+    """The current deep-dive state for a project: the latest dive (full, with its parsed lint), its
+    staleness (whether the corpus has moved since it was written), and the version history (newest
+    first, metadata only - no bodies). `latest`/`stale` are null when the project has no dive yet.
+    A never-generated or unknown slug returns the empty shape rather than 404 - the SPA drives this
+    from /api/projects so the slug is always valid, and an empty state is exactly what a project
+    with no dive should render.
+
+    The project's CURRENT corpus fingerprint is computed ONCE and compared against each dive's
+    stored fingerprint (the same comparison store.dive_is_stale makes) so the per-version staleness
+    of a long history costs one fingerprint computation, not one per row."""
+    dives = store.list_dives(conn, slug)  # newest first
+    if not dives:
+        return {"slug": slug, "latest": None, "lint": [], "stale": None, "history": []}
+    current_fp = profile.compute_fingerprint(conn, slug)
+
+    def _stale(d):  # mirrors store.dive_is_stale: a null/blank stored fingerprint is reported stale
+        stored = d.get("corpus_fingerprint")
+        return True if not stored else stored != current_fp
+
+    latest = dives[0]
+    return {
+        "slug": slug,
+        "latest": _dive_public(latest),
+        "lint": _parse_json_field(latest, "lint_json", []),
+        "stale": _stale(latest),
+        "history": [_dive_summary(d, _stale(d)) for d in dives],
     }
 
 

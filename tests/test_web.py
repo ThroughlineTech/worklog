@@ -1213,3 +1213,268 @@ def test_api_project_route_shape_unchanged_by_profile_route(tmp_path, monkeypatc
         conn.close()
     assert resp.json() == expected
     assert "profile" not in resp.json()  # profile is NOT folded into query.project
+
+
+# ================================================================================= ticket 67
+# Plan C, brief 10 - deep-dive endpoints. recon/draft/revise ride the SAME job+poll path as the
+# report agent (POST starts a daemon-thread job, GET /api/deep-dive/job/{id} polls it), so these
+# tests POST to start a job then poll until it leaves "running". The engine (deep_dive.recon/draft/
+# revise) is monkeypatched to fakes so no api-router is contacted; the fakes still write REAL
+# store rows via store.insert_dive so the parent linkage + GET /api/deep-dive/{slug} round-trip and
+# the seed round-trip exercise the real store, not a stub. The route contract under test is
+# "validate synchronously (unknown slug/id -> 400 before any thread), background the run, expose
+# progress + result through the poll endpoint, surface a crash/router-down as a pollable error".
+
+from worklog import store as _store  # noqa: E402 - test-local alias, matches file's import style
+
+
+def _dd_seed_projects(db_path):
+    """The shared _fixture_db populates repos but not the projects metadata table; the deep-dive
+    routes gate on projects (project_slug), so add pA/pB there."""
+    conn = dbmod.connect(db_path)
+    conn.executescript(
+        """
+        INSERT INTO projects(project_slug, display_name, family, domain, status) VALUES
+          ('pA','Project A','famA','tooling','active'),
+          ('pB','Project B','famB','platform','maintenance');
+        """
+    )
+    conn.commit()
+    conn.close()
+    return db_path
+
+
+def _fake_recon(conn, slug, *, params=None, progress=None, **kwargs):
+    if progress is not None:
+        progress(f"recon: reading baseline for {slug}")
+    dive_id = _store.insert_dive(
+        conn, slug, created_utc="2026-03-01T00:00:00+00:00", kind="recon",
+        prompt_version="dd-1", corpus_fingerprint="fp-1",
+    )
+    return {
+        "slug": slug, "dive_id": dive_id, "display_name": slug, "prompt_version": "dd-1",
+        "counts": {"commits": 3}, "outline": [], "origin_candidates": [], "gaps": [],
+    }
+
+
+def _fake_draft(conn, slug, params, *, steer="", since=None, until=None, progress=None, **kwargs):
+    if progress is not None:
+        progress(f"drafting {slug}")
+    md = f"# {slug}\n\nDraft body. steer={steer}"
+    dive_id = _store.insert_dive(
+        conn, slug, created_utc="2026-03-01T00:01:00+00:00", kind="draft",
+        params_json=json.dumps(params.to_dict()), steer=steer, prompt_version="dd-1",
+        corpus_fingerprint="fp-1", markdown=md, lint_json=json.dumps([]), narrated=1,
+    )
+    return {
+        "dive_id": dive_id, "slug": slug, "markdown": md, "narrated": 1, "kind": "draft",
+        "dropped": None, "lint": [],
+    }
+
+
+def _fake_revise(conn, dive_id, *, steer="", params_overrides=None, progress=None, **kwargs):
+    parent = _store.get_dive(conn, dive_id)
+    if progress is not None:
+        progress(f"revising dive {dive_id}")
+    md = f"{parent['markdown']}\n\nRevised: {steer}"
+    new_id = _store.insert_dive(
+        conn, parent["project_slug"], created_utc="2026-03-01T00:02:00+00:00", kind="revision",
+        parent_id=dive_id, steer=steer, prompt_version="dd-1", corpus_fingerprint="fp-1",
+        markdown=md, lint_json=json.dumps([]), narrated=1,
+    )
+    return {
+        "dive_id": new_id, "slug": parent["project_slug"], "markdown": md, "narrated": 1,
+        "kind": "revision", "dropped": None, "lint": [],
+    }
+
+
+def _poll_dive(client, job_id, attempts=50):
+    for _ in range(attempts):
+        resp = client.get(f"/api/deep-dive/job/{job_id}")
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        if body["status"] != "running":
+            return body
+        time.sleep(0.05)
+    raise AssertionError(f"deep-dive job {job_id} still running after {attempts} polls")
+
+
+def test_api_deep_dive_recon_job(tmp_path, monkeypatch):
+    db_path = _dd_seed_projects(_fixture_db(tmp_path))
+    monkeypatch.setattr(web.deep_dive, "recon", _fake_recon)
+    client = _authed_client(db_path, monkeypatch)
+
+    start = client.post("/api/deep-dive/recon", params={"slug": "pA"})
+    assert start.status_code == 200, start.text
+    assert start.json()["status"] == "running"
+
+    body = _poll_dive(client, start.json()["job_id"])
+    assert body["status"] == "done", body
+    assert body["result"]["slug"] == "pA"
+    assert body["result"]["dive_id"] >= 1
+
+
+def test_api_deep_dive_draft_streams_progress(tmp_path, monkeypatch):
+    db_path = _dd_seed_projects(_fixture_db(tmp_path))
+    monkeypatch.setattr(web.deep_dive, "draft", _fake_draft)
+    client = _authed_client(db_path, monkeypatch)
+
+    start = client.post("/api/deep-dive", params={"slug": "pA", "steer": "make it warmer"})
+    assert start.status_code == 200, start.text
+    body = _poll_dive(client, start.json()["job_id"])
+
+    assert body["status"] == "done", body
+    assert body["progress"] == ["drafting pA"]  # progress surfaced through the poll endpoint
+    assert body["result"]["markdown"].startswith("# pA")
+    assert "make it warmer" in body["result"]["markdown"]
+
+
+def test_api_deep_dive_revise_parent_is_the_draft(tmp_path, monkeypatch):
+    db_path = _dd_seed_projects(_fixture_db(tmp_path))
+    monkeypatch.setattr(web.deep_dive, "draft", _fake_draft)
+    monkeypatch.setattr(web.deep_dive, "revise", _fake_revise)
+    client = _authed_client(db_path, monkeypatch)
+
+    draft = _poll_dive(client, client.post("/api/deep-dive", params={"slug": "pA"}).json()["job_id"])
+    draft_id = draft["result"]["dive_id"]
+
+    rev = client.post(f"/api/deep-dive/{draft_id}/revise", params={"steer": "tighten the intro"})
+    assert rev.status_code == 200, rev.text
+    rev_body = _poll_dive(client, rev.json()["job_id"])
+    assert rev_body["status"] == "done", rev_body
+    new_id = rev_body["result"]["dive_id"]
+
+    # the new dive is stored as a revision whose parent is the draft
+    conn = _query_conn(db_path)
+    try:
+        row = _store.get_dive(conn, new_id)
+    finally:
+        conn.close()
+    assert row["kind"] == "revision"
+    assert row["parent_id"] == draft_id
+
+
+def test_api_deep_dive_unknown_slug_is_400_before_any_job(tmp_path, monkeypatch):
+    """Acceptance #1: an unknown slug is an IMMEDIATE 400 from the synchronous _require_project
+    check, before any thread is spawned - never a deferred job error."""
+    db_path = _dd_seed_projects(_fixture_db(tmp_path))
+    client = _authed_client(db_path, monkeypatch)
+
+    assert client.post("/api/deep-dive/recon", params={"slug": "nope"}).status_code == 400
+    assert client.post("/api/deep-dive", params={"slug": "nope"}).status_code == 400
+
+
+def test_api_deep_dive_revise_unknown_id_is_400(tmp_path, monkeypatch):
+    db_path = _dd_seed_projects(_fixture_db(tmp_path))
+    client = _authed_client(db_path, monkeypatch)
+
+    assert client.post("/api/deep-dive/999999/revise", params={"steer": "x"}).status_code == 400
+
+
+def test_api_deep_dive_engine_crash_becomes_pollable_error(tmp_path, monkeypatch):
+    """Acceptance: an engine failure inside the worker thread becomes a pollable error status, not
+    a hung job."""
+    db_path = _dd_seed_projects(_fixture_db(tmp_path))
+
+    def _boom(conn, slug, params, *, steer="", **kwargs):
+        raise RuntimeError("build_slice exploded")
+
+    monkeypatch.setattr(web.deep_dive, "draft", _boom)
+    client = _authed_client(db_path, monkeypatch)
+
+    body = _poll_dive(client, client.post("/api/deep-dive", params={"slug": "pA"}).json()["job_id"])
+    assert body["status"] == "error"
+    assert "build_slice exploded" in body["detail"]
+
+
+def test_api_deep_dive_router_down_draft_is_error(tmp_path, monkeypatch):
+    """A draft with no prose (api-router unreachable; the engine returns markdown=None without
+    raising) is surfaced as a pollable error, not a phantom empty 'done' dive."""
+    db_path = _dd_seed_projects(_fixture_db(tmp_path))
+
+    def _no_prose(conn, slug, params, *, steer="", progress=None, **kwargs):
+        return {"dive_id": 1, "slug": slug, "markdown": None, "narrated": 0, "kind": "draft",
+                "dropped": None, "lint": []}
+
+    monkeypatch.setattr(web.deep_dive, "draft", _no_prose)
+    client = _authed_client(db_path, monkeypatch)
+
+    body = _poll_dive(client, client.post("/api/deep-dive", params={"slug": "pA"}).json()["job_id"])
+    assert body["status"] == "error"
+    assert "unavailable" in body["detail"]
+
+
+def test_api_deep_dive_seed_round_trips(tmp_path, monkeypatch):
+    """Acceptance: a seed round-trips through PUT and GET."""
+    db_path = _dd_seed_projects(_fixture_db(tmp_path))
+    client = _authed_client(db_path, monkeypatch)
+
+    assert client.get("/api/deep-dive/seed/pA").json() is None  # none on file yet
+
+    put = client.put(
+        "/api/deep-dive/seed/pA",
+        json={"visibility": "public-live", "origin_note": "born on a cabin in Welches",
+              "must_include": "the quote", "must_avoid": "hype"},
+    )
+    assert put.status_code == 200, put.text
+    stored = put.json()
+    assert stored["origin_note"] == "born on a cabin in Welches"
+    assert stored["updated_utc"]  # stamped server-side
+
+    got = client.get("/api/deep-dive/seed/pA").json()
+    assert got == stored
+
+
+def test_api_deep_dive_latest_returns_lint_stale_and_history(tmp_path, monkeypatch):
+    db_path = _dd_seed_projects(_fixture_db(tmp_path))
+    monkeypatch.setattr(web.deep_dive, "draft", _fake_draft)
+    monkeypatch.setattr(web.deep_dive, "revise", _fake_revise)
+    client = _authed_client(db_path, monkeypatch)
+
+    draft = _poll_dive(client, client.post("/api/deep-dive", params={"slug": "pA"}).json()["job_id"])
+    draft_id = draft["result"]["dive_id"]
+    _poll_dive(client, client.post(f"/api/deep-dive/{draft_id}/revise",
+                                   params={"steer": "s"}).json()["job_id"])
+
+    resp = client.get("/api/deep-dive/pA")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["latest"]["kind"] == "revision"  # newest first
+    assert body["latest"]["markdown"]
+    assert isinstance(body["lint"], list)
+    # fp-1 is a fabricated fingerprint that will not match the project's real (empty-corpus) one,
+    # so both stored dives read stale; the point is `stale` is a bool and history lists both.
+    assert body["stale"] in (True, False)
+    assert len(body["history"]) == 2
+    assert {h["kind"] for h in body["history"]} == {"draft", "revision"}
+    assert "markdown" not in body["history"][0]  # history rows are metadata-only
+
+
+def test_api_deep_dive_latest_empty_for_no_dives(tmp_path, monkeypatch):
+    db_path = _dd_seed_projects(_fixture_db(tmp_path))
+    client = _authed_client(db_path, monkeypatch)
+
+    body = client.get("/api/deep-dive/pA").json()
+    assert body == {"slug": "pA", "latest": None, "lint": [], "stale": None, "history": []}
+
+
+def test_api_deep_dive_routes_require_auth(tmp_path, monkeypatch):
+    db_path = _dd_seed_projects(_fixture_db(tmp_path))
+    client = _client(db_path, monkeypatch)  # never logged in
+
+    assert client.post("/api/deep-dive/recon", params={"slug": "pA"}).status_code == 401
+    assert client.post("/api/deep-dive", params={"slug": "pA"}).status_code == 401
+    assert client.post("/api/deep-dive/1/revise", params={"steer": "x"}).status_code == 401
+    assert client.get(f"/api/deep-dive/job/{uuid.uuid4().hex}").status_code == 401
+    assert client.get("/api/deep-dive/pA").status_code == 401
+    assert client.get("/api/deep-dive/seed/pA").status_code == 401
+    assert client.put("/api/deep-dive/seed/pA", json={"visibility": "backlog"}).status_code == 401
+
+
+def test_api_deep_dive_unknown_job_404(tmp_path, monkeypatch):
+    db_path = _dd_seed_projects(_fixture_db(tmp_path))
+    client = _authed_client(db_path, monkeypatch)
+
+    resp = client.get(f"/api/deep-dive/job/{uuid.uuid4().hex}")
+    assert resp.status_code == 404
+    assert resp.json()["detail"] == "unknown deep-dive job"
