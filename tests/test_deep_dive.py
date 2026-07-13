@@ -504,7 +504,31 @@ def test_recon_visibility_guess_annotates_outline(tmp_path):
 # acceptances are asserted directly off the dispatched user content and call counts.
 
 
-def _capturing_fetch(captured, text="A deep dive about Project Alpha."):
+# A LINT-CLEAN deep dive: both required H2 sections, no em-dash, no ZRT, no banned marketing word,
+# no numbers. The brief-04 draft/revise stubs reply with this so the brief-05 lint gate finds no
+# FAIL and dispatches NO repair - the corpus-assembly and cache/never-raises acceptances stay about
+# exactly one dispatch. (The dirty variant below is used to exercise the repair path on purpose.)
+_CLEAN_DIVE = (
+    "I built Project Alpha to scratch my own itch.\n\n"
+    "## Origin\n\n"
+    "It started as a quick tool for my own workflow.\n\n"
+    "## Throughline\n\n"
+    "It connects to the larger body of work on this site.\n\n"
+    "## Current Status\n\n"
+    "Public and live today.\n"
+)
+
+# The same dive but with an em-dash in the opening: a single hard FAIL, both sections present.
+_DIRTY_DIVE = (
+    "I built Project Alpha " + chr(0x2014) + " a small tool.\n\n"
+    "## Throughline\n\n"
+    "It connects to the larger body of work.\n\n"
+    "## Current Status\n\n"
+    "Public and live today.\n"
+)
+
+
+def _capturing_fetch(captured, text=_CLEAN_DIVE):
     """Records each dispatched user content (messages[0].content) and replies with `text`."""
     def fake_fetch(url, body, headers, timeout):
         captured.append(body["messages"][0]["content"])
@@ -608,7 +632,7 @@ def test_revise_makes_no_build_slice_call(tmp_path, monkeypatch):
     row = store.get_dive(conn, rev["dive_id"])
     assert row["parent_id"] == first["dive_id"]
     # The revise content is the PARENT markdown + the new steer, and no corpus was rebuilt.
-    assert "A deep dive about Project Alpha." in captured[0]  # parent markdown replayed in
+    assert "Project Alpha" in captured[0]                     # parent markdown replayed in
     assert "make it shorter" in captured[0]                   # the new steer
     conn.close()
 
@@ -620,7 +644,7 @@ def test_draft_identical_second_call_hits_cache(tmp_path):
     conn = _db(tmp_path)
     _seed(conn)
     calls = []
-    fetch = _counting_fetch(calls, text="Deep dive prose about Alpha.")
+    fetch = _counting_fetch(calls, text=_CLEAN_DIVE)
 
     first = draft(conn, "pA", make_params(), "same steer",
                   apirouter_url="http://x", fetch=fetch)
@@ -765,4 +789,199 @@ def test_revise_unreachable_router_degrades_and_still_writes_row(tmp_path):
     assert rev["narrated"] == 0
     row = store.get_dive(conn, rev["dive_id"])
     assert row["kind"] == "revision" and row["parent_id"] == first["dive_id"]
+    conn.close()
+
+
+# =============================================================== brief 05: lint gate (lint())
+# lint() is a PURE function, so it is exercised directly with hand-built markdown + a facts dict
+# (no conn, no dispatch). lint_and_repair() and the draft wiring are exercised with the same injected
+# counting fetch used above, so the "exactly one repair, even if it still fails" bound is asserted by
+# call count. All dash chars are referenced by escape (chr(0x2014)/chr(0x2013)) so this file stays
+# pure ASCII.
+
+
+def _facts(corpus="", stack=None):
+    return {"corpus_text": corpus, "stack": list(stack or [])}
+
+
+# a small clean tail so a single targeted rule is the only FAIL under test.
+_SECTIONS = "\n\n## Throughline\n\nx\n\n## Current Status\n\ny\n"
+
+
+# --------------------------- AC: an em-dash (or en-dash) anywhere is a FAIL
+
+
+def test_lint_em_dash_is_a_fail():
+    md = "I built it " + chr(0x2014) + " fast." + _SECTIONS      # em-dash
+    v = deep_dive.lint(md, make_params(), _facts())
+    assert any(x["rule"] == "em-dash" and x["severity"] == "fail" for x in v)
+
+
+def test_lint_en_dash_is_a_fail():
+    md = "Range 1 " + chr(0x2013) + " 2." + _SECTIONS            # en-dash
+    v = deep_dive.lint(md, make_params(), _facts(corpus="1 2"))
+    assert any(x["rule"] == "em-dash" and x["severity"] == "fail" for x in v)
+
+
+# --------------------------- AC: naming ZRT is a FAIL
+
+
+def test_lint_zrt_is_a_fail_but_not_inside_another_token():
+    md = "I worked at ZRT on assays." + _SECTIONS
+    v = deep_dive.lint(md, make_params(), _facts())
+    assert any(x["rule"] == "zrt" and x["severity"] == "fail" for x in v)
+    # a word boundary: ZRT embedded in another token does not trip the rule.
+    clean = "The aZRTb identifier." + _SECTIONS
+    assert not any(x["rule"] == "zrt" for x in deep_dive.lint(clean, make_params(), _facts()))
+
+
+# --------------------------- AC: a banned marketing word is a FAIL, derived from the shared set
+
+
+def test_lint_banned_word_is_a_fail_from_the_shared_set():
+    md = "A seamless, cutting-edge tool." + _SECTIONS
+    v = deep_dive.lint(md, make_params(), _facts())
+    terms = {x["text"] for x in v if x["rule"] == "banned-word"}
+    assert "seamless" in terms and "cutting-edge" in terms         # one per distinct banned term
+    # SINGLE source of truth: the lint's term set is exactly what _BANNED_WORDS yields.
+    assert set(deep_dive._BANNED_TERMS) == {
+        t.strip().strip('"').strip()
+        for t in deep_dive._BANNED_WORDS.split(",")
+        if t.strip()
+    }
+
+
+# --------------------------- AC: a missing Throughline section is a FAIL
+
+
+def test_lint_missing_throughline_is_a_fail():
+    md = "Body text.\n\n## Current Status\n\nLive today.\n"        # has Status, lacks Throughline
+    v = deep_dive.lint(md, make_params(), _facts())
+    assert any(x["rule"] == "missing-throughline" and x["severity"] == "fail" for x in v)
+    assert not any(x["rule"] == "missing-current-status" for x in v)
+
+
+# --------------------------- AC: a private-visibility dive naming a framework is a FAIL (only there)
+
+
+def test_lint_private_framework_is_a_fail_public_is_not():
+    md = "I built this with React and it works." + _SECTIONS
+    priv = deep_dive.lint(md, make_params(visibility="private-active"), _facts())
+    assert any(x["rule"] == "private-stack-leak" and x["text"] == "React" for x in priv)
+    # the SAME text under public-live does NOT trip the private-stack-leak rule.
+    pub = deep_dive.lint(md, make_params(visibility="public-live"), _facts())
+    assert not any(x["rule"] == "private-stack-leak" for x in pub)
+
+
+def test_lint_private_leak_uses_project_stack_and_repo_count():
+    md = "Built on Widgetron across 4 repos." + _SECTIONS
+    v = deep_dive.lint(md, make_params(visibility="private-active"), _facts(stack=["Widgetron"]))
+    texts = {x["text"] for x in v if x["rule"] == "private-stack-leak"}
+    assert "Widgetron" in texts                         # project-specific stack term (case-insens.)
+    assert any("repo" in t.lower() for t in texts)      # the repo-count phrase
+
+
+# --------------------------- AC: a number absent from the corpus is a WARN, never a FAIL
+
+
+def test_lint_number_absent_from_corpus_is_a_warn_not_a_fail():
+    md = "We shipped 4242 units." + _SECTIONS
+    v = deep_dive.lint(md, make_params(), _facts(corpus="nothing like that number here"))
+    nums = [x for x in v if x["rule"] == "unverified-number"]
+    assert nums and all(x["severity"] == "warn" for x in nums)      # WARN, never FAIL
+    assert not any(x["severity"] == "fail" and x["rule"] == "unverified-number" for x in v)
+    # a number that IS in the corpus is not warned.
+    ok = deep_dive.lint(md, make_params(), _facts(corpus="we shipped 4242 units for sure"))
+    assert not any(x["rule"] == "unverified-number" for x in ok)
+
+
+# --------------------------- AC: lint_and_repair dispatches EXACTLY ONCE, never a loop
+
+
+def test_lint_and_repair_one_dispatch_even_if_still_failing(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    calls = []
+    dirty = "Body " + chr(0x2014) + " more." + _SECTIONS
+    # The repair returns the SAME still-failing text: the gate must NOT try again.
+    fetch = _counting_fetch(calls, text=dirty)
+    final_md, residual, repaired = deep_dive.lint_and_repair(
+        conn, dirty, make_params(), _facts(),
+        apirouter_url="http://x", fetch=fetch,
+    )
+    assert len(calls) == 1                                          # exactly ONE repair dispatch
+    assert repaired is True
+    assert any(x["rule"] == "em-dash" for x in residual)           # still failing, but no 2nd try
+    assert final_md == dirty.strip()          # the repaired text (dispatch path strips whitespace)
+    conn.close()
+
+
+def test_lint_and_repair_clean_input_makes_no_dispatch(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    calls = []
+    final_md, residual, repaired = deep_dive.lint_and_repair(
+        conn, _CLEAN_DIVE, make_params(), _facts(),
+        apirouter_url="http://x", fetch=_counting_fetch(calls),
+    )
+    assert calls == []                    # no FAIL -> no repair dispatch at all
+    assert repaired is False
+    assert final_md == _CLEAN_DIVE
+    conn.close()
+
+
+def test_lint_and_repair_router_down_returns_original_unrepaired(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    calls = []
+    dirty = "Body " + chr(0x2014) + " more." + _SECTIONS
+    final_md, residual, repaired = deep_dive.lint_and_repair(
+        conn, dirty, make_params(), _facts(),
+        apirouter_url="http://x", fetch=_raising_fetch(calls),
+    )
+    assert len(calls) == 1                # it attempted the one dispatch
+    assert repaired is False              # router down -> original returned, unrepaired
+    assert final_md == dirty
+    assert any(x["rule"] == "em-dash" for x in residual)
+    conn.close()
+
+
+# --------------------------- AC: a failing draft triggers exactly ONE repair (1 draft + 1 repair)
+
+
+def test_failing_draft_triggers_exactly_one_repair_and_persists_residual(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    calls = []
+    # The draft prose contains an em-dash; the repair returns the same still-failing text.
+    result = draft(conn, "pA", make_params(), "steer",
+                   apirouter_url="http://x", fetch=_counting_fetch(calls, text=_DIRTY_DIVE))
+    assert len(calls) == 2                # 1 draft dispatch + 1 repair dispatch, never a third
+    # residual persisted on the row AND surfaced to the caller, identical.
+    row = store.get_dive(conn, result["dive_id"])
+    assert json.loads(row["lint_json"]) == result["lint"]
+    assert any(x["rule"] == "em-dash" for x in result["lint"])
+    conn.close()
+
+
+def test_clean_draft_persists_empty_lint_and_no_repair(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    calls = []
+    result = draft(conn, "pA", make_params(), "steer",
+                   apirouter_url="http://x", fetch=_counting_fetch(calls, text=_CLEAN_DIVE))
+    assert len(calls) == 1                # clean draft -> one dispatch, no repair
+    assert result["lint"] == []
+    row = store.get_dive(conn, result["dive_id"])
+    assert json.loads(row["lint_json"]) == []
+    conn.close()
+
+
+def test_draft_router_down_skips_lint_null_lint_json(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    result = draft(conn, "pA", make_params(), "x", env_path=str(tmp_path / "none.env"))
+    assert result["lint"] == []           # no prose -> lint skipped, empty for the caller
+    row = store.get_dive(conn, result["dive_id"])
+    assert row["lint_json"] is None       # ... and NULL on the row
     conn.close()

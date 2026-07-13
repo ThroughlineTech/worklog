@@ -903,6 +903,301 @@ def _build_draft_content(conn, slug, project, recon_id, budget) -> tuple:
     return content[:budget], dropped, seed
 
 
+# ================================================================= lint gate (brief 05, Plan A)
+# Every generated dive is checked against the site's MECHANICAL content rules by PURE PYTHON before
+# an operator ever sees it (lint), and a dive carrying any hard FAIL gets EXACTLY ONE automatic
+# repair dispatch with the violations quoted back at the model (lint_and_repair). The rules stop
+# being a checklist someone has to remember and become a gate. lint() is pure - no conn, no
+# dispatch, no IO; lint_and_repair() adds the single cached repair dispatch, reusing _cached_prose.
+# Violations are ALWAYS surfaced and the dive row is ALWAYS written: the gate never blocks a row and
+# never drops a residual violation.
+#
+# A violation is {"rule": <slug>, "severity": "fail"|"warn", "text": <the offending snippet>}.
+# Rule table (slug -> severity):
+#   em-dash                -> fail  (an em-dash or en-dash anywhere)
+#   zrt                    -> fail  (ZRT named as a standalone token)
+#   banned-word            -> fail  (a marketing term from the _BANNED_WORDS set; one per term)
+#   missing-throughline    -> fail  (no "## Throughline" H2 heading)
+#   missing-current-status -> fail  (no "## Current Status" H2 heading)
+#   private-stack-leak     -> fail  (a private-active dive naming a language/framework/repo count/
+#                                    platform target; one per distinct leaked term)
+#   unverified-number      -> warn  (a number in the prose that appears nowhere in the corpus text)
+#
+# facts is a dict the caller controls: {"corpus_text": str, "stack": list[str]}. corpus_text is the
+# text the model was grounded in (used for the number check); stack is the project-specific tech
+# terms for the private-leak check. draft builds it from the assembled corpus + the profile stack;
+# revise from the parent markdown + an empty stack. Tests construct it directly.
+
+_EM_DASH = chr(0x2014)
+_EN_DASH = chr(0x2013)
+
+# ZRT as a whole token: the \b keeps it from matching inside another word (e.g. "aZRTb").
+_ZRT_RE = re.compile(r"\bZRT\b", re.I)
+
+# A number token: an integer or decimal, optionally with thousands commas and/or a trailing %.
+_NUMBER_RE = re.compile(r"\d[\d,]*(?:\.\d+)?%?")
+
+# A repo-count leak: a digit or a spelled-out count (with at most one qualifier word) that quantifies
+# "repo"/"repos". "5 repos", "several private repos", "a few repos".
+_REPO_COUNT_RE = re.compile(
+    r"\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"dozen|dozens|several|multiple|numerous|a\s+few|a\s+handful\s+of)\s+"
+    r"(?:\w+\s+){0,1}repos?\b",
+    re.I,
+)
+
+# Common languages / frameworks / platforms a PRIVATE-active dive must never name. Matched
+# CASE-SENSITIVELY (the canonical capitalized forms) so this FAIL rule does not misfire on the many
+# lowercase English homographs ("go", "swift", "react", "spring", "express", "rust", "flask",
+# "node", "rails", "dart"). Project-specific stack terms from facts["stack"] are matched case-
+# insensitively on top of this set (they are distinctive by construction, so case does not matter).
+_STACK_LEAK_TERMS = (
+    "Python", "JavaScript", "TypeScript", "Swift", "Kotlin", "Java", "Go", "Rust",
+    "Ruby", "Scala", "Elixir", "Dart", "C#", "C++", "PHP",
+    "React", "Vue", "Angular", "Svelte", "FastAPI", "Django", "Flask", "Node",
+    "Express", "Rails", "Spring", "Flutter", "SwiftUI", "Next.js", ".NET",
+    "iOS", "Android", "Postgres", "PostgreSQL", "SQLite", "MySQL", "Redis",
+    "MongoDB", "Docker", "Kubernetes",
+)
+
+
+def _banned_terms() -> list:
+    """DERIVE the lint's banned-term set from _BANNED_WORDS - the SINGLE source of truth, a
+    comma-joined string that also lands in the BASE layer - so the prompt copy and the gate can
+    never drift. Split on comma, strip whitespace, and drop the surrounding double quotes on the
+    one quoted phrase ("the future of")."""
+    terms: list = []
+    for chunk in _BANNED_WORDS.split(","):
+        term = chunk.strip().strip('"').strip()
+        if term:
+            terms.append(term)
+    return terms
+
+
+# Computed once from _BANNED_WORDS at import: the two surfaces share one list, by construction.
+_BANNED_TERMS = _banned_terms()
+
+
+def _stack_term_pattern(term: str) -> str:
+    """A regex matching `term` as a standalone token, using non-alphanumeric lookarounds instead of
+    \\b so terms that begin or end in punctuation (C#, C++, Next.js, .NET) still get a clean
+    boundary."""
+    return r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])"
+
+
+def _context(text: str, start: int, end: int, pad: int = 24) -> str:
+    """A short surrounding snippet of `text` around [start, end), for a violation's `text`."""
+    a = max(0, start - pad)
+    b = min(len(text), end + pad)
+    return text[a:b].strip()
+
+
+def _has_heading(markdown: str, title: str) -> bool:
+    """True when `markdown` contains an H2-or-deeper heading whose text is `title` (case- and
+    inner-whitespace-tolerant), e.g. '## Throughline'. Requires the heading FORM (a line that starts
+    with two or more hashes), not merely the words appearing in prose."""
+    inner = r"[ \t]+".join(re.escape(w) for w in title.split())
+    pat = r"(?im)^[ \t]{0,3}#{2,}[ \t]+" + inner + r"\b"
+    return re.search(pat, markdown) is not None
+
+
+def _stack_leaks(markdown: str, stack_terms):
+    """Yield (snippet, dedupe_key) for every stack detail leaked in `markdown`: the static curated
+    tech set (case-sensitive), the project-specific stack terms (case-insensitive), and a repo-count
+    phrase. Used only for private-active dives."""
+    for term in _STACK_LEAK_TERMS:
+        m = re.search(_stack_term_pattern(term), markdown)
+        if m:
+            yield m.group(0), term.lower()
+    for term in stack_terms or []:
+        term = (term or "").strip()
+        if not term:
+            continue
+        m = re.search(_stack_term_pattern(term), markdown, re.I)
+        if m:
+            yield m.group(0), term.lower()
+    m = _REPO_COUNT_RE.search(markdown)
+    if m:
+        yield m.group(0).strip(), "repo-count"
+
+
+def lint(markdown, params, facts=None) -> list:
+    """Check ONE generated dive against the site's mechanical content rules. PURE PYTHON: no conn,
+    no dispatch, no IO. Returns a list of violation dicts
+    {"rule": <slug>, "severity": "fail"|"warn", "text": <offending snippet>}, empty when the dive is
+    clean. See the section header for the rule table and the `facts` shape. A FAIL is a hard rule the
+    site never breaks; a WARN is advisory (an unverified number) and never blocks. `facts` defaults
+    to an empty read (no corpus, no stack)."""
+    p = _as_params(params)
+    md = markdown or ""
+    facts = facts or {}
+    violations: list = []
+
+    # 1. em-dash / en-dash -> FAIL (one per dash character present, quoting its context).
+    for ch in (_EM_DASH, _EN_DASH):
+        idx = md.find(ch)
+        if idx != -1:
+            violations.append(
+                {"rule": "em-dash", "severity": "fail", "text": _context(md, idx, idx + 1)}
+            )
+
+    # 2. ZRT named as a token -> FAIL.
+    zm = _ZRT_RE.search(md)
+    if zm:
+        violations.append({"rule": "zrt", "severity": "fail", "text": zm.group(0)})
+
+    # 3. banned marketing term(s) -> FAIL, one per DISTINCT term found. The term set is DERIVED from
+    #    _BANNED_WORDS (the BASE-layer string) so the prompt copy and the gate cannot drift.
+    for term in _BANNED_TERMS:
+        if re.search(r"\b" + re.escape(term) + r"\b", md, re.I):
+            violations.append({"rule": "banned-word", "severity": "fail", "text": term})
+
+    # 4. required H2 sections -> FAIL when missing.
+    if not _has_heading(md, "Throughline"):
+        violations.append(
+            {"rule": "missing-throughline", "severity": "fail", "text": "## Throughline"}
+        )
+    if not _has_heading(md, "Current Status"):
+        violations.append(
+            {"rule": "missing-current-status", "severity": "fail", "text": "## Current Status"}
+        )
+
+    # 5. private-active dive leaking a language / framework / repo count / platform target -> FAIL,
+    #    one per DISTINCT leaked term (static set case-sensitive, project stack case-insensitive,
+    #    plus a repo-count phrase). Only runs for private-active visibility.
+    if p.visibility == "private-active":
+        seen = set()
+        for snippet, key in _stack_leaks(md, facts.get("stack")):
+            if key not in seen:
+                seen.add(key)
+                violations.append(
+                    {"rule": "private-stack-leak", "severity": "fail", "text": snippet}
+                )
+
+    # 6. digit-bearing claim whose value is nowhere in the corpus text -> WARN (never fail). Loose on
+    #    purpose: a substring match against the comma-stripped corpus, so anything clearly present is
+    #    not warned; a handful of false positives is acceptable for a warn.
+    haystack = (facts.get("corpus_text") or "").replace(",", "")
+    seen_nums = set()
+    for m in _NUMBER_RE.finditer(md):
+        norm = m.group(0).replace(",", "").rstrip("%")
+        if not norm or not any(c.isdigit() for c in norm) or norm in seen_nums:
+            continue
+        seen_nums.add(norm)
+        if norm not in haystack:
+            violations.append(
+                {"rule": "unverified-number", "severity": "warn", "text": m.group(0)}
+            )
+
+    return violations
+
+
+def _repair_instruction(rule: str, text) -> str:
+    """One quoted, rule-specific fix instruction for the repair prompt."""
+    q = '"' + str(text).replace('"', "'") + '"'
+    if rule == "em-dash":
+        return (
+            "- Replace every em-dash and en-dash with a spaced hyphen ( - ). Offending context: "
+            + q
+        )
+    if rule == "zrt":
+        return (
+            "- Never name ZRT: replace it with an oblique reference such as 'a clinical diagnostics "
+            "lab'. Offending text: " + q
+        )
+    if rule == "banned-word":
+        return "- Remove the banned marketing term " + q + " and rephrase in plain language."
+    if rule == "missing-throughline":
+        return (
+            "- Add the required '## Throughline' H2 section (one to three sentences tying this "
+            "project to the larger body of work), near the end just before Current Status. Do NOT "
+            "invent facts to fill it."
+        )
+    if rule == "missing-current-status":
+        return (
+            "- Add the required '## Current Status' H2 section, stating honestly where the project "
+            "stands. Do NOT invent facts to fill it."
+        )
+    if rule == "private-stack-leak":
+        return (
+            "- This project is PRIVATE: remove the leaked implementation detail " + q + " and keep "
+            "it functional, not architectural (no languages, frameworks, repo counts, or platform "
+            "targets)."
+        )
+    return "- Fix the flagged issue: " + q
+
+
+def _repair_system(fails) -> str:
+    """The ONE repair-dispatch system prompt: fix EXACTLY the failing violations, changing nothing
+    else and inventing nothing, with each failure quoted back at the model."""
+    lines = [
+        f"[deep-dive repair {PROMPT_VERSION}] The deep-dive draft that follows FAILED an automated "
+        "content-rules check. Return a corrected version that fixes EXACTLY the violations listed "
+        "below and nothing else. Do NOT change the meaning, do NOT invent or add content, facts, "
+        "numbers, sections, or claims, and do NOT drop real substance beyond what a fix strictly "
+        "requires. Keep the author's first-person voice. Output ONLY the corrected deep dive as "
+        "Markdown - no preamble, no notes, no explanation.",
+        "",
+        "Violations to fix:",
+    ]
+    for v in fails:
+        lines.append(_repair_instruction(v.get("rule", ""), v.get("text", "")))
+    return "\n".join(lines)
+
+
+def lint_and_repair(
+    conn,
+    markdown,
+    params,
+    facts,
+    *,
+    fetch=None,
+    apirouter_url=None,
+    apirouter_key=None,
+    tier=None,
+    env_path=None,
+    timeout: float = DEFAULT_DRAFT_TIMEOUT,
+    no_cache: bool = False,
+    progress=None,
+) -> tuple:
+    """lint(markdown), and if any FAIL is present, dispatch EXACTLY ONE repair with the failing
+    violations quoted back at the model. Returns (final_markdown, residual_violations, repaired).
+
+    - No FAIL: returns (markdown, violations, False) - warns pass through unrepaired as residual.
+    - Any FAIL: builds ONE repair dispatch (a system prompt that quotes the fails and instructs the
+      model to fix only those, inventing nothing) and dispatches it ONCE through the cached path
+      (_cached_prose, kind="repair"), with the current markdown as user content. If the dispatch
+      returns prose, the repaired text is RE-LINTED and (repaired, re_lint, True) is returned - even
+      if residual fails remain, there is NO second attempt. If the dispatch is unreachable / returns
+      None (router down), returns (markdown, violations, False). Never raises, never loops.
+    """
+    report_progress = progress or (lambda _m: None)
+    violations = lint(markdown, params, facts)
+    fails = [v for v in violations if v.get("severity") == "fail"]
+    if not fails:
+        return markdown, violations, False
+
+    report_progress("lint: repairing %d violation(s)" % len(fails))
+    p = _as_params(params)
+    repaired = _cached_prose(
+        conn,
+        _repair_system(fails),
+        markdown or "",
+        "repair",
+        apirouter_url=apirouter_url,
+        apirouter_key=apirouter_key,
+        tier=tier,
+        env_path=env_path,
+        fetch=fetch,
+        timeout=timeout,
+        max_tokens=max_tokens_for(p),
+        no_cache=no_cache,
+    )
+    if repaired is None:
+        return markdown, violations, False
+    return repaired, lint(repaired, params, facts), True
+
+
 def draft(
     conn,
     slug,
@@ -986,6 +1281,34 @@ def draft(
         no_cache=no_cache,
     )
 
+    # Lint the draft against the site's mechanical rules and, on any FAIL, dispatch exactly ONE
+    # repair. When there is no prose (router down), lint is skipped entirely: lint_json stays NULL and
+    # the caller-facing "lint" key is []. Residual violations are NEVER dropped and NEVER block the
+    # row from being written; markdown stores the FINAL (possibly repaired) text.
+    lint_residual: list = []
+    final_md = prose
+    if prose is not None:
+        report_progress(f"linting {slug}")
+        prof = query.project_profile(conn, slug)
+        stack_terms, _repo_ids = _stack_and_repo_ids(
+            conn, slug, prof.get("profile_md") if prof else None
+        )
+        facts = {"corpus_text": user_content, "stack": stack_terms}
+        final_md, lint_residual, _repaired = lint_and_repair(
+            conn,
+            prose,
+            p,
+            facts,
+            fetch=fetch,
+            apirouter_url=apirouter_url,
+            apirouter_key=apirouter_key,
+            tier=tier,
+            env_path=env_path,
+            timeout=timeout,
+            no_cache=no_cache,
+            progress=progress,
+        )
+
     created = now_utc or datetime.now(timezone.utc).isoformat()
     dive_id = store.insert_dive(
         conn,
@@ -997,16 +1320,18 @@ def draft(
         steer=p.steer,
         prompt_version=PROMPT_VERSION,
         corpus_fingerprint=profile.compute_fingerprint(conn, slug),
-        markdown=prose,
-        narrated=1 if prose else 0,
+        markdown=final_md,
+        lint_json=json.dumps(lint_residual) if prose is not None else None,
+        narrated=1 if final_md else 0,
     )
     return {
         "dive_id": dive_id,
         "slug": slug,
-        "markdown": prose,
-        "narrated": 1 if prose else 0,
+        "markdown": final_md,
+        "narrated": 1 if final_md else 0,
         "kind": "draft",
         "dropped": dropped.get("note") if dropped else None,
+        "lint": lint_residual,
     }
 
 
@@ -1085,6 +1410,28 @@ def revise(
         no_cache=no_cache,
     )
 
+    # Same lint gate as draft. A revision has no corpus, so the digit check grounds on the PARENT
+    # markdown (a revision should not introduce numbers the parent lacked) and the stack is empty.
+    lint_residual: list = []
+    final_md = prose
+    if prose is not None:
+        report_progress(f"linting revision of {slug}")
+        facts = {"corpus_text": parent_md, "stack": []}
+        final_md, lint_residual, _repaired = lint_and_repair(
+            conn,
+            prose,
+            p,
+            facts,
+            fetch=fetch,
+            apirouter_url=apirouter_url,
+            apirouter_key=apirouter_key,
+            tier=tier,
+            env_path=env_path,
+            timeout=timeout,
+            no_cache=no_cache,
+            progress=progress,
+        )
+
     created = now_utc or datetime.now(timezone.utc).isoformat()
     new_id = store.insert_dive(
         conn,
@@ -1096,14 +1443,16 @@ def revise(
         steer=p.steer,
         prompt_version=PROMPT_VERSION,
         corpus_fingerprint=profile.compute_fingerprint(conn, slug),
-        markdown=prose,
-        narrated=1 if prose else 0,
+        markdown=final_md,
+        lint_json=json.dumps(lint_residual) if prose is not None else None,
+        narrated=1 if final_md else 0,
     )
     return {
         "dive_id": new_id,
         "slug": slug,
-        "markdown": prose,
-        "narrated": 1 if prose else 0,
+        "markdown": final_md,
+        "narrated": 1 if final_md else 0,
         "kind": "revision",
         "dropped": None,
+        "lint": lint_residual,
     }
