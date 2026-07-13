@@ -692,3 +692,110 @@ table.data-table tbody tr:hover { background: var(--hover-wash); }
 
 .markdown-body table.md-table tbody tr:hover { background: var(--hover-wash); }
 
+
+/* ---------------------------------------------------------------------- deep dive (ticket 68) */
+/* Token-driven only (never raw hex), so the page restyles under light/dark like every other. */
+
+.deepdive-generate { padding: 6px 14px; }
+
+.deepdive-recon h3 { margin: 0 0 4px; }
+
+.deepdive-positioning {
+  font-size: 14px;
+  color: var(--text-primary);
+  margin: 10px 0;
+}
+
+.deepdive-notable { margin-top: 10px; }
+
+.deepdive-section { margin: 12px 0 0; }
+
+.deepdive-list {
+  margin: 4px 0 0;
+  padding-left: 20px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.deepdive-list li { margin: 2px 0; }
+
+.deepdive-missing {
+  margin: 10px 0;
+  padding: 8px 10px;
+  font-size: 13px;
+  color: var(--status-warning);
+  border: 1px solid var(--status-warning);
+  border-radius: 6px;
+}
+
+.linklike {
+  font: inherit;
+  border: none;
+  background: none;
+  padding: 0;
+  color: var(--series-1);
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+/* seed editor + steer boxes */
+.deepdive-seed { max-width: 640px; margin-bottom: 18px; }
+
+.deepdive-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 10px 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.deepdive-field textarea,
+.deepdive-field select,
+.deepdive-steer textarea,
+.deepdive-revise textarea {
+  font-family: inherit;
+  font-size: 13px;
+  padding: 7px 9px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--page-plane);
+  color: var(--text-primary);
+  resize: vertical;
+}
+
+.deepdive-seed-msg { margin-top: 8px; min-height: 1.2em; }
+
+.deepdive-steer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.deepdive-steer label,
+.deepdive-revise label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.deepdive-steer .deepdive-generate { align-self: flex-start; }
+
+/* lint panel on the rendered dive */
+.deepdive-lint { margin: 12px 0; }
+.deepdive-lint-fail { color: var(--status-critical); }
+.deepdive-lint-warn { color: var(--status-warning); }
+
+/* revise control below a rendered dive */
+.deepdive-revise {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 16px 0;
+  max-width: 640px;
+}
+
+.deepdive-revise .table-toggle { align-self: flex-start; }

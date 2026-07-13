@@ -12,6 +12,7 @@ import { renderSpotlight } from "./pages/spotlight.js";
 import { renderSimultaneity } from "./pages/simultaneity.js";
 import { renderQuery } from "./pages/query.js";
 import { renderReport } from "./pages/report.js";
+import { renderDeepDive } from "./pages/deepdive.js";
 import { renderAdmin } from "./pages/admin.js";
 
 initTheme();
@@ -22,6 +23,7 @@ const NAV = [
   ["/simultaneity", "Simultaneity"],
   ["/query", "Query"],
   ["/report", "Report"],
+  ["/deep-dive", "Deep Dive"],
   ["/admin", "Admin"],
 ];
 
@@ -88,6 +90,7 @@ registerRoute("/project/:slug", renderSpotlight);
 registerRoute("/simultaneity", renderSimultaneity);
 registerRoute("/query", renderQuery);
 registerRoute("/report", renderReport);
+registerRoute("/deep-dive", renderDeepDive);
 registerRoute("/admin", renderAdmin);
 
 startRouter(root);

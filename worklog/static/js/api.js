@@ -101,6 +101,24 @@ async function postForm(path, params) {
   return resp.json();
 }
 
+// PUT with a JSON body (the origin-seed writer). Redirects on 401 like getJSON/postForm, since it
+// is only ever called from an already-authenticated SPA page where a 401 means "session expired".
+async function putJSON(path, body) {
+  const resp = await fetch(path, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(body || {}),
+  });
+  if (resp.status === 401) {
+    redirectToLogin();
+    throw new ApiError(401, "not authenticated");
+  }
+  if (!resp.ok) {
+    throw new ApiError(resp.status, await parseErrorDetail(resp));
+  }
+  return resp.json();
+}
+
 export const api = {
   // GET /api/recent?days=&author= -> list[{project_slug, active_days, commits, churn,
   //   top_subjects[], open_tickets}]
@@ -168,6 +186,56 @@ export const api = {
   // GET /api/report/{job_id} -> {status, progress[], result, detail} (ticket 41 poll)
   reportStatus(jobId) {
     return getJSON(`/api/report/${encodeURIComponent(jobId)}`);
+  },
+
+  // ----------------------------------------------------------------- deep dive (Plan C, brief 11)
+  // Every deep-dive route reads its params as a QUERY string (postForm), matching the report/harvest
+  // trigger routes; each POST returns {job_id, status:"running"} and is polled via diveJob. See
+  // worklog/web.py's deep-dive routes for the exact shapes.
+
+  // POST /api/deep-dive/recon?slug=&<knobs> -> {job_id, status}
+  reconDive({ slug, length, register, stack, audience, emphasis, format } = {}) {
+    return postForm("/api/deep-dive/recon", {
+      slug, length, register, stack, audience, emphasis, format,
+    });
+  },
+
+  // POST /api/deep-dive?slug=&steer=&<knobs>&since=&until= -> {job_id, status}
+  startDive({ slug, steer, length, register, stack, audience, emphasis, format, since, until } = {}) {
+    return postForm("/api/deep-dive", {
+      slug, steer, length, register, stack, audience, emphasis, format, since, until,
+    });
+  },
+
+  // POST /api/deep-dive/{dive_id}/revise?steer=&<knobs> -> {job_id, status}. Only the fields
+  // actually passed become overrides (postForm omits undefined/empty), so a bare {steer} revise
+  // keeps every knob from the parent dive.
+  reviseDive(diveId, { steer, length, register, stack, audience, emphasis, format } = {}) {
+    return postForm(`/api/deep-dive/${encodeURIComponent(diveId)}/revise`, {
+      steer, length, register, stack, audience, emphasis, format,
+    });
+  },
+
+  // GET /api/deep-dive/job/{job_id} -> {status, progress[], result, detail}
+  diveJob(jobId) {
+    return getJSON(`/api/deep-dive/job/${encodeURIComponent(jobId)}`);
+  },
+
+  // GET /api/deep-dive/{slug} -> {slug, latest, lint[], stale, history[]}
+  diveLatest(slug) {
+    return getJSON(`/api/deep-dive/${encodeURIComponent(slug)}`);
+  },
+
+  // GET /api/deep-dive/seed/{slug} -> the seed row or null
+  getSeed(slug) {
+    return getJSON(`/api/deep-dive/seed/${encodeURIComponent(slug)}`);
+  },
+
+  // PUT /api/deep-dive/seed/{slug} {visibility, origin_note, must_include, must_avoid} -> stored row
+  putSeed(slug, { visibility, origin_note, must_include, must_avoid } = {}) {
+    return putJSON(`/api/deep-dive/seed/${encodeURIComponent(slug)}`, {
+      visibility, origin_note, must_include, must_avoid,
+    });
   },
 
   // POST /api/narrate {result} -> {narration: string|null} (ticket 25). null = api-router

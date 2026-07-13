@@ -1,0 +1,687 @@
+// Page 8: Deep Dive (ticket 68, Plan C brief 11) - the whole steering loop for ONE project's deep
+// dive, in the browser, with no shell: pick a project, Recon it, read the recon card, turn the
+// knobs, type a steer, Generate, watch progress, read the rendered dive, see what lint caught, and
+// download the .md / .mdx. A rendered dive also carries its own Revise control (a steer box + a
+// button) so revision is a response to READING, not a parameter set up front.
+//
+// Mechanics are a deliberate near-copy of pages/report.js: recon/draft/revise are long server jobs
+// (worklog/web.py's POST /api/deep-dive*), so this page STARTS a job, POLLS
+// GET /api/deep-dive/job/{id} on an interval, streams progress, and renders on completion. The
+// poll loop, the in-flight guard, and the cleanup return that clears the interval are all lifted
+// from report.js so navigating away cannot leak a timer. Rendering is theme-aware for free: every
+// surface reuses the token-driven classes (stat-card, filter-row, markdown-body, error-note, ...)
+// that already restyle under light/dark via css/tokens.css.
+//
+// After any generation the page reloads the FULL dive row via GET /api/deep-dive/{slug} (markdown +
+// mdx + parsed lint) and renders from that ONE shape, so the .mdx download has real content and the
+// same render path is reusable by brief 12 (staleness/history) for showing an older version.
+
+import { api } from "../api.js";
+import { emptyState } from "../charts.js";
+import { selectControl, textControl, buttonGroup } from "../filters.js";
+import { renderMarkdown } from "../markdown.js";
+
+const KNOBS = [
+  ["length", "Length", [["short", "Short"], ["medium", "Medium"], ["long", "Long"]]],
+  ["register", "Register", [["narrative", "Narrative"], ["balanced", "Balanced"], ["technical", "Technical"]]],
+  ["stack", "Stack", [["hidden", "Hidden"], ["inline", "Inline"], ["explicit", "Explicit"]]],
+  ["audience", "Audience", [["client", "Client"], ["recruiter", "Recruiter"], ["peer", "Peer"]]],
+  ["format", "Format", [["md", "Markdown"], ["mdx", "MDX"]]],
+];
+
+const VISIBILITIES = ["public-live", "public-prototype", "private-active", "backlog"];
+
+export function renderDeepDive(params, query, root) {
+  let cancelled = false;
+  let pollTimer = null;
+
+  // selection + knob state (defaults match the engine's DeepDiveParams / the CLI flags)
+  let projects = [];
+  let selSlug = "";
+  const knobs = { length: "medium", register: "balanced", stack: "inline", audience: "client", format: "md" };
+  let emphasis = "";
+  let steer = "";
+  let currentDiveId = null; // the id of the dive currently displayed (the revise target)
+  let reviseBtn = null; // the in-dive Revise button, so setBusy can disable it too
+
+  // ------------------------------------------------------------------ shell
+  const title = document.createElement("h2");
+  title.className = "page-title";
+  title.textContent = "Deep Dive";
+  root.appendChild(title);
+
+  const sub = document.createElement("p");
+  sub.className = "page-sub";
+  sub.textContent =
+    "Recon a project, turn the knobs, steer, and generate a deep dive. Revision happens on the rendered dive.";
+  root.appendChild(sub);
+
+  // Row 1: project picker + Recon
+  const pickRow = document.createElement("div");
+  pickRow.className = "filter-row";
+  root.appendChild(pickRow);
+
+  const pickerSlot = document.createElement("div");
+  pickRow.appendChild(pickerSlot);
+
+  const reconBtn = document.createElement("button");
+  reconBtn.type = "button";
+  reconBtn.className = "table-toggle report-generate";
+  reconBtn.textContent = "Recon";
+  reconBtn.addEventListener("click", onRecon);
+  pickRow.appendChild(reconBtn);
+
+  const spacer = document.createElement("div");
+  spacer.className = "spacer";
+  pickRow.appendChild(spacer);
+
+  const status = document.createElement("span");
+  status.className = "filter-status";
+  pickRow.appendChild(status);
+
+  const reconSlot = document.createElement("div");
+  root.appendChild(reconSlot);
+
+  const seedSlot = document.createElement("div");
+  root.appendChild(seedSlot);
+
+  // Row 2: knobs + emphasis
+  const knobRow = document.createElement("div");
+  knobRow.className = "filter-row";
+  root.appendChild(knobRow);
+
+  for (const [key, label, options] of KNOBS) {
+    buttonGroup(knobRow, {
+      labelText: label,
+      options,
+      value: knobs[key],
+      onChange: (v) => {
+        knobs[key] = v;
+      },
+    });
+  }
+  textControl(knobRow, {
+    labelText: "Emphasis",
+    value: emphasis,
+    placeholder: "what to foreground",
+    onChange: (v) => {
+      emphasis = v;
+    },
+  });
+
+  // Steer + Generate
+  const steerWrap = document.createElement("div");
+  steerWrap.className = "deepdive-steer";
+  const steerLabel = document.createElement("label");
+  steerLabel.textContent = "Steer (subordinate to the guidelines)";
+  const steerInput = document.createElement("textarea");
+  steerInput.rows = 2;
+  steerInput.placeholder = "a last, subordinate steer for the whole dive";
+  steerInput.addEventListener("input", () => {
+    steer = steerInput.value;
+  });
+  steerLabel.appendChild(steerInput);
+  steerWrap.appendChild(steerLabel);
+
+  const genBtn = document.createElement("button");
+  genBtn.type = "button";
+  genBtn.className = "table-toggle report-generate deepdive-generate";
+  genBtn.textContent = "Generate";
+  genBtn.addEventListener("click", onGenerate);
+  steerWrap.appendChild(genBtn);
+  root.appendChild(steerWrap);
+
+  const errorSlot = document.createElement("div");
+  root.appendChild(errorSlot);
+
+  const progressBox = document.createElement("div");
+  root.appendChild(progressBox);
+
+  const diveSlot = document.createElement("div");
+  root.appendChild(diveSlot);
+
+  loadProjects();
+
+  // ------------------------------------------------------------------ project picker
+  async function loadProjects() {
+    pickerSlot.textContent = "";
+    pickerSlot.appendChild(noteEl("Loading projects..."));
+    let p;
+    try {
+      p = await api.projects();
+    } catch (err) {
+      if (cancelled) return;
+      pickerSlot.textContent = "";
+      showError(`Could not load projects: ${err.message}`);
+      reconBtn.disabled = true;
+      genBtn.disabled = true;
+      return;
+    }
+    if (cancelled) return;
+    projects = p || [];
+    selSlug = projects.length ? projects[0].project_slug : "";
+    pickerSlot.textContent = "";
+    if (!projects.length) {
+      pickerSlot.appendChild(noteEl("No projects."));
+      reconBtn.disabled = true;
+      genBtn.disabled = true;
+      return;
+    }
+    selectControl(pickerSlot, {
+      labelText: "Project",
+      options: projects.map((x) => [x.project_slug, projectLabel(x)]),
+      value: selSlug,
+      onChange: (v) => {
+        selSlug = v;
+        onProjectChange();
+      },
+    });
+  }
+
+  function projectLabel(p) {
+    return p.display_name ? `${p.display_name} (${p.project_slug})` : p.project_slug;
+  }
+
+  function onProjectChange() {
+    // A new project invalidates everything shown for the old one. Stop any in-flight job first so
+    // its poll cannot land back and render project A's dive against project B's selection; the
+    // per-job slug guard in onReconDone/onDiveDone is the belt to this suspenders.
+    stopPolling();
+    setBusy(false);
+    progressBox.textContent = "";
+    currentDiveId = null;
+    reviseBtn = null;
+    reconSlot.textContent = "";
+    seedSlot.textContent = "";
+    diveSlot.textContent = "";
+    showError("");
+  }
+
+  // ------------------------------------------------------------------ jobs + polling
+  // ONE poll path for recon/draft/revise (all three poll GET /api/deep-dive/job/{id}). onDone
+  // receives the finished job's result dict; the caller decides what to render.
+
+  function startPolling(jobId, onDone) {
+    stopPolling();
+    let inFlight = false;
+    async function poll() {
+      if (inFlight || cancelled) return;
+      inFlight = true;
+      let body;
+      try {
+        body = await api.diveJob(jobId);
+      } catch (err) {
+        inFlight = false;
+        if (cancelled) return;
+        stopPolling();
+        setBusy(false);
+        progressBox.textContent = "";
+        showError(`Polling failed: ${err.message}`);
+        return;
+      }
+      inFlight = false;
+      if (cancelled) return;
+      renderProgress(body.progress || []);
+      if (body.status === "running") return;
+      stopPolling();
+      setBusy(false);
+      progressBox.textContent = "";
+      if (body.status === "error") {
+        showError(body.detail || "Generation failed.");
+      } else if (body.status === "done") {
+        onDone(body.result);
+      }
+    }
+    poll(); // immediate first poll, then interval (cleared by cleanup/stopPolling)
+    pollTimer = setInterval(poll, 1000);
+  }
+
+  function stopPolling() {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function renderProgress(messages) {
+    progressBox.textContent = "";
+    const head = document.createElement("div");
+    head.className = "loading-note";
+    head.textContent = "Working...";
+    progressBox.appendChild(head);
+    if (messages && messages.length) {
+      const ul = document.createElement("ul");
+      ul.className = "report-progress";
+      for (const m of messages) {
+        const li = document.createElement("li");
+        li.textContent = m;
+        ul.appendChild(li);
+      }
+      progressBox.appendChild(ul);
+    }
+  }
+
+  // ------------------------------------------------------------------ recon
+
+  async function onRecon() {
+    if (!selSlug) {
+      showError("Select a project first.");
+      return;
+    }
+    stopPolling();
+    showError("");
+    reconSlot.textContent = "";
+    progressBox.textContent = "";
+    setBusy(true);
+    let started;
+    try {
+      started = await api.reconDive({ slug: selSlug, ...knobs, emphasis });
+    } catch (err) {
+      if (cancelled) return;
+      setBusy(false);
+      showError(`Could not start recon: ${err.message}`);
+      return;
+    }
+    if (cancelled) return;
+    const jobSlug = selSlug; // guard against a project switch landing this result on the wrong slug
+    renderProgress(["Recon started..."]);
+    startPolling(started.job_id, (result) => onReconDone(result, jobSlug));
+  }
+
+  async function onReconDone(result, jobSlug) {
+    if (jobSlug !== selSlug) return; // the operator switched projects mid-job; drop this result
+    renderReconCard(result);
+    // Load the current seed so the editor below the card is pre-filled and re-runs show the origin.
+    let seed = null;
+    try {
+      seed = await api.getSeed(jobSlug);
+    } catch (_) {
+      /* the seed editor still renders empty if this read fails */
+    }
+    if (cancelled || jobSlug !== selSlug) return;
+    renderSeedEditor(seed);
+  }
+
+  function renderReconCard(result) {
+    reconSlot.textContent = "";
+    const card = document.createElement("div");
+    card.className = "stat-card deepdive-recon";
+
+    const h = document.createElement("h3");
+    h.textContent = `${result.display_name || result.slug} (${result.slug})`;
+    card.appendChild(h);
+
+    const meta = document.createElement("div");
+    meta.className = "hint";
+    const counts = result.counts || {};
+    const countStr = Object.entries(counts).map(([k, v]) => `${k}=${v}`).join(", ") || "no counts";
+    meta.textContent = `prompt ${result.prompt_version || "?"} | ${countStr} | visibility: ${result.visibility_guess || "unset"}`;
+    card.appendChild(meta);
+
+    if (result.positioning) {
+      const pos = document.createElement("p");
+      pos.className = "deepdive-positioning";
+      pos.textContent = result.positioning;
+      card.appendChild(pos);
+    }
+
+    const pub = result.published_dive || {};
+    if (pub.exists) {
+      const pnote = document.createElement("div");
+      pnote.className = "hint";
+      pnote.textContent = pub.updated
+        ? `A deep dive is already published for this project (updated ${pub.updated}).`
+        : "A deep dive is already published for this project.";
+      card.appendChild(pnote);
+    }
+
+    // Missing origin: the recon result's gaps NAME it ("no origin story on file"), and origin
+    // candidates are empty when there is no seed. Surface a callout that links to the seed editor.
+    const origins = result.origin_candidates || [];
+    if (!origins.length) {
+      const miss = document.createElement("div");
+      miss.className = "deepdive-missing";
+      const txt = document.createElement("span");
+      txt.textContent = "No origin story on file. A dive needs a human origin seed - ";
+      const link = document.createElement("button");
+      link.type = "button";
+      link.className = "linklike";
+      link.textContent = "add one below";
+      link.addEventListener("click", () => {
+        seedSlot.scrollIntoView({ behavior: "smooth", block: "start" });
+        const first = seedSlot.querySelector("textarea, select");
+        if (first) first.focus();
+      });
+      miss.append(txt, link, document.createTextNode("."));
+      card.appendChild(miss);
+    } else {
+      card.appendChild(sectionList("Origin candidates", origins));
+    }
+
+    if ((result.stack || []).length) {
+      card.appendChild(sectionList("Stack", result.stack));
+    }
+    if ((result.outline || []).length) {
+      const items = result.outline.map((s) => (s.note ? `${s.title}: ${s.note}` : s.title));
+      card.appendChild(sectionList("Outline", items));
+    }
+    if ((result.gaps || []).length) {
+      card.appendChild(sectionList("Gaps", result.gaps));
+    }
+    if (result.notable_activity) {
+      const na = document.createElement("div");
+      na.className = "hint deepdive-notable";
+      na.textContent = result.notable_activity;
+      card.appendChild(na);
+    }
+
+    reconSlot.appendChild(card);
+  }
+
+  function sectionList(heading, items) {
+    const wrap = document.createElement("div");
+    wrap.className = "deepdive-section";
+    const hd = document.createElement("div");
+    hd.className = "section-heading";
+    hd.textContent = heading;
+    wrap.appendChild(hd);
+    const ul = document.createElement("ul");
+    ul.className = "deepdive-list";
+    for (const it of items) {
+      const li = document.createElement("li");
+      li.textContent = it;
+      ul.appendChild(li);
+    }
+    wrap.appendChild(ul);
+    return wrap;
+  }
+
+  // ------------------------------------------------------------------ seed editor
+
+  function renderSeedEditor(seed) {
+    seedSlot.textContent = "";
+    const card = document.createElement("div");
+    card.className = "stat-card deepdive-seed";
+
+    const hd = document.createElement("div");
+    hd.className = "section-heading";
+    hd.textContent = "Origin seed";
+    card.appendChild(hd);
+
+    const visLabel = document.createElement("label");
+    visLabel.className = "deepdive-field";
+    visLabel.appendChild(spanEl("Visibility"));
+    const visSelect = document.createElement("select");
+    for (const v of ["", ...VISIBILITIES]) {
+      const opt = document.createElement("option");
+      opt.value = v;
+      opt.textContent = v || "(unset)";
+      if (seed && seed.visibility === v) opt.selected = true;
+      visSelect.appendChild(opt);
+    }
+    visLabel.appendChild(visSelect);
+    card.appendChild(visLabel);
+
+    const originArea = seedField(card, "Origin note", seed ? seed.origin_note : "", 4);
+    const includeArea = seedField(card, "Must include", seed ? seed.must_include : "", 2);
+    const avoidArea = seedField(card, "Must avoid", seed ? seed.must_avoid : "", 2);
+
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "table-toggle";
+    saveBtn.textContent = "Save seed";
+    card.appendChild(saveBtn);
+
+    const msg = document.createElement("div");
+    msg.className = "hint deepdive-seed-msg";
+    card.appendChild(msg);
+
+    saveBtn.addEventListener("click", async () => {
+      saveBtn.disabled = true;
+      msg.className = "hint deepdive-seed-msg";
+      msg.textContent = "Saving...";
+      try {
+        await api.putSeed(selSlug, {
+          visibility: visSelect.value || null,
+          origin_note: originArea.value || null,
+          must_include: includeArea.value || null,
+          must_avoid: avoidArea.value || null,
+        });
+      } catch (err) {
+        msg.className = "error-note deepdive-seed-msg";
+        msg.textContent = `Could not save seed: ${err.message}`;
+        saveBtn.disabled = false;
+        return;
+      }
+      if (cancelled) return;
+      msg.textContent = "Saved. Re-running recon to pick up the origin...";
+      saveBtn.disabled = false;
+      // Re-run recon so the seeded origin shows immediately (acceptance: save + re-recon = origin).
+      onRecon();
+    });
+
+    seedSlot.appendChild(card);
+  }
+
+  function seedField(card, labelText, value, rows) {
+    const label = document.createElement("label");
+    label.className = "deepdive-field";
+    label.appendChild(spanEl(labelText));
+    const area = document.createElement("textarea");
+    area.rows = rows;
+    area.value = value || "";
+    label.appendChild(area);
+    card.appendChild(label);
+    return area;
+  }
+
+  // ------------------------------------------------------------------ generate + revise
+
+  async function onGenerate() {
+    if (!selSlug) {
+      showError("Select a project first.");
+      return;
+    }
+    stopPolling();
+    showError("");
+    diveSlot.textContent = "";
+    progressBox.textContent = "";
+    setBusy(true);
+    let started;
+    try {
+      started = await api.startDive({ slug: selSlug, steer, ...knobs, emphasis });
+    } catch (err) {
+      if (cancelled) return;
+      setBusy(false);
+      showError(`Could not start generation: ${err.message}`);
+      return;
+    }
+    if (cancelled) return;
+    const jobSlug = selSlug;
+    renderProgress(["Draft started..."]);
+    startPolling(started.job_id, () => onDiveDone(jobSlug));
+  }
+
+  async function onDiveDone(jobSlug) {
+    if (jobSlug !== selSlug) return; // a project switch happened mid-job; drop this result
+    // The job succeeded; load the full latest dive row (markdown + mdx + parsed lint) and render it.
+    let data;
+    try {
+      data = await api.diveLatest(jobSlug);
+    } catch (err) {
+      if (cancelled || jobSlug !== selSlug) return;
+      showError(`Generated, but could not load the dive: ${err.message}`);
+      return;
+    }
+    if (cancelled || jobSlug !== selSlug) return;
+    if (!data || !data.latest) {
+      emptyState(diveSlot, "No dive was produced.");
+      return;
+    }
+    renderDive(data.latest);
+  }
+
+  function renderDive(dive) {
+    diveSlot.textContent = "";
+    currentDiveId = dive.id;
+
+    const heading = document.createElement("div");
+    heading.className = "section-heading";
+    heading.textContent = `Deep dive (${dive.kind || "draft"})`;
+    diveSlot.appendChild(heading);
+
+    // Download bar: .md always; .mdx only when this dive has an mdx body (format was mdx).
+    const bar = document.createElement("div");
+    bar.className = "report-actions";
+    bar.appendChild(downloadBtn("Download .md", dive.markdown || "", `${selSlug}-deep-dive.md`, "text/markdown"));
+    if (dive.mdx) {
+      bar.appendChild(downloadBtn("Download .mdx", dive.mdx, `${selSlug}-deep-dive.mdx`, "text/mdx"));
+    }
+    diveSlot.appendChild(bar);
+
+    renderLintPanel(dive.lint || []);
+
+    if (!dive.markdown) {
+      emptyState(diveSlot, "This dive has no prose (generation was unavailable).");
+    } else {
+      const mdCard = document.createElement("div");
+      mdCard.className = "chart-card report-markdown";
+      mdCard.appendChild(renderMarkdown(dive.markdown));
+      diveSlot.appendChild(mdCard);
+    }
+
+    renderReviseControl();
+  }
+
+  function renderLintPanel(lint) {
+    const panel = document.createElement("div");
+    panel.className = "deepdive-lint";
+    const hd = document.createElement("div");
+    hd.className = "section-heading";
+    hd.textContent = "Lint";
+    panel.appendChild(hd);
+    if (!lint.length) {
+      const ok = document.createElement("div");
+      ok.className = "hint";
+      ok.textContent = "No lint violations.";
+      panel.appendChild(ok);
+    } else {
+      const ul = document.createElement("ul");
+      ul.className = "deepdive-list";
+      for (const v of lint) {
+        const li = document.createElement("li");
+        li.className = v.severity === "fail" ? "deepdive-lint-fail" : "deepdive-lint-warn";
+        const sev = document.createElement("strong");
+        sev.textContent = `${v.severity || "?"} ${v.rule || ""}: `;
+        li.append(sev, document.createTextNode(v.text || ""));
+        ul.appendChild(li);
+      }
+      panel.appendChild(ul);
+    }
+    diveSlot.appendChild(panel);
+  }
+
+  function renderReviseControl() {
+    const wrap = document.createElement("div");
+    wrap.className = "deepdive-revise";
+    const hd = document.createElement("div");
+    hd.className = "section-heading";
+    hd.textContent = "Revise";
+    wrap.appendChild(hd);
+
+    const label = document.createElement("label");
+    label.textContent = "Steer this revision";
+    const area = document.createElement("textarea");
+    area.rows = 2;
+    area.placeholder = "what to change - a revision reads and re-writes, no new recon";
+    label.appendChild(area);
+    wrap.appendChild(label);
+
+    reviseBtn = document.createElement("button");
+    reviseBtn.type = "button";
+    reviseBtn.className = "table-toggle";
+    reviseBtn.textContent = "Revise";
+    reviseBtn.addEventListener("click", () => onRevise(area.value));
+    wrap.appendChild(reviseBtn);
+
+    diveSlot.appendChild(wrap);
+  }
+
+  async function onRevise(reviseSteer) {
+    if (currentDiveId == null) return;
+    stopPolling();
+    showError("");
+    progressBox.textContent = "";
+    setBusy(true);
+    let started;
+    try {
+      started = await api.reviseDive(currentDiveId, { steer: reviseSteer });
+    } catch (err) {
+      if (cancelled) return;
+      setBusy(false);
+      showError(`Could not start revision: ${err.message}`);
+      return;
+    }
+    if (cancelled) return;
+    const jobSlug = selSlug;
+    renderProgress(["Revision started..."]);
+    startPolling(started.job_id, () => onDiveDone(jobSlug));
+  }
+
+  // ------------------------------------------------------------------ small helpers
+
+  function downloadBtn(label, text, filename, mime) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "table-toggle";
+    b.textContent = label;
+    b.addEventListener("click", () => {
+      const blob = new Blob([text], { type: `${mime};charset=utf-8` });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 0);
+    });
+    return b;
+  }
+
+  function setBusy(b) {
+    reconBtn.disabled = b;
+    genBtn.disabled = b;
+    if (reviseBtn) reviseBtn.disabled = b;
+    status.textContent = b ? "Working..." : "";
+  }
+
+  function showError(msg) {
+    errorSlot.textContent = "";
+    if (!msg) return;
+    const e = document.createElement("div");
+    e.className = "error-note";
+    e.textContent = msg;
+    errorSlot.appendChild(e);
+  }
+
+  function noteEl(text) {
+    const span = document.createElement("span");
+    span.className = "hint";
+    span.textContent = text;
+    return span;
+  }
+
+  function spanEl(text) {
+    const s = document.createElement("span");
+    s.textContent = text;
+    return s;
+  }
+
+  // Cleanup: stop any in-flight poll interval so navigating away cannot leak a timer (the router
+  // calls this before mounting the next page).
+  return () => {
+    cancelled = true;
+    stopPolling();
+  };
+}
