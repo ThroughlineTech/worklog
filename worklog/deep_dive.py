@@ -29,13 +29,33 @@ The honesty rules are DISTILLED here on purpose: the site guidelines file is aut
 humans, but the engine must not depend on reading it at runtime. When the guidelines change, the
 distilled rules below change and PROMPT_VERSION bumps - that is the versioned event.
 
+Brief 03 (recon-pass) extends this module with recon(): a fast, cheap-dispatch structured read of
+one project that reads the STORED BASELINE PROFILE (worklog.profile / worklog.query), NEVER the
+repo and NEVER report.build_slice. It has a DETERMINISTIC half (always produced, so a router-down
+call still returns counts/outline/stack/gaps and never raises) and an OPTIONAL prose half (one
+cached api-router dispatch, wired through report_agent's transport + report_cache with the exact
+never-raises/graceful-degradation shape as generate_report). Every recon writes one append-only
+deep_dives row (kind="recon") whose markdown column stores the JSON result so brief 04 can rebuild
+the recon by id.
+
 ASCII only. No em-dashes anywhere in this file (the site's number-one formatting rule, and the
 same discipline the generated prose must follow).
 """
 
 from __future__ import annotations
 
+import json
+import logging
+import re
 from dataclasses import asdict, dataclass, fields
+from datetime import datetime, timezone
+
+from . import profile
+from . import query
+from . import report_agent
+from . import store
+
+_log = logging.getLogger(__name__)
 
 # Bumping this constant is a VISIBLE, versioned event: it rides into the BASE layer on the first
 # line ("[deep-dive prompt <version>]"), so any change to the base rules should come with a bump
@@ -369,3 +389,362 @@ def build_system_prompt(params) -> str:
         _render_steer(p),
     ]
     return "\n\n".join(layers)
+
+
+# ============================================================== recon-pass (brief 03, Plan A)
+# recon() is the fast, cheap-dispatch structured read of one project. It reads the STORED baseline
+# profile (query.project_profile / query.project / store.get_seed), NOT the repo and NOT
+# report.build_slice, which is what makes it return in seconds. Two halves:
+#   1. DETERMINISTIC (always produced, even with NO router): counts, profile_present, coverage,
+#      visibility_guess, stack, a proposed section outline, origin_candidates, notable_activity,
+#      and an explicit MISSING-things list (gaps). This half is what guarantees never-raises and
+#      the router-down acceptance.
+#   2. PROSE (optional, only when a router is configured/reachable): ONE cheap dispatch reading the
+#      profile_md, fronted by report_cache exactly like generate_report, that returns a short
+#      free-text positioning read. Any router/cache/parse failure degrades to the deterministic
+#      half; the free text is kept verbatim (never parsed for structured JSON).
+# Every recon writes ONE append-only deep_dives row (kind="recon") whose markdown column stores the
+# JSON result, so brief 04 can rebuild the recon by id.
+
+DEFAULT_RECON_TIMEOUT = 60.0
+_RECON_MAX_TOKENS = 512
+
+# The required deep-dive sections (mirrors _render_base's "Required sections"), annotated per the
+# visibility_guess in _build_outline. Deterministic, so acceptance #1 (a populated outline) holds
+# even with no router.
+_BASE_OUTLINE = (
+    ("Opening", "One paragraph hook: what the project is and why the reader should care."),
+    ("Origin / Why", "The real origin story, with personal context."),
+    ("What it does / What I built", "The substance of the work; scope varies by visibility."),
+    ("Throughline", "One to three sentences tying this project to the larger body of work."),
+    ("Current Status", "Where it stands today, told honestly."),
+)
+
+# Parses the language NAMES out of a profile_md "- **Languages:** X (12), Y (3)" bullet.
+_LANGUAGES_LINE_RE = re.compile(r"^-\s*\*\*Languages:\*\*\s*(.+)$", re.M)
+_LANG_COUNT_RE = re.compile(r"\s*\(\d+\)\s*$")
+
+
+def _recon_system() -> str:
+    """A small recon-tuned system string. Reads PROMPT_VERSION dynamically (so a bump is a visible,
+    versioned event that also invalidates the response cache) and asks for FREE TEXT only - no
+    structured JSON, exactly as report_agent keeps model output free text."""
+    return (
+        f"[deep-dive recon {PROMPT_VERSION}] You are doing a fast RECON read of ONE software "
+        "project for a portfolio deep dive. Using ONLY the baseline profile text provided below, "
+        "return TWO or THREE short sentences of FREE TEXT: a one-line positioning of what this "
+        "project is and who it serves, then a note on what SHAPE the dive should take (which "
+        "sections carry the weight, the likely origin angle, what to foreground). Ground every "
+        "claim ONLY in the provided text - invent no features, numbers, technologies, or dates. "
+        "Plain declarative sentences, no marketing language, no headings, no lists, no em-dashes. "
+        "Return prose only."
+    )
+
+
+def _recon_user_content(facts_line: str, profile_md: str) -> str:
+    """The user content for the recon dispatch: a one-line facts header + the profile_md text."""
+    return "\n".join(
+        [
+            facts_line,
+            "",
+            "Baseline profile (ground the read ONLY in the text below):",
+            "",
+            profile_md or "(no baseline profile on file)",
+        ]
+    )
+
+
+def _languages_from_profile_md(profile_md) -> list:
+    """Language NAMES parsed out of a profile_md '- **Languages:** X (12), Y (3)' line (counts
+    dropped). Empty when there is no such line."""
+    out: list = []
+    if not profile_md:
+        return out
+    m = _LANGUAGES_LINE_RE.search(profile_md)
+    if not m:
+        return out
+    for chunk in m.group(1).split(","):
+        name = _LANG_COUNT_RE.sub("", chunk.strip()).strip()
+        if name:
+            out.append(name)
+    return out
+
+
+def _stack_and_repo_ids(conn, slug, profile_md) -> tuple:
+    """(deterministic language/tech list, non-excluded repo_ids). The stack is derived CHEAPLY -
+    distinct non-excluded repos.primary_language (stored harvest data, NOT the repo, NOT
+    build_slice) unioned with the languages parsed out of profile_md - deduped case-insensitively,
+    first-seen order. Empty is allowed, but a project with a profile usually yields a non-empty
+    list."""
+    rows = conn.execute(
+        "SELECT repo_id, primary_language FROM repos "
+        "WHERE project_slug = ? AND is_excluded = 0 ORDER BY repo_id",
+        (slug,),
+    ).fetchall()
+    repo_ids = [r[0] for r in rows if r[0]]
+    stack: list = []
+    seen: set = set()
+
+    def _add(name) -> None:
+        n = (name or "").strip()
+        if n and n.lower() not in seen:
+            seen.add(n.lower())
+            stack.append(n)
+
+    for r in rows:
+        _add(r[1])
+    for lang in _languages_from_profile_md(profile_md):
+        _add(lang)
+    return stack, repo_ids
+
+
+def _pr_count(conn, repo_ids):
+    """PR count for the project's non-excluded repos, or None when it is not readily available
+    (no repos, or the github_prs read fails). A cheap stored-data read, not build_slice."""
+    if not repo_ids:
+        return None
+    placeholders = ",".join("?" for _ in repo_ids)
+    try:
+        row = conn.execute(
+            f"SELECT COUNT(*) FROM github_prs WHERE repo_id IN ({placeholders})",
+            tuple(repo_ids),
+        ).fetchone()
+    except Exception:  # noqa: BLE001 - a PR count is best-effort; omit it rather than raise
+        return None
+    return row[0] if row is not None else None
+
+
+def _build_outline(visibility_guess) -> list:
+    """The proposed section outline as [{"title", "note"}, ...], deterministic and annotated per
+    the visibility_guess (the seed's visibility). This is why acceptance #1 holds with no router."""
+    vis = visibility_guess if visibility_guess in _VISIBILITIES else None
+    outline: list = []
+    for title, note in _BASE_OUTLINE:
+        t, n = title, note
+        if title.startswith("What it does"):
+            if vis == "private-active":
+                t = "What it does"
+                n = "Functional only - no architecture, languages, frameworks, or platform targets."
+            elif vis == "backlog":
+                t = "The Idea"
+                n = "Unbuilt - frame the personal need and why now; do not present it as shipped."
+            elif vis == "public-prototype":
+                n = "The substance, honest about prototype status - emphasize the insight, not polish."
+        elif title == "Current Status":
+            if vis == "private-active":
+                n = "Frame as: private, active, and something I use every day."
+            elif vis == "backlog":
+                n = "Frame as: in the backlog, but actively designed."
+        outline.append({"title": t, "note": n})
+    return outline
+
+
+def _origin_candidates(seed) -> list:
+    """The seed's origin_note (excerpted) as a one-item list, else an empty list (which is itself
+    a signalled gap - see _build_gaps)."""
+    if not seed:
+        return []
+    note = (seed.get("origin_note") or "").strip()
+    if not note:
+        return []
+    excerpt = note if len(note) <= 600 else note[:600].rstrip() + "..."
+    return [excerpt]
+
+
+def _notable_activity(proj) -> str:
+    """A short deterministic activity note from query.project (most-recent bucket + totals)."""
+    buckets = proj.get("buckets") or []
+    if not buckets:
+        return "No commit activity recorded for this project."
+    total_commits = sum(b.get("commits", 0) for b in buckets)
+    total_days = sum(b.get("active_days", 0) for b in buckets)
+    last = buckets[-1]
+    return (
+        f"Most recent active bucket {last.get('bucket')}: {last.get('commits', 0)} commit(s); "
+        f"{total_commits} commit(s) across {total_days} active day(s) overall."
+    )
+
+
+def _build_gaps(seed, profile_present, coverage, visibility_guess) -> list:
+    """The explicit MISSING-things list. MUST name a missing origin outright when there is no seed
+    (acceptance #2), plus the profile/coverage gaps (no baseline profile, README not found, no
+    commit bodies, no manifests, no file snapshots) and a missing visibility."""
+    gaps: list = []
+    if seed is None:
+        gaps.append("no origin story on file")
+    elif not (seed.get("origin_note") or "").strip():
+        gaps.append("seed present but no origin story (origin_note is empty)")
+    if visibility_guess is None:
+        gaps.append("no visibility set (no seed)")
+    if not profile_present:
+        gaps.append("no baseline profile")
+    if coverage:
+        if not coverage.get("readme_found"):
+            gaps.append("README not found in the corpus")
+        if not coverage.get("commit_bodies"):
+            gaps.append("no commit message bodies")
+        if not coverage.get("manifests_found"):
+            gaps.append("no dependency manifests")
+        if (coverage.get("file_source") or "none") == "none":
+            gaps.append("no file snapshots (no mirror or ssh source)")
+    return gaps
+
+
+def _positioning_fallback(profile_md, display_name) -> str:
+    """The deterministic positioning one-liner used when there is no prose: the first non-heading,
+    non-bullet line of profile_md, else the display_name."""
+    if profile_md:
+        for line in profile_md.splitlines():
+            s = line.strip()
+            if not s or s[0] in "#-_*":
+                continue
+            return s
+    return display_name or "A project in the portfolio."
+
+
+def recon(
+    conn,
+    slug,
+    *,
+    params=None,
+    fetch=None,
+    apirouter_url=None,
+    apirouter_key=None,
+    tier=None,
+    env_path=None,
+    timeout: float = DEFAULT_RECON_TIMEOUT,
+    no_cache: bool = False,
+    now_utc=None,
+    progress=None,
+) -> dict:
+    """A fast, cheap-dispatch structured read of ONE project for a deep dive (brief 03).
+
+    Reads the STORED baseline profile (query.project_profile / query.project / store.get_seed),
+    NOT the repo and NOT report.build_slice - that is what makes it return in seconds. Returns a
+    dict with a DETERMINISTIC half (always produced): slug, display_name, prompt_version, counts
+    (commits/active_days/tickets, plus prs when readily available), profile_present, coverage,
+    visibility_guess, stack, outline, origin_candidates, notable_activity, gaps, positioning; plus,
+    when a router is configured/reachable, an OPTIONAL prose positioning read (positioning is
+    overwritten with the model's free text, else the deterministic fallback stays). Always writes
+    ONE deep_dives row (kind="recon") and returns its id as dive_id.
+
+    NEVER raises on a router/network/cache/parse failure (the whole prose path is wrapped and
+    degrades to the deterministic half). An unknown slug is a programming error and raises a plain
+    ValueError. `progress` is an optional one-string callback (no-op default). `no_cache` skips the
+    cache READ (a fresh dispatch) but still writes the cache.
+    """
+    report_progress = progress or (lambda _m: None)
+    p = _as_params(params) if params is not None else DeepDiveParams()
+
+    # An unknown slug is a programming error, not a router error: fail loud with a plain ValueError.
+    row = conn.execute(
+        "SELECT display_name FROM projects WHERE project_slug = ?", (slug,)
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"unknown project slug: {slug!r}")
+    display_name = row[0] if row[0] else slug
+
+    report_progress(f"recon: reading baseline for {slug}")
+
+    # ------------------------------------------------------------ deterministic half (always)
+    proj = query.project(conn, slug)
+    prof = query.project_profile(conn, slug)
+    seed = store.get_seed(conn, slug)
+
+    profile_present = prof is not None
+    profile_md = prof.get("profile_md") if prof else None
+    coverage = prof.get("coverage") if prof else None
+
+    stack, repo_ids = _stack_and_repo_ids(conn, slug, profile_md)
+
+    buckets = proj.get("buckets") or []
+    counts = {
+        "commits": sum(b.get("commits", 0) for b in buckets),
+        "active_days": sum(b.get("active_days", 0) for b in buckets),
+        "tickets": len(proj.get("tickets") or []),
+    }
+    pr_count = _pr_count(conn, repo_ids)
+    if pr_count is not None:
+        counts["prs"] = pr_count
+
+    visibility_guess = seed.get("visibility") if seed else None
+
+    result = {
+        "slug": slug,
+        "display_name": display_name,
+        "prompt_version": PROMPT_VERSION,
+        "counts": counts,
+        "profile_present": profile_present,
+        "coverage": coverage,
+        "visibility_guess": visibility_guess,
+        "stack": stack,
+        "outline": _build_outline(visibility_guess),
+        "origin_candidates": _origin_candidates(seed),
+        "notable_activity": _notable_activity(proj),
+        "gaps": _build_gaps(seed, profile_present, coverage, visibility_guess),
+        "positioning": _positioning_fallback(profile_md, display_name),
+    }
+
+    # ---------------------------------------- prose half (optional, cached, NEVER raises) -----
+    # Copies generate_report's cached_dispatch shape: resolve router -> dispatch_enabled = bool(url);
+    # if enabled, front _dispatch with report_cache (hit -> no api call; miss -> dispatch + store on
+    # a non-None response). The whole block is wrapped so any router/cache/parse failure degrades to
+    # the deterministic half, which is exactly the router-down acceptance.
+    prose_produced = False
+    try:
+        url, key, resolved_tier = report_agent._resolve_router(
+            apirouter_url, apirouter_key, tier, env_path
+        )
+        dispatch_enabled = bool(url)
+        if dispatch_enabled and profile_md and profile_md.strip():
+            report_progress("recon: dispatching positioning read")
+            system = _recon_system()
+            facts_line = (
+                f"Project: {display_name} (slug: {slug}); "
+                f"visibility guess: {visibility_guess or 'unknown'}"
+            )
+            user_content = _recon_user_content(facts_line, profile_md)
+            try:
+                ckey = report_agent._cache_key(system, user_content)
+            except ValueError:  # un-encodable input - degrade to uncached (matches _dispatch)
+                ckey = None
+            prose = None
+            if ckey is not None and not no_cache:
+                prose = report_agent._cache_get(conn, ckey)
+            if prose is None:
+                prose = report_agent._dispatch(
+                    system,
+                    user_content,
+                    url=url,
+                    key=key,
+                    tier=resolved_tier,
+                    fetch=fetch,
+                    timeout=timeout,
+                    max_tokens=_RECON_MAX_TOKENS,
+                )
+                if ckey is not None and prose is not None:
+                    report_agent._cache_put(conn, ckey, "recon", prose)
+            if prose and prose.strip():
+                result["positioning"] = prose.strip()
+                prose_produced = True
+    except Exception as e:  # noqa: BLE001 - router/cache/parse failure must degrade, never raise
+        _log.warning("deep_dive: recon prose half failed for %s: %s", slug, e)
+
+    # ------------------------------------------------------- record the dive row (kind="recon")
+    # markdown stores json.dumps(result) (ASCII, sorted) BEFORE dive_id is known, so the row is
+    # reconstructable by its own id (which IS the dive_id) for brief 04.
+    created = now_utc or datetime.now(timezone.utc).isoformat()
+    dive_id = store.insert_dive(
+        conn,
+        slug,
+        created_utc=created,
+        kind="recon",
+        params_json=json.dumps(p.to_dict()),
+        steer=p.steer,
+        prompt_version=PROMPT_VERSION,
+        corpus_fingerprint=profile.compute_fingerprint(conn, slug),
+        markdown=json.dumps(result, sort_keys=True),
+        narrated=1 if prose_produced else 0,
+    )
+    result["dive_id"] = dive_id
+    return result
