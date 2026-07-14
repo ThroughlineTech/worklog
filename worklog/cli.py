@@ -32,7 +32,9 @@ simultaneous/hours/timeline/search) - no SQL or query logic is duplicated here.
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
+import pathlib
 import sys
 from datetime import date, datetime, timezone
 
@@ -565,6 +567,96 @@ def _emit_dive(args: argparse.Namespace, result: dict) -> int:
     return 0
 
 
+def _find_repo_root(path):
+    """The nearest ancestor directory of `path` that contains a `.git` entry (file OR dir), or None.
+
+    Walks from the target file's parent upward; the first ancestor holding a `.git` entry is the
+    repo root. Used to place the dated archive under THAT repo's docs/, so a superseded dive is
+    recoverable from the site repo itself, not only from the worklog database.
+    """
+    start = pathlib.Path(path).resolve().parent
+    for d in (start, *start.parents):
+        if (d / ".git").exists():
+            return d
+    return None
+
+
+def _export_dive(conn, args: argparse.Namespace, result: dict) -> int:
+    """--out mode: render the dive's MDX to a file, printing (and, with --force, applying) a unified
+    diff against any existing published target.
+
+    STDOUT carries ONLY the unified diff (or nothing on a brand-new-file export) - the export
+    "artifact" is the diff plus the written file. Lint, confirmations, and the router-down note ALL
+    go to STDERR, matching the verb's artifact-on-stdout / noise-on-stderr contract. This is a
+    DEV-MACHINE action by design: it writes into the site repo's working tree on the machine that has
+    it checked out (the hub holds only bare mirrors and never writes a dev machine's tree).
+
+    Refuses to overwrite an existing target without --force (prints the diff, exits non-zero, writes
+    nothing). With --force it archives the SUPERSEDED (old) content to a dated docs/deep-dive-<date>.md
+    copy BEFORE overwriting, so a regeneration never destroys the version it replaced.
+    """
+    # Lint to STDERR, exactly like _emit_dive - the artifact discipline is unchanged in export mode.
+    for v in result.get("lint") or []:
+        print(
+            f"lint {v.get('severity', '')} {v.get('rule', '')}: {v.get('text', '')}",
+            file=sys.stderr,
+        )
+    # Router-down guard: no prose means no file. Mirror _emit_dive's non-zero degradation but write
+    # NOTHING to disk - a router-down run must never truncate an existing published dive.
+    if not result.get("markdown"):
+        print(
+            "deep-dive generation unavailable (api-router not configured or unreachable); "
+            "no dive produced",
+            file=sys.stderr,
+        )
+        return 1
+    # The mdx body lives in the deep_dives row (the result dict carries only `markdown`), so read it
+    # back by id. --out forces mdx upstream, so with prose present this is populated; the guard is
+    # defensive.
+    dive = store.get_dive(conn, result["dive_id"]) or {}
+    mdx = dive.get("mdx")
+    if not mdx:
+        print(
+            "deep-dive --out requires MDX output but none was rendered",
+            file=sys.stderr,
+        )
+        return 1
+    # An .mdx file ends in exactly one trailing newline.
+    new_content = mdx.rstrip("\n") + "\n"
+
+    out_path = pathlib.Path(args.out)
+    if out_path.exists():
+        old_content = out_path.read_text(encoding="utf-8")
+        # The unified diff of published (old) vs generated (new) - stdout's whole payload in this mode.
+        diff = difflib.unified_diff(
+            old_content.splitlines(keepends=True),
+            new_content.splitlines(keepends=True),
+            fromfile=str(out_path) + "  (published)",
+            tofile=str(out_path) + "  (generated)",
+        )
+        sys.stdout.writelines(diff)
+        if not args.force:
+            print(f"refusing to overwrite {out_path} without --force", file=sys.stderr)
+            return 1
+        # --force: archive the SUPERSEDED (old) content BEFORE overwriting so a regeneration never
+        # destroys the version it replaced. The archive lives under the target repo's docs/ (nearest
+        # ancestor with a .git), else the target's own dir; the YYYY-MM-DD name sorts chronologically.
+        repo_root = _find_repo_root(out_path)
+        archive_dir = (repo_root / "docs") if repo_root else out_path.parent
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        archive_path = archive_dir / f"deep-dive-{datetime.now().strftime('%Y-%m-%d')}.md"
+        archive_path.write_text(old_content, encoding="utf-8")
+        print(f"archived superseded version to {archive_path}", file=sys.stderr)
+        out_path.write_text(new_content, encoding="utf-8")
+        print(f"wrote {out_path} (overwrote existing)", file=sys.stderr)
+        return 0
+    # First export to this path: nothing is superseded, so no diff and no archive.
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(new_content, encoding="utf-8")
+    print(f"wrote {out_path}", file=sys.stderr)
+    return 0
+
+
 def cmd_deep_dive(args: argparse.Namespace) -> int:
     """recon/draft/revise a project deep dive, or read/write its origin seed (deep_dive engine).
 
@@ -575,6 +667,12 @@ def cmd_deep_dive(args: argparse.Namespace) -> int:
     """
     conn = dbmod.connect(args.db)
     progress = lambda m: print(m, file=sys.stderr)  # noqa: E731 - a one-line stderr progress sink
+    # --out writes an .mdx export, so it IMPLIES mdx: force the format BEFORE params + knob-overrides
+    # are built, so BOTH the draft path and the revise path (whose _knob_overrides compares against
+    # the default "md") render the mdx body that _export_dive reads back off the row. (recon/seed
+    # ignore --out; the override is harmless for them - they never render an mdx export.)
+    if args.out:
+        args.format = "mdx"
     try:
         # ------------------------------------------------------- seed subcommand (read/write)
         if args.target == "seed":
@@ -609,7 +707,8 @@ def cmd_deep_dive(args: argparse.Namespace) -> int:
                 no_cache=args.no_cache, progress=progress,
             )
             conn.commit()
-            return _emit_dive(args, result)
+            # --out exports the dive to a file (diff to stdout); otherwise the artifact goes to stdout.
+            return _export_dive(conn, args, result) if args.out else _emit_dive(args, result)
 
         # The typed knobs, common to recon + draft (visibility comes from the seed, not a flag).
         params = deep_dive.make_params(
@@ -637,7 +736,8 @@ def cmd_deep_dive(args: argparse.Namespace) -> int:
             no_cache=args.no_cache, progress=progress,
         )
         conn.commit()
-        return _emit_dive(args, result)
+        # --out exports the dive to a file (diff to stdout); otherwise the artifact goes to stdout.
+        return _export_dive(conn, args, result) if args.out else _emit_dive(args, result)
     finally:
         conn.close()
 
@@ -732,6 +832,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_dive.add_argument("--emphasis", default="", help="free text: what to foreground")
     p_dive.add_argument("--steer", default="", help="free text: the last, subordinate steer layer")
     p_dive.add_argument("--format", choices=["md", "mdx"], default="md")
+    # Export (Plan D, brief 71): --out renders the dive's MDX to a file in the site repo's working
+    # tree (implies --format mdx). When the target exists it prints a unified diff to stdout and
+    # refuses to overwrite without --force; --force archives the superseded version to a dated
+    # docs/deep-dive-YYYY-MM-DD.md first. A dev-machine action - the hub never writes a dev tree.
+    p_dive.add_argument("--out", default=None, metavar="PATH",
+                        help="export the rendered MDX to PATH (implies --format mdx); prints a diff "
+                             "and refuses to overwrite an existing target without --force")
+    p_dive.add_argument("--force", action="store_true",
+                        help="with --out, overwrite an existing target (archiving the superseded "
+                             "version to a dated docs/deep-dive-YYYY-MM-DD.md first)")
     p_dive.add_argument("--since", default=None)
     p_dive.add_argument("--until", default=None)
     p_dive.add_argument("--no-cache", action="store_true", help="skip the response-cache READ")

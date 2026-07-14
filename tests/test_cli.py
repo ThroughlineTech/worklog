@@ -14,6 +14,8 @@ ticket calls out as acceptable, and is far faster/simpler than shelling out to
 """
 
 import json
+import pathlib
+import re
 
 from worklog import cli
 from worklog import db as dbmod
@@ -802,3 +804,81 @@ def test_deep_dive_draft_json_router_down_still_exits_nonzero(tmp_path, capsys, 
     assert "unavailable" in captured.err               # the degradation note on stderr
     assert "Traceback" not in captured.err
     assert _dd_count(db_path, "draft") == 1            # the row is still written
+
+
+# --------------------------- AC (brief 71): --out to a NON-EXISTENT path writes valid MDX
+
+
+def test_deep_dive_out_new_path_writes_valid_mdx(tmp_path, capsys, monkeypatch):
+    db_path = _seed_dive_db(tmp_path)
+    _patch_transport(monkeypatch, _DD_CLEAN_DIVE)
+    target = tmp_path / "export" / "alpha.mdx"           # a not-yet-existing path (parent absent too)
+    rc = cli.main(["--db", str(db_path), "deep-dive", "pA", "--out", str(target)])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert target.exists()                               # the file was created (parents made)
+    content = target.read_text(encoding="utf-8")
+    assert content.startswith("---")                     # a valid MDX YAML frontmatter block
+    assert "I built Project Alpha" in content            # the generated dive body is present
+    assert content.endswith("\n") and not content.endswith("\n\n")  # exactly one trailing newline
+    assert captured.out == ""                            # a brand-new export prints NO diff to stdout
+    assert "wrote" in captured.err                       # the confirmation goes to stderr, not stdout
+
+
+# --------------------------- AC (brief 71): --out to an EXISTING path refuses without --force
+
+
+def test_deep_dive_out_existing_without_force_prints_diff_nonzero(tmp_path, capsys, monkeypatch):
+    db_path = _seed_dive_db(tmp_path)
+    _patch_transport(monkeypatch, _DD_CLEAN_DIVE)
+    target = tmp_path / "alpha.mdx"
+    original = "--- old published content ---\n"
+    target.write_text(original, encoding="utf-8")        # a DIFFERENT existing published file
+    rc = cli.main(["--db", str(db_path), "deep-dive", "pA", "--out", str(target)])
+    captured = capsys.readouterr()
+    assert rc != 0                                       # refuses to overwrite without --force
+    assert captured.out.startswith("---")                # a unified diff (its ---/+++ header) on stdout
+    assert "@@" in captured.out                          # ... with at least one hunk
+    assert "without --force" in captured.err             # the refusal note on stderr
+    assert target.read_text(encoding="utf-8") == original  # the target is left UNCHANGED
+
+
+# --------------------------- AC (brief 71): --out --force overwrites AND still prints the diff
+
+
+def test_deep_dive_out_force_overwrites_and_prints_diff(tmp_path, capsys, monkeypatch):
+    db_path = _seed_dive_db(tmp_path)
+    _patch_transport(monkeypatch, _DD_CLEAN_DIVE)
+    target = tmp_path / "alpha.mdx"
+    target.write_text("old content that will be replaced\n", encoding="utf-8")
+    rc = cli.main(["--db", str(db_path), "deep-dive", "pA", "--out", str(target), "--force"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    new_content = target.read_text(encoding="utf-8")
+    assert new_content.startswith("---")                 # the generated MDX now occupies the target
+    assert "I built Project Alpha" in new_content
+    assert "old content that will be replaced" not in new_content  # the old body is gone
+    assert "@@" in captured.out                          # the diff it APPLIED is still printed to stdout
+
+
+# --------------------------- AC (brief 71): a dated archive copy is written on overwrite
+
+
+def test_deep_dive_out_force_writes_dated_archive(tmp_path, capsys, monkeypatch):
+    db_path = _seed_dive_db(tmp_path)
+    _patch_transport(monkeypatch, _DD_CLEAN_DIVE)
+    # Build the target inside a temp "site repo" so _find_repo_root resolves the root via its .git DIR.
+    site = tmp_path / "site"
+    (site / ".git").mkdir(parents=True)
+    target = site / "src" / "content" / "pages" / "deep-dives" / "alpha.mdx"
+    target.parent.mkdir(parents=True)
+    old = "OLD superseded dive body\n"
+    target.write_text(old, encoding="utf-8")
+    rc = cli.main(["--db", str(db_path), "deep-dive", "pA", "--out", str(target), "--force"])
+    assert rc == 0
+    capsys.readouterr()
+    archives = list((site / "docs").glob("deep-dive-*.md"))  # the archive lands under the repo docs/
+    assert len(archives) == 1
+    # The name is deep-dive-YYYY-MM-DD.md, so the archive directory sorts itself chronologically.
+    assert re.fullmatch(r"deep-dive-\d{4}-\d{2}-\d{2}\.md", archives[0].name)
+    assert archives[0].read_text(encoding="utf-8") == old  # it holds the SUPERSEDED (old) content

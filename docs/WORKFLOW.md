@@ -304,6 +304,20 @@ CLI: `worklog recent --days 14`, `worklog project rejog-ios --by week`, `worklog
 `worklog hours --by month`, `worklog harvest [--full] [--sources git,plane,github] [--machines ...]`.
 (Report generation is web-first per Dan; a `worklog report` subcommand is deliberately out of scope, trivial to add later on the same core.)
 
+### Deep-dive export is a dev-machine CLI action (Plan D)
+The hub holds only BARE MIRRORS and reaches the dev machines READ-ONLY over SSH - it has no working tree
+and NEVER writes to a dev machine's checked-out repo. Exporting a generated deep dive into the site repo is
+therefore a DEV-MACHINE action, run on the machine that has the site repo checked out, which is also where
+the diff is reviewed and the commit is made by a human:
+`worklog deep-dive <slug> --out <path-in-site-repo>` (e.g.
+`worklog deep-dive solarseed --out ../throughlinetech/src/content/pages/deep-dives/johnny-solarseed.mdx`).
+`--out` implies MDX and writes the rendered page to that path. When the target already exists it prints a
+unified diff to stdout and REFUSES to overwrite without `--force`. With `--force` it first archives the
+superseded (old) version to a dated `docs/deep-dive-YYYY-MM-DD.md` under the target's repo (the date format
+sorts the archive directory chronologically), so a regeneration never destroys the version it replaced - the
+old copy is recoverable from the repo as well as the database. This command never writes to a remote machine,
+never pushes a commit, and never triggers a site build or deploy - those remain human steps on the dev machine.
+
 Web endpoints mirror these: `GET /api/recent?days=`, `/api/project/{slug}?by=`, `/api/simultaneous?by=`,
 `/api/hours?by=`, `/api/timeline?since=&until=`, `/api/search?q=`, `POST /api/harvest`.
 Report endpoints (Phase 6): `POST /api/report?since=&until=&group=&projects=&family=&narrate=` starts a job
