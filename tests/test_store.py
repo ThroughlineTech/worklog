@@ -149,6 +149,12 @@ def test_two_dives_preserved_and_latest_is_newest(tmp_path):
     assert latest["parent_id"] == id1
     assert latest["narrated"] == 1
 
+    # kinds filter (ticket 72): the latest row OF A GIVEN KIND, ignoring newer rows of other kinds.
+    # id1 is a recon, id2 a revision, so the latest recon is id1 even though id2 is newer overall.
+    assert store.latest_dive(conn, "pA", kinds=("recon",))["id"] == id1
+    assert store.latest_dive(conn, "pA", kinds=("draft", "revision"))["id"] == id2
+    assert store.latest_dive(conn, "pA", kinds=("draft",)) is None  # no draft row was inserted
+
     # get_dive fetches an arbitrary row by id, and the first dive kept narrated=0.
     first = store.get_dive(conn, id1)
     assert first["kind"] == "recon"

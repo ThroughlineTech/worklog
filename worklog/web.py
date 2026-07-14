@@ -721,7 +721,12 @@ def _parse_json_field(dive, key, empty):
 
 def _dive_public(dive) -> dict:
     """A stored deep_dives row as a JSON-friendly dict for the SPA: the FULL row (markdown + mdx)
-    with params_json/lint_json parsed into objects and narrated coerced to a bool."""
+    with params_json/lint_json parsed into objects and narrated coerced to a bool.
+
+    For a recon row (kind="recon"), the markdown column is the recon result JSON, NOT prose - so a
+    `recon` key carries that parsed result (deep_dive.rebuild_recon) and is None for a draft/revision.
+    This lets the SPA render a recon selected from the version history as a recon CARD rather than
+    mis-rendering its JSON blob as markdown (ticket 72)."""
     return {
         "id": dive.get("id"),
         "project_slug": dive.get("project_slug"),
@@ -736,6 +741,7 @@ def _dive_public(dive) -> dict:
         "mdx": dive.get("mdx"),
         "lint": _parse_json_field(dive, "lint_json", []),
         "narrated": bool(dive.get("narrated")),
+        "recon": deep_dive.rebuild_recon(dive) if dive.get("kind") == "recon" else None,
     }
 
 
@@ -963,8 +969,10 @@ def api_deep_dive_staleness(slug: str, conn: sqlite3.Connection = Depends(get_co
     tickets the banner names. `published_dive` (meta) and `published_mdx` (raw text, for the diff)
     come from the site content map (deep_dive.load_site_content), or null when the project is not
     mapped / has no harvested published dive. `has_dive` is False when there is no DB dive at all -
-    the banner then has nothing to report. Four path segments; no collision with GET {slug}."""
-    latest = store.latest_dive(conn, slug)
+    the banner then has nothing to report. The latest DIVE means the newest draft/revision (a recon
+    row is not a dive page), so a recon written after a stale draft does not mask the draft's
+    staleness. Four path segments; no collision with GET {slug}."""
+    latest = store.latest_dive(conn, slug, kinds=("draft", "revision"))
     since = latest.get("created_utc") if latest else None
     site = deep_dive.load_site_content(conn, slug)  # never raises; None when unmapped
     published_dive = site.get("published_dive") if site else None
@@ -982,31 +990,47 @@ def api_deep_dive_staleness(slug: str, conn: sqlite3.Connection = Depends(get_co
 
 @app.get("/api/deep-dive/{slug}")
 def api_deep_dive_latest(slug: str, conn: sqlite3.Connection = Depends(get_conn)):
-    """The current deep-dive state for a project: the latest dive (full, with its parsed lint), its
-    staleness (whether the corpus has moved since it was written), and the version history (newest
-    first, metadata only - no bodies). `latest`/`stale` are null when the project has no dive yet.
-    A never-generated or unknown slug returns the empty shape rather than 404 - the SPA drives this
-    from /api/projects so the slug is always valid, and an empty state is exactly what a project
-    with no dive should render.
+    """The current deep-dive state for a project: the latest DIVE (full, with its parsed lint), the
+    latest stored RECON (reconstructed, with its own staleness), the latest dive's staleness, and the
+    version history (newest first, metadata only - no bodies). `latest`/`stale` are null when the
+    project has no draft/revision yet; `recon` is null when it has never been reconned. A
+    never-generated or unknown slug returns the empty shape rather than 404 - the SPA drives this from
+    /api/projects so the slug is always valid, and an empty state is exactly what a project with no
+    dive should render.
 
-    The project's CURRENT corpus fingerprint is computed ONCE and compared against each dive's
-    stored fingerprint (the same comparison store.dive_is_stale makes) so the per-version staleness
-    of a long history costs one fingerprint computation, not one per row."""
+    `latest` is the newest NON-recon row (a draft or revision) - the rendered dive page - NOT merely
+    the newest row, because a recon written after a draft must not become the thing the SPA renders as
+    prose. `recon` is the newest kind="recon" row rebuilt into a recon result (deep_dive.rebuild_recon)
+    plus a `stale` flag, so the SPA can pull a STORED recon on project select and offer to refresh it
+    when the corpus has moved (ticket 72).
+
+    The project's CURRENT corpus fingerprint is computed ONCE and compared against each dive's stored
+    fingerprint (the same comparison store.dive_is_stale makes) so the per-version staleness of a long
+    history - and the recon's staleness - costs one fingerprint computation, not one per row."""
     dives = store.list_dives(conn, slug)  # newest first
     if not dives:
-        return {"slug": slug, "latest": None, "lint": [], "stale": None, "history": []}
+        return {"slug": slug, "latest": None, "recon": None, "lint": [], "stale": None,
+                "history": []}
     current_fp = profile.compute_fingerprint(conn, slug)
 
     def _stale(d):  # mirrors store.dive_is_stale: a null/blank stored fingerprint is reported stale
         stored = d.get("corpus_fingerprint")
         return True if not stored else stored != current_fp
 
-    latest = dives[0]
+    latest = next((d for d in dives if d.get("kind") != "recon"), None)
+    recon_row = next((d for d in dives if d.get("kind") == "recon"), None)
+    recon = None
+    if recon_row is not None:
+        recon = deep_dive.rebuild_recon(recon_row)
+        if recon is not None:
+            recon["stored"] = True
+            recon["stale"] = _stale(recon_row)
     return {
         "slug": slug,
-        "latest": _dive_public(latest),
-        "lint": _parse_json_field(latest, "lint_json", []),
-        "stale": _stale(latest),
+        "latest": _dive_public(latest) if latest is not None else None,
+        "recon": recon,
+        "lint": _parse_json_field(latest, "lint_json", []) if latest is not None else [],
+        "stale": _stale(latest) if latest is not None else None,
         "history": [_dive_summary(d, _stale(d)) for d in dives],
     }
 

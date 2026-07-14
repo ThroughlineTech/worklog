@@ -699,6 +699,35 @@ def test_deep_dive_recon_prints_and_stores_recon_row(tmp_path, capsys, monkeypat
     assert _dd_count(db_path, "recon") == 1
 
 
+# --------------------------- AC (ticket 72): --recon --reuse pulls the STORED recon, no dispatch
+
+
+def test_deep_dive_recon_reuse_pulls_stored_recon_without_a_new_row(tmp_path, capsys, monkeypatch):
+    db_path = _seed_dive_db(tmp_path)
+    _patch_no_router(monkeypatch)
+    cli.main(["--db", str(db_path), "deep-dive", "pA", "--recon"])  # stores one recon row
+    capsys.readouterr()
+    assert _dd_count(db_path, "recon") == 1
+
+    rc = cli.main(["--db", str(db_path), "deep-dive", "pA", "--recon", "--reuse"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "recon:" in out
+    assert "stored" in out                      # the header flags it as a reused (stored) recon
+    assert _dd_count(db_path, "recon") == 1     # reuse did NOT run a fresh recon / write a row
+
+
+def test_deep_dive_recon_reuse_falls_back_to_fresh_when_none_stored(tmp_path, capsys, monkeypatch):
+    db_path = _seed_dive_db(tmp_path)
+    _patch_no_router(monkeypatch)
+    rc = cli.main(["--db", str(db_path), "deep-dive", "pA", "--recon", "--reuse"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "no stored recon" in captured.err    # the fallback note goes to stderr
+    assert "recon:" in captured.out             # a fresh recon was produced anyway
+    assert _dd_count(db_path, "recon") == 1      # and stored
+
+
 # --------------------------- AC: a draft prints the markdown ALONE and stores a kind="draft" row
 
 

@@ -1455,7 +1455,89 @@ def test_api_deep_dive_latest_empty_for_no_dives(tmp_path, monkeypatch):
     client = _authed_client(db_path, monkeypatch)
 
     body = client.get("/api/deep-dive/pA").json()
-    assert body == {"slug": "pA", "latest": None, "lint": [], "stale": None, "history": []}
+    assert body == {"slug": "pA", "latest": None, "recon": None, "lint": [], "stale": None,
+                    "history": []}
+
+
+# ------------------------------------------------------------------------------------ ticket 72
+# Reuse a STORED recon. GET /api/deep-dive/{slug} pulls the latest recon back (reconstructed +
+# staleness) and keeps `latest` pointing at the newest DIVE (draft/revision), never a recon row, so
+# the SPA can show a stored recon on project select and still render the real dive as prose. A recon
+# row fetched by id carries its parsed `recon` result too, so the version history renders it as a
+# card, not as its JSON blob mis-read as markdown.
+
+
+def _insert_recon_row(db_path, slug, created_utc, result, *, fp="fp-1"):
+    conn = dbmod.connect(db_path)
+    dive_id = _store.insert_dive(conn, slug, created_utc=created_utc, kind="recon",
+                                 prompt_version="dd-1", corpus_fingerprint=fp,
+                                 markdown=json.dumps(result, sort_keys=True))
+    conn.commit()
+    conn.close()
+    return dive_id
+
+
+def test_api_deep_dive_latest_separates_recon_from_dive(tmp_path, monkeypatch):
+    db_path = _dd_seed_projects(_fixture_db(tmp_path))
+    conn = dbmod.connect(db_path)
+    draft_id = _store.insert_dive(conn, "pA", created_utc="2026-03-01T00:00:00+00:00", kind="draft",
+                                  prompt_version="dd-1", corpus_fingerprint="fp-1",
+                                  markdown="# pA\n\nbody", lint_json=json.dumps([]))
+    conn.commit()
+    conn.close()
+    # A recon written AFTER the draft must not become `latest` (it is not the rendered page).
+    result = {"slug": "pA", "display_name": "Project A", "prompt_version": "dd-1",
+              "counts": {"commits": 3}, "positioning": "A tooling CLI.",
+              "outline": [{"title": "Opening", "note": "hook"}], "gaps": [], "stack": ["Python"],
+              "origin_candidates": []}
+    recon_id = _insert_recon_row(db_path, "pA", "2026-03-02T00:00:00+00:00", result)
+
+    client = _authed_client(db_path, monkeypatch)
+    body = client.get("/api/deep-dive/pA").json()
+    assert body["latest"]["id"] == draft_id and body["latest"]["kind"] == "draft"
+    # `recon` is the reconstructed result, stamped stored + stale + its own id/created_utc.
+    assert body["recon"]["dive_id"] == recon_id
+    assert body["recon"]["stored"] is True
+    assert body["recon"]["stale"] in (True, False)
+    assert body["recon"]["positioning"] == "A tooling CLI."
+    assert body["recon"]["outline"][0]["title"] == "Opening"
+    assert body["recon"]["created_utc"] == "2026-03-02T00:00:00+00:00"
+    assert {h["kind"] for h in body["history"]} == {"draft", "recon"}
+
+
+def test_api_deep_dive_latest_recon_only_has_no_dive(tmp_path, monkeypatch):
+    db_path = _dd_seed_projects(_fixture_db(tmp_path))
+    _insert_recon_row(db_path, "pA", "2026-03-02T00:00:00+00:00",
+                      {"slug": "pA", "counts": {}, "outline": [], "gaps": [], "origin_candidates": []})
+
+    client = _authed_client(db_path, monkeypatch)
+    body = client.get("/api/deep-dive/pA").json()
+    assert body["latest"] is None   # no draft/revision yet
+    assert body["stale"] is None    # nothing to be stale
+    assert body["lint"] == []
+    assert body["recon"] is not None and body["recon"]["stored"] is True  # but the recon is reusable
+    assert len(body["history"]) == 1
+
+
+def test_api_deep_dive_by_id_recon_row_carries_parsed_recon(tmp_path, monkeypatch):
+    db_path = _dd_seed_projects(_fixture_db(tmp_path))
+    recon_id = _insert_recon_row(db_path, "pA", "2026-03-02T00:00:00+00:00",
+                                 {"slug": "pA", "positioning": "A tooling CLI.", "outline": [],
+                                  "gaps": [], "origin_candidates": []})
+    conn = dbmod.connect(db_path)
+    draft_id = _store.insert_dive(conn, "pA", created_utc="2026-03-03T00:00:00+00:00", kind="draft",
+                                  markdown="# pA", corpus_fingerprint="fp-1")
+    conn.commit()
+    conn.close()
+
+    client = _authed_client(db_path, monkeypatch)
+    recon_body = client.get(f"/api/deep-dive/dive/{recon_id}").json()
+    assert recon_body["kind"] == "recon"
+    assert recon_body["recon"]["positioning"] == "A tooling CLI."
+    assert recon_body["recon"]["dive_id"] == recon_id
+    # a draft row carries recon=None (its markdown IS prose)
+    draft_body = client.get(f"/api/deep-dive/dive/{draft_id}").json()
+    assert draft_body["recon"] is None
 
 
 def test_api_deep_dive_routes_require_auth(tmp_path, monkeypatch):

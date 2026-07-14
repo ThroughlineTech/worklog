@@ -502,10 +502,17 @@ def _seed_card(seed: dict) -> str:
 
 
 def _recon_card(result: dict) -> str:
-    """A recon result as a plain ASCII card for stdout (non-json). No box-drawing characters."""
+    """A recon result as a plain ASCII card for stdout (non-json). No box-drawing characters.
+
+    A REUSED (stored) recon carries `stored`/`created_utc`/`stale` (deep_dive.load_recon); the header
+    then says so and flags staleness, so a re-used recon is never mistaken for a freshly-run one."""
+    tag = ""
+    if result.get("stored"):
+        created = result.get("created_utc") or "?"
+        tag = f", stored {created}" + (", STALE - consider a refresh" if result.get("stale") else "")
     lines = [
         f"recon: {result.get('display_name')} ({result.get('slug')})  "
-        f"[dive #{result.get('dive_id')}, prompt {result.get('prompt_version')}]",
+        f"[dive #{result.get('dive_id')}, prompt {result.get('prompt_version')}{tag}]",
         "",
         "positioning:",
         f"  {result.get('positioning', '')}",
@@ -730,6 +737,16 @@ def cmd_deep_dive(args: argparse.Namespace) -> int:
 
         # ------------------------------------------------------- recon (deterministic; no router)
         if args.recon:
+            # --reuse PULLS the latest stored recon instead of running a fresh one (no dispatch, no
+            # new row): a stored recon is cheap to reload and dear to regenerate. When none is on
+            # file it degrades to a fresh recon with a stderr note, so `--recon --reuse` always yields
+            # a recon. A plain `--recon` is the refresh (a fresh dispatch, a new row).
+            if args.reuse:
+                stored = deep_dive.load_recon(conn, slug)
+                if stored is not None:
+                    print(json.dumps(stored, indent=2) if args.json else _recon_card(stored))
+                    return 0
+                print(f"(no stored recon for {slug}; running a fresh recon)", file=sys.stderr)
             result = deep_dive.recon(
                 conn, slug, params=params, no_cache=args.no_cache, progress=progress,
             )
@@ -830,6 +847,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_dive.add_argument("target", help="a project slug, OR the literal 'seed'")
     p_dive.add_argument("slug", nargs="?", help="the project slug when target is 'seed'")
     p_dive.add_argument("--recon", action="store_true", help="a fast structured recon read, no draft")
+    p_dive.add_argument("--reuse", action="store_true",
+                        help="with --recon: pull the latest STORED recon instead of running a fresh "
+                             "one (falls back to a fresh recon when none is stored)")
     p_dive.add_argument("--revise", type=int, default=None, metavar="ID",
                         help="revise an existing dive by id with a new --steer")
     p_dive.add_argument("--length", choices=["short", "medium", "long"], default="medium")

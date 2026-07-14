@@ -1243,6 +1243,62 @@ def recon(
     return result
 
 
+# ------------------------------------------------------- reuse a stored recon (brief, ticket 72)
+# A recon is EXPENSIVE to re-run (a router dispatch) but CHEAP to reload: every recon() already
+# writes its full JSON result into the deep_dives.markdown column (kind="recon"). rebuild_recon
+# reconstructs that result dict from a stored row WITHOUT any dispatch, and load_recon pulls the
+# LATEST stored recon for a project and stamps it with whether the corpus has MOVED since (so the
+# operator can decide to re-use it as-is or refresh it). This is the "pull a stored recon and re-use
+# it, or refresh if stale" path: reload is a plain read; refresh is just calling recon() again.
+
+
+def rebuild_recon(row) -> dict | None:
+    """Reconstruct a recon RESULT dict from a stored deep_dives row (kind="recon"), or None when the
+    row carries no rebuildable recon.
+
+    recon() writes json.dumps(result) into the markdown column BEFORE the row's id is known, so the
+    stored JSON has every recon field EXCEPT dive_id/created_utc; those are read off the row here and
+    stamped back on. Returns None for a missing row, a blank/malformed markdown, or a non-dict
+    payload (a row that is not a recon result). PURE and NEVER raises - a bad row degrades to None,
+    it is never fabricated."""
+    if not row or not row.get("markdown"):
+        return None
+    try:
+        result = json.loads(row["markdown"])
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(result, dict):
+        return None
+    result["dive_id"] = row.get("id")
+    result["created_utc"] = row.get("created_utc")
+    return result
+
+
+def load_recon(conn, slug, *, current_fp=None) -> dict | None:
+    """The LATEST stored recon for `slug`, reconstructed and stamped with staleness, or None when no
+    recon has ever been stored (the operator has not reconned this project yet).
+
+    Reads the newest kind="recon" row (store.latest_dive with a kinds filter), rebuilds its result
+    (rebuild_recon), and adds two keys the fresh recon() result does not carry: `stored` (always
+    True here - this came off disk, not a live dispatch) and `stale` (True when the corpus has MOVED
+    since the recon was written, i.e. the row's stored corpus_fingerprint differs from the project's
+    CURRENT one). `current_fp`, when supplied, is the project's already-computed current fingerprint
+    (so a caller comparing many rows does not recompute it per call); otherwise store.dive_is_stale
+    computes it. NEVER raises - a malformed stored row degrades to None."""
+    row = store.latest_dive(conn, slug, kinds=("recon",))
+    result = rebuild_recon(row)
+    if result is None:
+        return None
+    stored_fp = row.get("corpus_fingerprint")
+    if current_fp is not None:
+        stale = True if not stored_fp else stored_fp != current_fp
+    else:
+        stale = store.dive_is_stale(conn, row)
+    result["stored"] = True
+    result["stale"] = stale
+    return result
+
+
 # ============================================================ draft + revise (brief 04, Plan A)
 # draft() turns ONE project's FULL corpus (report.build_slice, single-project) plus its recon,
 # seed, params, and steer into a deep dive. revise() turns an existing dive + a NEW steer into the

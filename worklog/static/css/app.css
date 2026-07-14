@@ -708,6 +708,21 @@ table.data-table tbody tr:hover { background: var(--hover-wash); }
 
 .deepdive-notable { margin-top: 10px; }
 
+/* a pulled (stored) recon banner: neutral when merely reused, warning-tinted when stale (72) */
+.deepdive-recon-stored {
+  margin: 8px 0;
+  padding: 6px 10px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.deepdive-recon-stored.stale {
+  color: var(--status-warning);
+  border-color: var(--status-warning);
+}
+
 .deepdive-section { margin: 12px 0 0; }
 
 .deepdive-list {

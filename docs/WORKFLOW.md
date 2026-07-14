@@ -319,6 +319,18 @@ so a regeneration never destroys the version it replaced - the old copy is recov
 as the database. This command never writes to a remote machine,
 never pushes a commit, and never triggers a site build or deploy - those remain human steps on the dev machine.
 
+### Recons are stored and reusable (ticket 72)
+Every recon already writes an append-only `deep_dives` row (`kind="recon"`, its JSON result in the `markdown`
+column), so a recon is a RETRIEVED artifact, not a one-shot: `deep_dive.load_recon(conn, slug)` rebuilds the
+LATEST stored recon (no api-router dispatch) and stamps it `stale` when the corpus fingerprint has moved since.
+The Deep Dive SPA page pulls that recon back on project select - landing on a project shows its last recon
+without re-running one - and offers a one-click Refresh (a fresh recon) when it is stale; recon rows chosen from
+the version history render as a recon card, never as their JSON blob. `GET /api/deep-dive/{slug}` carries this as
+a `recon` field (reconstructed result + `stale`) and keeps `latest` pointing at the newest DIVE (draft/revision),
+never a recon row, so a recon written after a draft cannot become the rendered page. CLI parity:
+`worklog deep-dive <slug> --recon --reuse` prints the stored recon (falling back to a fresh one when none exists);
+plain `--recon` is the refresh.
+
 Web endpoints mirror these: `GET /api/recent?days=`, `/api/project/{slug}?by=`, `/api/simultaneous?by=`,
 `/api/hours?by=`, `/api/timeline?since=&until=`, `/api/search?q=`, `POST /api/harvest`.
 Report endpoints (Phase 6): `POST /api/report?since=&until=&group=&projects=&family=&narrate=` starts a job

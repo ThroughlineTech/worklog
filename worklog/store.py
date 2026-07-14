@@ -160,13 +160,23 @@ def get_dive(conn, dive_id) -> dict | None:
     return dict(row) if row is not None else None
 
 
-def latest_dive(conn, slug) -> dict | None:
-    """The newest dive for a project (created_utc DESC, id DESC) as a plain dict, or None."""
-    row = conn.execute(
-        "SELECT * FROM deep_dives WHERE project_slug = ? "
-        "ORDER BY created_utc DESC, id DESC LIMIT 1",
-        (slug,),
-    ).fetchone()
+def latest_dive(conn, slug, *, kinds=None) -> dict | None:
+    """The newest dive for a project (created_utc DESC, id DESC) as a plain dict, or None.
+
+    `kinds`, when given, is an iterable of kinds (e.g. ("draft", "revision")) to restrict the
+    search to - the newest row of one of those kinds. This is how a caller asks for the latest
+    actual DIVE (draft/revision) as opposed to the latest RECON row, since both share this table
+    (kind recon|draft|revision). kinds=None (the default) means any kind, preserving the original
+    "newest row for this project" behavior.
+    """
+    sql = "SELECT * FROM deep_dives WHERE project_slug = ?"
+    args: list = [slug]
+    kinds = list(kinds) if kinds else None
+    if kinds:
+        sql += " AND kind IN (" + ",".join("?" for _ in kinds) + ")"
+        args.extend(kinds)
+    sql += " ORDER BY created_utc DESC, id DESC LIMIT 1"
+    row = conn.execute(sql, tuple(args)).fetchone()
     return dict(row) if row is not None else None
 
 

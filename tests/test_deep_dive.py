@@ -487,6 +487,71 @@ def test_recon_unknown_slug_raises_valueerror(tmp_path):
     conn.close()
 
 
+# --------------------------- ticket 72: reuse a STORED recon (rebuild_recon / load_recon)
+
+
+def test_rebuild_recon_reconstructs_result_and_stamps_id(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    fresh = recon(conn, "pA", env_path=str(tmp_path / "none.env"))
+    row = store.get_dive(conn, fresh["dive_id"])
+    rebuilt = deep_dive.rebuild_recon(row)
+    assert rebuilt is not None
+    # every field of the fresh result comes back, and dive_id/created_utc are stamped from the row.
+    assert rebuilt["slug"] == "pA"
+    assert rebuilt["stack"] == fresh["stack"]
+    assert rebuilt["outline"] == fresh["outline"]
+    assert rebuilt["dive_id"] == fresh["dive_id"]
+    assert rebuilt["created_utc"] == row["created_utc"]
+    conn.close()
+
+
+def test_rebuild_recon_degrades_to_none_on_bad_input(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    assert deep_dive.rebuild_recon(None) is None                       # no row
+    assert deep_dive.rebuild_recon({"id": 1, "markdown": None}) is None  # no body
+    assert deep_dive.rebuild_recon({"id": 1, "markdown": "not json"}) is None  # malformed
+    assert deep_dive.rebuild_recon({"id": 1, "markdown": "[1,2]"}) is None      # not a dict
+    conn.close()
+
+
+def test_load_recon_returns_latest_recon_with_staleness(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    # none stored yet
+    assert deep_dive.load_recon(conn, "pA") is None
+    # run one recon -> load_recon pulls it back, stored=True, and (fresh) NOT stale: the recon
+    # stamped the project's current fingerprint, which has not moved.
+    fresh = recon(conn, "pA", env_path=str(tmp_path / "none.env"))
+    loaded = deep_dive.load_recon(conn, "pA")
+    assert loaded is not None
+    assert loaded["dive_id"] == fresh["dive_id"]
+    assert loaded["stored"] is True
+    assert loaded["stale"] is False
+    conn.close()
+
+
+def test_load_recon_returns_the_newest_recon(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    recon(conn, "pA", env_path=str(tmp_path / "none.env"))
+    second = recon(conn, "pA", env_path=str(tmp_path / "none.env"))
+    loaded = deep_dive.load_recon(conn, "pA")
+    assert loaded["dive_id"] == second["dive_id"]  # the LATEST recon, not the first
+    conn.close()
+
+
+def test_load_recon_marks_stale_when_fingerprint_supplied_differs(tmp_path):
+    conn = _db(tmp_path)
+    _seed(conn)
+    recon(conn, "pA", env_path=str(tmp_path / "none.env"))
+    # A caller-supplied current fingerprint that differs from the stored one -> stale, no recompute.
+    loaded = deep_dive.load_recon(conn, "pA", current_fp="a-different-fingerprint")
+    assert loaded["stale"] is True
+    conn.close()
+
+
 def test_recon_visibility_guess_annotates_outline(tmp_path):
     conn = _db(tmp_path)
     _seed(conn, seed_visibility="private-active")

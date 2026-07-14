@@ -186,6 +186,9 @@ export function renderDeepDive(params, query, root) {
         onProjectChange();
       },
     });
+    // Auto-load the first project's STORED state on mount (the picker's onChange only fires on a
+    // user switch), so opening the page already shows the current project's last recon and dive.
+    loadProjectState(selSlug);
   }
 
   function projectLabel(p) {
@@ -209,6 +212,45 @@ export function renderDeepDive(params, query, root) {
     bannerSlot.textContent = "";
     historySlot.textContent = "";
     showError("");
+    // Pull whatever is already STORED for this project - the latest recon and the latest dive - so
+    // landing on a project shows its last recon without re-running one (ticket 72). No dispatch.
+    loadProjectState(selSlug);
+  }
+
+  // Load the project's STORED state (latest recon + latest dive + history) with no dispatch, and
+  // render it: a stored recon comes back as a reusable card (with a Refresh control), the latest
+  // dive renders as prose, and the history lists every version. A fresh project (no rows) or a read
+  // failure just leaves the cleared page. This is the "pull a stored recon and re-use it" path.
+  async function loadProjectState(slug) {
+    if (!slug) return;
+    const jobSlug = slug;
+    let data;
+    try {
+      data = await api.diveLatest(slug);
+    } catch (_) {
+      return; // nothing stored yet, or a transient read failure; the page stays in its empty state
+    }
+    if (cancelled || jobSlug !== selSlug) return;
+    historyRows = (data && data.history) || [];
+    if (data && data.recon) {
+      renderReconCard(data.recon, { stored: true });
+      let seed = null;
+      try {
+        seed = await api.getSeed(slug);
+      } catch (_) {
+        /* the seed editor still renders empty if this read fails */
+      }
+      if (cancelled || jobSlug !== selSlug) return;
+      renderSeedEditor(seed);
+    }
+    if (data && data.latest) {
+      await loadStaleness(slug); // sets publishedMdx before renderDive builds the diff control
+      if (cancelled || jobSlug !== selSlug) return;
+      renderDive(data.latest);
+      renderHistory(historyRows, data.latest.id);
+    } else {
+      renderHistory(historyRows, null);
+    }
   }
 
   // ------------------------------------------------------------------ jobs + polling
@@ -319,7 +361,7 @@ export function renderDeepDive(params, query, root) {
     await loadHistory(jobSlug);
   }
 
-  function renderReconCard(result) {
+  function renderReconCard(result, opts = {}) {
     reconSlot.textContent = "";
     const card = document.createElement("div");
     card.className = "stat-card deepdive-recon";
@@ -334,6 +376,29 @@ export function renderDeepDive(params, query, root) {
     const countStr = Object.entries(counts).map(([k, v]) => `${k}=${v}`).join(", ") || "no counts";
     meta.textContent = `prompt ${result.prompt_version || "?"} | ${countStr} | visibility: ${result.visibility_guess || "unset"}`;
     card.appendChild(meta);
+
+    // A STORED (pulled, not freshly run) recon: say when it was written, flag staleness, and offer a
+    // one-click Refresh (a fresh recon). This is what makes a stored recon reusable AND refreshable.
+    if (opts.stored) {
+      const banner = document.createElement("div");
+      banner.className = result.stale ? "deepdive-recon-stored stale" : "deepdive-recon-stored";
+      const when = result.created_utc
+        ? String(result.created_utc).slice(0, 16).replace("T", " ")
+        : "an earlier run";
+      const txt = document.createElement("span");
+      txt.textContent = result.stale
+        ? `Stored recon from ${when}. The corpus has moved since - `
+        : `Stored recon from ${when}, reused without re-running. `;
+      banner.appendChild(txt);
+      const refresh = document.createElement("button");
+      refresh.type = "button";
+      refresh.className = "linklike";
+      refresh.textContent = result.stale ? "refresh it" : "Refresh recon";
+      refresh.addEventListener("click", onRecon);
+      banner.appendChild(refresh);
+      if (result.stale) banner.appendChild(document.createTextNode(" to pick up what landed."));
+      card.appendChild(banner);
+    }
 
     if (result.positioning) {
       const pos = document.createElement("p");
@@ -657,6 +722,14 @@ export function renderDeepDive(params, query, root) {
       return;
     }
     if (cancelled || jobSlug !== selSlug) return;
+    // A recon row's body is a JSON result, not prose: render it as a recon CARD (reusing the stored
+    // path), never as markdown. A draft/revision renders as the prose dive.
+    if (dive.kind === "recon" && dive.recon) {
+      renderReconCard(dive.recon, { stored: true });
+      renderHistory(historyRows, dive.id); // re-highlight the selected version
+      reconSlot.scrollIntoView({ behavior: "smooth", block: "start" });
+      return;
+    }
     renderDive(dive); // sets currentDiveId = dive.id
     renderHistory(historyRows, dive.id); // re-highlight the selected version
     diveSlot.scrollIntoView({ behavior: "smooth", block: "start" });
