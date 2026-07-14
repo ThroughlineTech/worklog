@@ -313,9 +313,10 @@ the diff is reviewed and the commit is made by a human:
 `worklog deep-dive solarseed --out ../throughlinetech/src/content/pages/deep-dives/johnny-solarseed.mdx`).
 `--out` implies MDX and writes the rendered page to that path. When the target already exists it prints a
 unified diff to stdout and REFUSES to overwrite without `--force`. With `--force` it first archives the
-superseded (old) version to a dated `docs/deep-dive-YYYY-MM-DD.md` under the target's repo (the date format
-sorts the archive directory chronologically), so a regeneration never destroys the version it replaced - the
-old copy is recoverable from the repo as well as the database. This command never writes to a remote machine,
+superseded (old) version to a timestamped `docs/deep-dive-YYYY-MM-DD-HHMMSS.md` under the target's repo (the
+timestamp sorts the archive directory chronologically and keeps every same-day regeneration as its own file),
+so a regeneration never destroys the version it replaced - the old copy is recoverable from the repo as well
+as the database. This command never writes to a remote machine,
 never pushes a commit, and never triggers a site build or deploy - those remain human steps on the dev machine.
 
 Web endpoints mirror these: `GET /api/recent?days=`, `/api/project/{slug}?by=`, `/api/simultaneous?by=`,

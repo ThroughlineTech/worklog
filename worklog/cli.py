@@ -640,11 +640,19 @@ def _export_dive(conn, args: argparse.Namespace, result: dict) -> int:
             return 1
         # --force: archive the SUPERSEDED (old) content BEFORE overwriting so a regeneration never
         # destroys the version it replaced. The archive lives under the target repo's docs/ (nearest
-        # ancestor with a .git), else the target's own dir; the YYYY-MM-DD name sorts chronologically.
+        # ancestor with a .git), else the target's own dir. The name is timestamped to the SECOND
+        # (YYYY-MM-DD-HHMMSS) so it still sorts chronologically AND two regenerations on the same
+        # calendar day do not collapse to one file; a same-second collision falls back to a -N suffix,
+        # so no superseded version is ever overwritten in the repo.
         repo_root = _find_repo_root(out_path)
         archive_dir = (repo_root / "docs") if repo_root else out_path.parent
         archive_dir.mkdir(parents=True, exist_ok=True)
-        archive_path = archive_dir / f"deep-dive-{datetime.now().strftime('%Y-%m-%d')}.md"
+        stamp = datetime.now().strftime("%Y-%m-%d-%H%M%S")
+        archive_path = archive_dir / f"deep-dive-{stamp}.md"
+        collision = 2
+        while archive_path.exists():
+            archive_path = archive_dir / f"deep-dive-{stamp}-{collision}.md"
+            collision += 1
         archive_path.write_text(old_content, encoding="utf-8")
         print(f"archived superseded version to {archive_path}", file=sys.stderr)
         out_path.write_text(new_content, encoding="utf-8")
@@ -834,14 +842,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_dive.add_argument("--format", choices=["md", "mdx"], default="md")
     # Export (Plan D, brief 71): --out renders the dive's MDX to a file in the site repo's working
     # tree (implies --format mdx). When the target exists it prints a unified diff to stdout and
-    # refuses to overwrite without --force; --force archives the superseded version to a dated
-    # docs/deep-dive-YYYY-MM-DD.md first. A dev-machine action - the hub never writes a dev tree.
+    # refuses to overwrite without --force; --force archives the superseded version to a timestamped
+    # docs/deep-dive-YYYY-MM-DD-HHMMSS.md first. A dev-machine action - the hub never writes a dev tree.
     p_dive.add_argument("--out", default=None, metavar="PATH",
                         help="export the rendered MDX to PATH (implies --format mdx); prints a diff "
                              "and refuses to overwrite an existing target without --force")
     p_dive.add_argument("--force", action="store_true",
                         help="with --out, overwrite an existing target (archiving the superseded "
-                             "version to a dated docs/deep-dive-YYYY-MM-DD.md first)")
+                             "version to a timestamped docs/deep-dive-YYYY-MM-DD-HHMMSS.md first)")
     p_dive.add_argument("--since", default=None)
     p_dive.add_argument("--until", default=None)
     p_dive.add_argument("--no-cache", action="store_true", help="skip the response-cache READ")

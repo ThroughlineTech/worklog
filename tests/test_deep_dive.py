@@ -1435,20 +1435,39 @@ _BODY_SOLAR = (
     "Live at solarseed.example, and running every day.\n"
 )
 
-# rejog-modeled private-active framing.
+# rejog-modeled private-active framing. Deliberately opens with a NON-origin H2 (a hook / problem
+# statement) BEFORE the origin, so the backfill must target the origin BY HEADING, not lift the first
+# H2 ("## The Problem") - see test_backfill_origin_targets_origin_heading_not_first_h2.
 _BODY_PRIVATE = (
     "## The Problem\n\n"
     "I needed a context engine I could actually trust with my own daily notes.\n\n"
+    "## The Origin\n\n"
+    "Rejog began as a weekend hack to index the notes on my own laptop.\n\n"
     "## Current Status\n\n"
     "Private, active, and something I use every day.\n"
 )
 
 # the-image-depot-modeled backlog framing (note 'actively designed' must NOT read as private-active).
+# Also origin-second, and uses a bare "## Origin" heading (no leading article) to exercise the other
+# heading form.
 _BODY_BACKLOG = (
     "## The Problem\n\n"
     "Scanning a large image library for the shots worth keeping is tedious.\n\n"
+    "## Origin\n\n"
+    "The image depot grew out of a script I wrote to cull my own photos after a trip.\n\n"
     "## Current Status\n\n"
     "In the backlog, but actively designed.\n"
+)
+
+# A dive with a single non-"origin"-worded H2 and no explicit origin heading. By SITE CONVENTION the
+# first H2 IS the origin (titled variously - "The Premise", "The Problem"), so with no origin-titled
+# section to override it the backfill falls back to this first H2 - see
+# test_backfill_no_origin_heading_falls_back_to_first_h2.
+_BODY_PROBLEM_ONLY = (
+    "## The Premise\n\n"
+    "There was no easy way to do the thing, so this project exists to fix it.\n\n"
+    "## Current Status\n\n"
+    "Active.\n"
 )
 
 # codenoscopy-modeled AMBIGUOUS framing: a bare 'Active.' with no public/private signal -> UNSET.
@@ -1499,8 +1518,10 @@ def _add_dive(conn, slug, body, *, date_updated="2026-03-05",
 
 
 def _setup_backfill(tmp_path):
-    """Five mapped projects: solarseed (cabin origin), a private, a backlog, an ambiguous, and a
-    no-H2 (no-origin) dive. Returns (conn, injected cfg)."""
+    """Six mapped projects: solarseed (cabin origin, origin-first), a private and a backlog dive that
+    open with a NON-origin H2 before the origin (the by-heading regression), an ambiguous-visibility
+    dive, a no-H2 (no-origin) dive, and a premise-titled dive with no origin heading (first-H2 fallback).
+    Returns (conn, injected cfg)."""
     conn = _backfill_db(tmp_path)
     mapping = [
         ("solarseed", _BODY_SOLAR),
@@ -1508,6 +1529,7 @@ def _setup_backfill(tmp_path):
         ("theimagedepot", _BODY_BACKLOG),
         ("codenoscopy", _BODY_AMBIGUOUS),
         ("nohead", _BODY_NO_ORIGIN),
+        ("problemfirst", _BODY_PROBLEM_ONLY),
     ]
     projects = []
     for slug, body in mapping:
@@ -1553,6 +1575,38 @@ def test_backfill_no_h2_dive_is_reported_not_seeded(tmp_path):
     summary = deep_dive.backfill_seeds_from_dives(conn, cfg=cfg)
     assert "nohead" in summary["no_origin"]                 # reported...
     assert store.get_seed(conn, "nohead") is None           # ... and NO seed written (not guessed)
+    conn.close()
+
+
+# --------- REGRESSION: the origin is targeted BY HEADING, not lifted from the first H2 (a hook/problem)
+
+
+def test_backfill_origin_targets_origin_heading_not_first_h2(tmp_path):
+    # rejog-core's dive opens with "## The Problem" and puts "## The Origin" SECOND. The backfill must
+    # lift the ORIGIN section, never the first H2 - lifting the problem statement would make it the
+    # "only admissible origin" fed to every future draft.
+    conn, cfg = _setup_backfill(tmp_path)
+    deep_dive.backfill_seeds_from_dives(conn, cfg=cfg)
+    origin = store.get_seed(conn, "rejog-core")["origin_note"]
+    assert "weekend hack" in origin                          # the ORIGIN section's prose ...
+    assert "context engine" not in origin                   # ... NOT the leading "## The Problem" hook
+    assert "The Problem" not in origin and "The Origin" not in origin  # no heading line leaked in
+    conn.close()
+
+
+# --------- HYBRID: with no origin-titled heading, the backfill falls back to the first H2 (site rule)
+
+
+def test_backfill_no_origin_heading_falls_back_to_first_h2(tmp_path):
+    # "problemfirst" has "## The Premise" + "## Current Status" and NO origin-titled section. By site
+    # convention the first H2 IS the origin, so the backfill FALLS BACK to it and seeds the project
+    # (the origin-titled match only OVERRIDES this fallback; it does not replace it).
+    conn, cfg = _setup_backfill(tmp_path)
+    summary = deep_dive.backfill_seeds_from_dives(conn, cfg=cfg)
+    assert "problemfirst" in summary["seeded"]              # seeded via the first-H2 fallback
+    origin = store.get_seed(conn, "problemfirst")["origin_note"]
+    assert "no easy way to do the thing" in origin          # the first H2's prose, verbatim
+    assert "The Premise" not in origin                      # heading line not part of the prose
     conn.close()
 
 

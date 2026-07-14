@@ -879,6 +879,67 @@ def test_deep_dive_out_force_writes_dated_archive(tmp_path, capsys, monkeypatch)
     capsys.readouterr()
     archives = list((site / "docs").glob("deep-dive-*.md"))  # the archive lands under the repo docs/
     assert len(archives) == 1
-    # The name is deep-dive-YYYY-MM-DD.md, so the archive directory sorts itself chronologically.
-    assert re.fullmatch(r"deep-dive-\d{4}-\d{2}-\d{2}\.md", archives[0].name)
+    # The name is deep-dive-YYYY-MM-DD-HHMMSS.md, so the archive directory sorts itself chronologically.
+    assert re.fullmatch(r"deep-dive-\d{4}-\d{2}-\d{2}-\d{6}\.md", archives[0].name)
     assert archives[0].read_text(encoding="utf-8") == old  # it holds the SUPERSEDED (old) content
+
+
+# --------------------------- AC (brief 71): same-day regenerations do NOT collapse to one archive
+
+
+def test_deep_dive_out_force_twice_keeps_both_archives(tmp_path, capsys, monkeypatch):
+    # Two --force exports (which, run by a human seconds apart, may share the same calendar day AND
+    # second) must each preserve the version they replaced - the archive name must not collide.
+    db_path = _seed_dive_db(tmp_path)
+    _patch_transport(monkeypatch, _DD_CLEAN_DIVE)
+    site = tmp_path / "site"
+    (site / ".git").mkdir(parents=True)
+    target = site / "deep-dives" / "alpha.mdx"
+    target.parent.mkdir(parents=True)
+    target.write_text("FIRST superseded body\n", encoding="utf-8")
+    assert cli.main(["--db", str(db_path), "deep-dive", "pA", "--out", str(target), "--force"]) == 0
+    # The target now holds the generated MDX; overwrite it AGAIN with a second forced export.
+    second_old = target.read_text(encoding="utf-8")
+    assert cli.main(["--db", str(db_path), "deep-dive", "pA", "--out", str(target), "--force"]) == 0
+    capsys.readouterr()
+    archives = sorted((site / "docs").glob("deep-dive-*.md"))
+    assert len(archives) == 2                                # BOTH superseded versions survive
+    bodies = [a.read_text(encoding="utf-8") for a in archives]
+    assert "FIRST superseded body\n" in bodies              # the first replaced version ...
+    assert second_old in bodies                             # ... and the second, neither overwritten
+
+
+# --------------------------- AC (brief 71): router-down on --out writes NOTHING (new path not created)
+
+
+def test_deep_dive_out_router_down_creates_no_file(tmp_path, capsys, monkeypatch):
+    db_path = _seed_dive_db(tmp_path)
+    _patch_no_router(monkeypatch)                            # no prose -> no dive
+    target = tmp_path / "export" / "alpha.mdx"
+    rc = cli.main(["--db", str(db_path), "deep-dive", "pA", "--out", str(target)])
+    captured = capsys.readouterr()
+    assert rc == 1                                           # non-zero degradation, not a traceback
+    assert not target.exists()                               # NOTHING written on router-down
+    assert captured.out == ""                                # no diff / no artifact on stdout
+    assert "unavailable" in captured.err
+    assert "Traceback" not in captured.err
+
+
+# --------------------------- AC (brief 71): router-down on --out NEVER truncates an existing published file
+
+
+def test_deep_dive_out_router_down_does_not_truncate_existing(tmp_path, capsys, monkeypatch):
+    db_path = _seed_dive_db(tmp_path)
+    _patch_no_router(monkeypatch)
+    site = tmp_path / "site"
+    (site / ".git").mkdir(parents=True)
+    target = site / "alpha.mdx"
+    published = "the currently PUBLISHED dive that must survive a router-down export\n"
+    target.write_text(published, encoding="utf-8")
+    # Even with --force, a router-down run must not overwrite or archive - there is no new content.
+    rc = cli.main(["--db", str(db_path), "deep-dive", "pA", "--out", str(target), "--force"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert target.read_text(encoding="utf-8") == published   # byte-for-byte unchanged (not truncated)
+    assert not (site / "docs").exists()                      # no archive written on router-down
+    assert captured.out == ""

@@ -608,8 +608,9 @@ def _strip_body(content) -> str:
 def _first_h2_section(content) -> tuple:
     """(heading_text, body_prose) of the FIRST H2 ('## ') section of the file body, or (None, None)
     when the body has no H2 section. body_prose is the section's prose VERBATIM (trimmed), taken up to
-    the next H2 - never a summary. An empty/whitespace body yields ("", "") so the caller treats it as
-    no extractable origin. Never raises."""
+    the next H2 - never a summary. Never raises. Used by the backfill as the FALLBACK when a dive has
+    no explicit origin-titled heading: by site convention the first section IS the origin (titled
+    variously - "The Premise", "The Problem", "The Origin")."""
     body = _strip_body(content)
     lines = body.splitlines()
     start = None
@@ -628,6 +629,50 @@ def _first_h2_section(content) -> tuple:
             break
         collected.append(line)
     return heading, "\n".join(collected).strip()
+
+
+# Recognized ORIGIN-section headings for the backfill. When a dive carries an EXPLICIT origin-titled
+# section it OVERRIDES the first-H2 fallback - this is what stops a dive that opens with a hook before
+# its origin from having the hook lifted. The match is deliberately generous on the word "origin" (so
+# "Origin", "The Origin", "Origin Story", "Origin & Motivation" all hit) and otherwise an exact match
+# against a small synonym set (case-insensitive, inner-whitespace-tolerant, a leading "the " ignored).
+_ORIGIN_HEADINGS = (
+    "origin", "origin story", "why", "why i built it", "why i built this", "why it exists",
+    "how it started", "how it began", "the beginning", "backstory", "genesis", "the idea",
+    "the spark", "where it came from",
+)
+
+
+def _origin_section(content) -> str | None:
+    """The prose body of the dive's EXPLICIT origin-titled H2 section VERBATIM (trimmed), or None when
+    the dive has no origin-titled heading.
+
+    Targets the origin BY HEADING so that a dive which opens with a hook and puts its origin second
+    still yields the origin (not the hook). Returns None when no heading indicates an origin, which
+    lets the caller FALL BACK to the first H2 (the site convention: the first section is the origin,
+    titled variously). A heading counts as the origin when its normalized form contains "origin" or,
+    article-stripped, equals a known origin synonym (_ORIGIN_HEADINGS). Returns "" for an origin
+    heading with an empty body. Never raises."""
+    body = _strip_body(content)
+    lines = body.splitlines()
+    start = None
+    for i, line in enumerate(lines):
+        m = _H2_LINE_RE.match(line)
+        if not m:
+            continue
+        norm = " ".join(m.group(1).strip().lower().split())
+        stripped = norm[4:] if norm.startswith("the ") else norm
+        if "origin" in norm or stripped in _ORIGIN_HEADINGS:
+            start = i
+            break
+    if start is None:
+        return None
+    collected = []
+    for line in lines[start + 1:]:
+        if _H2_LINE_RE.match(line):
+            break
+        collected.append(line)
+    return "\n".join(collected).strip()
 
 
 def _section_body(content, title) -> str | None:
@@ -717,8 +762,9 @@ def _dive_date_stamp(dive_date, now_utc) -> str:
 def backfill_seeds_from_dives(conn, *, cfg=None, now_utc=None) -> dict:
     """Backfill deep_dive_seeds from the site's ALREADY-published deep dives. PURE PYTHON: no model
     dispatch, no api-router. For every project MAPPED in cfg['site_content']['projects'] that has a
-    harvested published dive, extract the ORIGIN section (first H2, prose VERBATIM) and INFER the
-    visibility from its '## Current Status' framing, then write a deep_dive_seeds row.
+    harvested published dive, extract the ORIGIN section (the origin-TITLED H2 when the dive has one,
+    else the first H2 as the fallback; prose VERBATIM) and INFER the visibility from its '## Current
+    Status' framing, then write a deep_dive_seeds row.
 
     Idempotent + never-overwrite: the written row's updated_utc is the DIVE's own date (normalized to
     an ISO datetime). If an existing seed's updated_utc is STRICTLY NEWER than that stamp (e.g. a hand
@@ -733,8 +779,9 @@ def backfill_seeds_from_dives(conn, *, cfg=None, now_utc=None) -> dict:
        "visibility_unset": [...], "errors": [...]}
     - seeded: a seed was written (origin extracted); a subset also appears in visibility_unset.
     - skipped_newer: a newer (hand-edited) seed was left in place.
-    - no_origin: a published dive with no extractable origin (no H2 section, or an empty first section)
-      - REPORTED, not guessed at, and no seed is written.
+    - no_origin: a published dive with no extractable origin (no H2 section at all, or an empty one) -
+      REPORTED, not guessed at, and no seed is written. An explicit origin-titled section, when present,
+      overrides the first-H2 fallback so a hook-before-origin dive is not mislifted.
     - no_dive: mapped but no harvested published dive (the operator writes those by hand); neither
       seeded nor an error.
     - visibility_unset: seeded, but the visibility framing was ambiguous, so visibility is left None.
@@ -774,9 +821,15 @@ def backfill_seeds_from_dives(conn, *, cfg=None, now_utc=None) -> dict:
                 summary["no_dive"].append(slug)
                 continue
 
-            _heading, origin = _first_h2_section(dive.get("content"))
+            # Prefer an EXPLICIT origin-titled section; this overrides the first-H2 fallback so a dive
+            # that opens with a hook before an origin heading yields the origin, not the hook. When the
+            # dive has NO origin-titled heading, fall back to the first H2 (site convention: the first
+            # section IS the origin, titled variously - "The Premise", "The Problem", "The Origin").
+            origin = _origin_section(dive.get("content"))
+            if origin is None:
+                _heading, origin = _first_h2_section(dive.get("content"))
             if not origin:
-                # A published dive with no extractable origin is REPORTED, never guessed at.
+                # No origin-titled section AND no first H2 (or an empty one): REPORTED, not guessed at.
                 summary["no_origin"].append(slug)
                 continue
 
