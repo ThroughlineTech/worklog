@@ -556,16 +556,13 @@ def _emit_dive(args: argparse.Namespace, result: dict) -> int:
             file=sys.stderr,
         )
     if not result.get("markdown"):
-        # No prose (the router did not resolve / was unreachable). Under --json still emit the
-        # result dict (it self-reports "markdown": null), but ALWAYS note the degradation on
-        # stderr and exit NON-ZERO so a script - json or not - can detect router-down via $?.
+        # No prose. Under --json still emit the result dict (it self-reports "markdown": null), but
+        # ALWAYS note the degradation on stderr and exit NON-ZERO so a script - json or not - can
+        # detect it via $?. The note distinguishes an unconfigured router from a configured one that
+        # produced nothing (a timeout, the ticket-73 failure mode) - see deep_dive.no_prose_message.
         if args.json:
             print(json.dumps(result, indent=2))
-        print(
-            "deep-dive generation unavailable (api-router not configured or unreachable); "
-            "no dive produced",
-            file=sys.stderr,
-        )
+        print(deep_dive.no_prose_message(result), file=sys.stderr)
         return 1
     if args.json:
         print(json.dumps(result, indent=2))
@@ -609,13 +606,10 @@ def _export_dive(conn, args: argparse.Namespace, result: dict) -> int:
             file=sys.stderr,
         )
     # Router-down guard: no prose means no file. Mirror _emit_dive's non-zero degradation but write
-    # NOTHING to disk - a router-down run must never truncate an existing published dive.
+    # NOTHING to disk - a router-down run must never truncate an existing published dive. The note
+    # distinguishes unconfigured from configured-but-silent (a timeout) - see no_prose_message.
     if not result.get("markdown"):
-        print(
-            "deep-dive generation unavailable (api-router not configured or unreachable); "
-            "no dive produced",
-            file=sys.stderr,
-        )
+        print(deep_dive.no_prose_message(result), file=sys.stderr)
         return 1
     # The mdx body lives in the deep_dives row (the result dict carries only `markdown`), so read it
     # back by id. --out forces mdx upstream, so with prose present this is populated; the guard is

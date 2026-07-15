@@ -821,6 +821,23 @@ def test_deep_dive_draft_router_down_degrades_nonzero_no_traceback(tmp_path, cap
     assert _dd_count(db_path, "draft") == 1            # the row is still written
 
 
+def test_deep_dive_draft_timeout_reports_timeout_not_config(tmp_path, capsys, monkeypatch):
+    # Ticket 73: the router IS configured (a url resolves) but the dispatch produces no prose (a
+    # timeout). The stderr note must name the non-response, NOT mislabel the router as unconfigured.
+    db_path = _seed_dive_db(tmp_path)
+    monkeypatch.setattr(report_agent, "_resolve_router",
+                        lambda u, k, t, e: ("http://fake", "key", "smart"))
+    monkeypatch.setattr(report_agent, "_dispatch", lambda system, content, **kw: None)
+    rc = cli.main(["--db", str(db_path), "deep-dive", "pA", "--steer", "x"])
+    captured = capsys.readouterr()
+    assert rc == 1                                     # still NON-ZERO
+    assert captured.out == ""                          # no artifact
+    assert "not configured" not in captured.err        # not misdiagnosed as a config problem
+    assert "did not respond" in captured.err           # named as a non-response (timeout)
+    assert "Traceback" not in captured.err
+    assert _dd_count(db_path, "draft") == 1            # the row is still written
+
+
 def test_deep_dive_draft_json_router_down_still_exits_nonzero(tmp_path, capsys, monkeypatch):
     # --json must still surface router-down via $?: the dict goes to stdout (self-reporting
     # markdown: null) but the degradation note is on stderr and the exit code is NON-ZERO.

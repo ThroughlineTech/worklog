@@ -800,10 +800,9 @@ def _run_deep_dive_job(job_id, db_path, action, *, slug=None, dive_id=None, para
         conn.commit()
 
         if action in ("draft", "revise") and not result.get("markdown"):
-            job["detail"] = (
-                "deep-dive generation unavailable (api-router not configured or unreachable); "
-                "no dive produced"
-            )
+            # No prose. Word it by whether the router was configured: a configured-but-silent router
+            # (a timeout, the ticket-73 failure mode) must not be mislabelled "not configured".
+            job["detail"] = deep_dive.no_prose_message(result)
             job["status"] = "error"
         else:
             job["result"] = result

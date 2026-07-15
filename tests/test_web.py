@@ -1394,7 +1394,7 @@ def test_api_deep_dive_router_down_draft_is_error(tmp_path, monkeypatch):
 
     def _no_prose(conn, slug, params, *, steer="", progress=None, **kwargs):
         return {"dive_id": 1, "slug": slug, "markdown": None, "narrated": 0, "kind": "draft",
-                "dropped": None, "lint": []}
+                "dropped": None, "lint": [], "router_configured": False}
 
     monkeypatch.setattr(web.deep_dive, "draft", _no_prose)
     client = _authed_client(db_path, monkeypatch)
@@ -1402,6 +1402,26 @@ def test_api_deep_dive_router_down_draft_is_error(tmp_path, monkeypatch):
     body = _poll_dive(client, client.post("/api/deep-dive", params={"slug": "pA"}).json()["job_id"])
     assert body["status"] == "error"
     assert "unavailable" in body["detail"]
+    assert "not configured or unreachable" in body["detail"]
+
+
+def test_api_deep_dive_router_timeout_draft_reports_timeout_not_config(tmp_path, monkeypatch):
+    """Ticket 73: when the router WAS configured but the dispatch produced no prose (a timeout - the
+    real long-dive failure mode), the pollable error must name the non-response, NOT mislabel the
+    router as 'not configured or unreachable'."""
+    db_path = _dd_seed_projects(_fixture_db(tmp_path))
+
+    def _configured_no_prose(conn, slug, params, *, steer="", progress=None, **kwargs):
+        return {"dive_id": 1, "slug": slug, "markdown": None, "narrated": 0, "kind": "draft",
+                "dropped": None, "lint": [], "router_configured": True}
+
+    monkeypatch.setattr(web.deep_dive, "draft", _configured_no_prose)
+    client = _authed_client(db_path, monkeypatch)
+
+    body = _poll_dive(client, client.post("/api/deep-dive", params={"slug": "pA"}).json()["job_id"])
+    assert body["status"] == "error"
+    assert "not configured" not in body["detail"]      # not misdiagnosed as a config problem
+    assert "did not respond" in body["detail"]          # named as a non-response (timeout)
 
 
 def test_api_deep_dive_seed_round_trips(tmp_path, monkeypatch):

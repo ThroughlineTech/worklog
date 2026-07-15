@@ -16,7 +16,16 @@ from worklog import deep_dive
 from worklog import report as reportmod
 from worklog import report_agent
 from worklog import store
-from worklog.deep_dive import build_system_prompt, draft, make_params, max_tokens_for, recon, revise
+from worklog.deep_dive import (
+    build_system_prompt,
+    draft,
+    make_params,
+    max_tokens_for,
+    no_prose_message,
+    recon,
+    revise,
+    timeout_for,
+)
 
 
 _VIS_MARKERS = {
@@ -135,6 +144,22 @@ def test_each_length_maps_to_word_range_and_distinct_max_tokens():
         assert word_range in prompt, f"{length}: word range {word_range!r} missing"
     tokens = [max_tokens_for(make_params(length=length)) for length in ranges]
     assert len(set(tokens)) == 3, f"max_tokens not distinct across lengths: {tokens}"
+
+
+# ------------------------------------ AC (ticket 73): length -> distinct, ordered read-timeout
+
+
+def test_timeout_scales_with_length_and_gives_long_headroom():
+    short = timeout_for(make_params(length="short"))
+    medium = timeout_for(make_params(length="medium"))
+    long = timeout_for(make_params(length="long"))
+    # Distinct and strictly increasing with length.
+    assert short < medium < long, (short, medium, long)
+    # A real long dive was observed at ~267s (ticket 73); the long ceiling must clear that with
+    # headroom so the dispatch is never cut off mid-generation the way the old flat 120s was.
+    assert long >= 267 * 2, f"long timeout {long} gives too little headroom over the observed ~267s"
+    # An unknown length falls back to medium (well-formed, never zero).
+    assert timeout_for(make_params(length="whatever")) == medium
 
 
 # ------------------------------------------- AC: stack explicit produces, hidden produces none
@@ -740,6 +765,10 @@ def test_draft_unreachable_router_no_prose_no_raise(tmp_path):
     assert not result["markdown"]          # None/empty - degraded
     assert result["narrated"] == 0
     assert _draft_dive_count(conn) == 1    # the row is still written
+    # The router WAS configured (a url resolved), so this is a reached-but-failed dispatch, and the
+    # surfaced message must NOT claim the router is unconfigured (ticket 73).
+    assert result["router_configured"] is True
+    assert "not configured" not in no_prose_message(result)
     conn.close()
 
 
@@ -751,7 +780,60 @@ def test_draft_unconfigured_router_no_prose_no_dispatch(tmp_path):
     assert not result["markdown"]
     assert result["narrated"] == 0
     assert _draft_dive_count(conn) == 1
+    # No router resolved -> the honest message IS "not configured or unreachable" (ticket 73).
+    assert result["router_configured"] is False
+    assert "not configured or unreachable" in no_prose_message(result)
     conn.close()
+
+
+def test_draft_timeout_reports_timeout_not_config(tmp_path):
+    """Ticket 73: a configured router whose dispatch TIMES OUT is reported as a non-response, NOT as
+    'api-router not configured or unreachable' - the misdiagnosis that sent the operator to check
+    config when the router was fine."""
+    conn = _db(tmp_path)
+    _seed(conn)
+
+    def _timeout_fetch(url, body, headers, timeout):
+        raise TimeoutError("timed out")
+
+    result = draft(conn, "pA", make_params(), "x",
+                   apirouter_url="http://x", fetch=_timeout_fetch)
+    assert not result["markdown"]                     # degraded, never raised
+    assert result["router_configured"] is True        # the router DID resolve
+    msg = no_prose_message(result)
+    assert "not configured" not in msg                # not misdiagnosed as a config problem
+    assert "did not respond" in msg                   # named as a non-response (timeout)
+    conn.close()
+
+
+def test_draft_passes_length_aware_timeout_to_transport(tmp_path):
+    """Ticket 73: a long dive hands the transport a read-timeout with real headroom (timeout_for
+    long = 600s), not the old flat 120s that cut the ~267s generation off."""
+    conn = _db(tmp_path)
+    _seed(conn)
+    seen = {}
+
+    def _timeout_capturing_fetch(url, body, headers, timeout):
+        seen["timeout"] = timeout
+        return _messages_reply(_CLEAN_DIVE)
+
+    result = draft(conn, "pA", make_params(length="long"), "x",
+                   apirouter_url="http://x", fetch=_timeout_capturing_fetch)
+    assert result["markdown"]                                  # produced (would NOT have at 120s)
+    assert seen["timeout"] == timeout_for(make_params(length="long"))
+    assert seen["timeout"] >= 267                              # clears the observed long-dive time
+    conn.close()
+
+
+def test_no_prose_message_distinguishes_configured_from_not():
+    """The shared surface helper picks its wording off router_configured, and a result missing the
+    flag degrades to the conservative 'not configured' message."""
+    configured = no_prose_message({"markdown": None, "router_configured": True})
+    unconfigured = no_prose_message({"markdown": None, "router_configured": False})
+    assert "not configured" not in configured and "did not respond" in configured
+    assert "not configured or unreachable" in unconfigured
+    # A legacy/partial result with no flag stays safe (conservative unconfigured wording).
+    assert "not configured or unreachable" in no_prose_message({"markdown": None})
 
 
 # --------------------------- draft row shape, recon context, and error surfaces

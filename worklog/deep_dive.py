@@ -68,13 +68,17 @@ PROMPT_VERSION = "dd-1"
 
 # --------------------------------------------------------------------------- typed params
 
-# Each length maps to a DISTINCT stated word range AND a DISTINCT max_tokens ceiling. The word
-# range lands verbatim in the SHAPE layer; max_tokens_for reads the ceiling for the later brief
-# that dispatches the prompt. Ranges match the site's short/medium/long deep-dive lengths.
+# Each length maps to a DISTINCT stated word range, a DISTINCT max_tokens ceiling, AND a DISTINCT
+# api-router read-timeout. The word range lands verbatim in the SHAPE layer; max_tokens_for reads
+# the token ceiling and timeout_for reads the read-timeout for the dispatch. A longer dive generates
+# more tokens and takes proportionally longer on the router, so the timeout scales with length: a
+# real Long dive was observed to take ~267s on the smart tier (ticket 73), so `long` gets 600s of
+# headroom while `short`/`medium` fail faster when the router is genuinely hung. Ranges match the
+# site's short/medium/long deep-dive lengths.
 LENGTH_SPECS = {
-    "short":  {"words": "350 to 500 words",   "max_tokens": 1200},
-    "medium": {"words": "600 to 900 words",   "max_tokens": 2048},
-    "long":   {"words": "1200 to 1800 words", "max_tokens": 4096},
+    "short":  {"words": "350 to 500 words",   "max_tokens": 1200, "timeout": 180.0},
+    "medium": {"words": "600 to 900 words",   "max_tokens": 2048, "timeout": 300.0},
+    "long":   {"words": "1200 to 1800 words", "max_tokens": 4096, "timeout": 600.0},
 }
 
 _DEFAULT_LENGTH = "medium"
@@ -151,6 +155,41 @@ def max_tokens_for(params) -> int:
     p = _as_params(params)
     spec = LENGTH_SPECS.get(p.length, LENGTH_SPECS[_DEFAULT_LENGTH])
     return spec["max_tokens"]
+
+
+def timeout_for(params) -> float:
+    """The api-router read-timeout (seconds) for this dive's length (short 180 / medium 300 / long
+    600). Rides on the same per-length spec as the token budget, so a long dive - which generates
+    more tokens and takes proportionally longer on the router - is given headroom rather than being
+    cut off mid-generation (ticket 73: a real long dive took ~267s, well past the old flat 120s).
+    An unknown length falls back to medium.
+    """
+    p = _as_params(params)
+    spec = LENGTH_SPECS.get(p.length, LENGTH_SPECS[_DEFAULT_LENGTH])
+    return spec["timeout"]
+
+
+# A draft/revise result carries router_configured: True when the api-router URL resolved (so a
+# no-prose outcome is a reached-but-failed dispatch - a timeout, a mid-request error, or an empty
+# reply), False when no router was configured at all. no_prose_message picks the operator-facing
+# reason off that flag so a slow-but-live router is never misdiagnosed as "not configured".
+def no_prose_message(result) -> str:
+    """The one-line reason a draft/revise produced NO dive, chosen by whether the api-router was
+    configured (result['router_configured']). A router that never resolved is genuinely "not
+    configured or unreachable"; a router that WAS configured but returned nothing is reported as a
+    non-response (it timed out, was unreachable mid-request, or returned no content) - NOT as a
+    config problem, so a slow-but-live router (the ticket-73 failure mode) is not mislabelled.
+    Shared by the web worker and the CLI so the wording lives in one place; a result missing the
+    flag degrades to the conservative "not configured" message."""
+    if result and result.get("router_configured"):
+        return (
+            "deep-dive generation failed (api-router is configured but did not respond in time - "
+            "it may have timed out, been unreachable, or returned no content); no dive produced"
+        )
+    return (
+        "deep-dive generation unavailable (api-router not configured or unreachable); "
+        "no dive produced"
+    )
 
 
 # ------------------------------------------------------------------------- layer 1: BASE
@@ -1308,7 +1347,11 @@ def load_recon(conn, slug, *, current_fp=None) -> dict | None:
 # degrades to NO prose (markdown=None, narrated=0) and raises nothing. Both always append one
 # deep_dives row (kind="draft" / "revision"); the dispatch is on report_agent's SMART tier.
 
-DEFAULT_DRAFT_TIMEOUT = 120.0
+# The standalone fallback read-timeout for a direct lint_and_repair() call (draft/revise resolve
+# their own LENGTH-AWARE timeout via timeout_for and pass it down, so this only applies when
+# lint_and_repair is called on its own). Kept in sync with the medium-length ceiling - a single
+# source of truth - rather than the old flat 120s that cut long dives off mid-generation (ticket 73).
+DEFAULT_DRAFT_TIMEOUT = LENGTH_SPECS[_DEFAULT_LENGTH]["timeout"]
 
 
 def _cached_prose(
@@ -1954,7 +1997,7 @@ def draft(
     apirouter_key=None,
     tier=None,
     env_path=None,
-    timeout: float = DEFAULT_DRAFT_TIMEOUT,
+    timeout: float | None = None,
     max_tokens=None,
     project_char_budget=None,
     no_cache=False,
@@ -1978,13 +2021,22 @@ def draft(
     sized out of the budget. ONE smart-tier dispatch, fronted by report_cache (kind="draft"), in
     the recon() never-raises shape: any router/cache/parse failure degrades to NO prose and raises
     nothing. Always appends one deep_dives row (kind="draft", parent_id=None). Returns at least
-    {dive_id, slug, markdown, narrated, kind, dropped} (dropped = the corpus-drop note or None).
-    `progress` is an optional one-string callback (no-op default) fired at the corpus + draft
-    stages.
+    {dive_id, slug, markdown, narrated, kind, dropped, router_configured} (dropped = the corpus-drop
+    note or None; router_configured says whether a router URL resolved, so a no-prose outcome can be
+    told apart from a missing router - see no_prose_message). `progress` is an optional one-string
+    callback (no-op default) fired at the corpus + draft stages.
+
+    `timeout` defaults to None -> the LENGTH-AWARE read-timeout (timeout_for(params): short 180 /
+    medium 300 / long 600s), so a long dive is not cut off mid-generation (ticket 73). A caller may
+    pin an explicit timeout to override it.
     """
     report_progress = progress or (lambda _m: None)
     p = _as_params(params) if params is not None else DeepDiveParams()
     p.steer = steer or ""
+    # Length-aware read-timeout unless the caller pinned one: a long dive needs far more than the old
+    # flat 120s (a real one took ~267s on the router - ticket 73). timeout_for reads p.length.
+    if timeout is None:
+        timeout = timeout_for(p)
 
     # Budget: the FULL single-project pool (n=1) -> the cap, NOT the 8000 floor (acceptance #1),
     # unless the caller pins an explicit project_char_budget.
@@ -2011,6 +2063,12 @@ def draft(
 
     system = build_system_prompt(p)
     mt = max_tokens or max_tokens_for(p)
+
+    # Whether a router URL resolves at all (same resolution _cached_prose does internally). This is
+    # what lets a caller tell "no router configured" apart from "router configured but the dispatch
+    # produced no prose" (a timeout or a mid-request error) when markdown comes back None (ticket 73).
+    _url, _key, _tier = report_agent._resolve_router(apirouter_url, apirouter_key, tier, env_path)
+    router_configured = bool(_url)
 
     report_progress(f"drafting {slug}")
     prose = _cached_prose(
@@ -2090,6 +2148,7 @@ def draft(
         "kind": "draft",
         "dropped": dropped.get("note") if dropped else None,
         "lint": lint_residual,
+        "router_configured": router_configured,
     }
 
 
@@ -2104,7 +2163,7 @@ def revise(
     apirouter_key=None,
     tier=None,
     env_path=None,
-    timeout: float = DEFAULT_DRAFT_TIMEOUT,
+    timeout: float | None = None,
     max_tokens=None,
     no_cache=False,
     now_utc=None,
@@ -2118,8 +2177,11 @@ def revise(
     NOTHING ELSE - NO build_slice, NO corpus - so a revision is one cheap dispatch, not a full
     regeneration. ONE smart-tier dispatch, fronted by report_cache (kind="revision"), in the same
     never-raises shape as draft. Appends one deep_dives row (kind="revision", parent_id=dive_id).
-    Returns the same dict shape as draft (dropped is always None - no corpus). Never calls
-    report.build_slice.
+    Returns the same dict shape as draft (dropped is always None - no corpus; router_configured
+    rides along, see no_prose_message). Never calls report.build_slice.
+
+    `timeout` defaults to None -> the LENGTH-AWARE read-timeout (timeout_for(params)), the same as
+    draft, so a revision of a long dive is not cut off mid-generation (ticket 73).
     """
     report_progress = progress or (lambda _m: None)
     parent = store.get_dive(conn, dive_id)
@@ -2140,6 +2202,9 @@ def revise(
         base.update(params_overrides)
     p = _as_params(base)
     p.steer = steer or ""
+    # Length-aware read-timeout unless the caller pinned one (same as draft - ticket 73).
+    if timeout is None:
+        timeout = timeout_for(p)
 
     parent_md = parent.get("markdown") or ""
     user_content = (
@@ -2151,6 +2216,11 @@ def revise(
 
     system = build_system_prompt(p)
     mt = max_tokens or max_tokens_for(p)
+
+    # Whether a router URL resolves at all - lets a no-prose revision be told apart from a missing
+    # router (see draft / no_prose_message, ticket 73).
+    _url, _key, _tier = report_agent._resolve_router(apirouter_url, apirouter_key, tier, env_path)
+    router_configured = bool(_url)
 
     report_progress(f"revising dive {dive_id} ({slug})")
     prose = _cached_prose(
@@ -2227,4 +2297,5 @@ def revise(
         "kind": "revision",
         "dropped": None,
         "lint": lint_residual,
+        "router_configured": router_configured,
     }
