@@ -4,6 +4,8 @@ A self-hosted service that harvests my git, ticket, and PR history from every ma
 on into one SQLite dataset, then answers "what was I actually working on in March" through a
 web UI and a CLI.
 
+[Read the portfolio case study](https://freepdx.com/deep-dives/worklog).
+
 ## Why it exists
 
 I work across a lot of repos on a few machines, and after a while the honest answer to "what
@@ -115,7 +117,7 @@ scripts are in [`hub/`](hub/), and each has a runbook: [DEPLOY-APP.md](docs/DEPL
 python -m pytest
 ```
 
-509 test functions across 28 files; 9 collected cases skip unless you point them at a live hub
+512 collected tests; 9 cases skip unless you point them at a live hub
 or a token. The one worth pointing at is the acceptance oracle: a set of
 independently-derived facts about my actual 2026 H1 history - union commit count, distinct
 active days, the per-machine split, reconciled hours - that the harvest has to reproduce.
