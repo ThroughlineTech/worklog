@@ -17,8 +17,7 @@ def test_authors_dan_primary_collaborator_separate(tmp_path):
     primary = {r[0] for r in conn.execute(
         "SELECT email FROM authors WHERE is_primary=1")}
     assert primary == {
-        "dan@throughlinetech.net", "dan@throughlinetech.net",
-        "dev@throughlinetech.net", "dan@freepdx.com",
+        "dan@throughlinetech.net", "dev@throughlinetech.net", "dan@freepdx.com",
     }
     collab = conn.execute(
         "SELECT is_primary, canonical_name FROM authors WHERE email='collaborator@example.com'"

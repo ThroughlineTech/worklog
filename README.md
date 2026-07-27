@@ -50,21 +50,41 @@ once.
 Beyond querying, there is a report layer and a deep-dive generator that turn the corpus into
 prose (via an LLM gateway) for project write-ups.
 
-## Quick start
+## Install
 
-Python 3.13.
+Worklog requires Python 3.13. From a clone:
 
 ```sh
-pip install -r requirements.txt
-python -m worklog --help
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+cp worklog.toml.example worklog.toml
 ```
 
-Configuration is split in two. Non-secret config - the machine registry, GitHub accounts,
-author identity rules, the repo-to-project map - lives in [`worklog.toml`](worklog.toml),
-which is versioned so it stays reviewable; the copy in this repo is a genericized example and
-teaches you the shape. Secrets - the SSH key path, Plane and GitHub tokens - live only in an
-env file on the hub (`/etc/worklog/.env`, mode 0600) that is **never committed**;
-[`worklog/secrets.py`](worklog/secrets.py) is the loader, and `.env` is gitignored.
+On Windows PowerShell, activate with `.venv\Scripts\Activate.ps1` and copy the config with
+`Copy-Item worklog.toml.example worklog.toml`.
+
+Edit the new `worklog.toml` for your machines, GitHub accounts, author identities, project
+mapping, timezone, and hours factors. The runtime filename is deliberately ignored by git;
+[`worklog.toml.example`](worklog.toml.example) is the versioned template and should remain
+generic.
+
+Initialize an empty SQLite database, inspect the CLI, and optionally start the local web UI:
+
+```sh
+python -m worklog.init_db worklog.db
+python -m worklog --help
+python -m worklog.web --db worklog.db
+```
+
+The UI is then available at `http://127.0.0.1:8000`. A fresh database uses the documented
+default admin password; change it from the admin page before exposing the service.
+
+Queries work without network credentials once the database contains data. Harvesting needs a
+dedicated SSH key and/or GitHub and Plane credentials. On the hub those secrets live only in
+`/etc/worklog/.env` (mode 0600), never in either TOML file. The supported keys and deployment
+shape are documented in [docs/WORKFLOW.md](docs/WORKFLOW.md);
+[`worklog/secrets.py`](worklog/secrets.py) is the loader.
 
 CLI verbs:
 
@@ -95,8 +115,8 @@ scripts are in [`hub/`](hub/), and each has a runbook: [DEPLOY-APP.md](docs/DEPL
 python -m pytest
 ```
 
-514 tests across 28 files; 9 of them skip unless you point them at a live hub or a token. The
-one worth pointing at is the acceptance oracle: a set of
+509 test functions across 28 files; 9 collected cases skip unless you point them at a live hub
+or a token. The one worth pointing at is the acceptance oracle: a set of
 independently-derived facts about my actual 2026 H1 history - union commit count, distinct
 active days, the per-machine split, reconciled hours - that the harvest has to reproduce.
 It runs in two layers, a hermetic gate on fixture data in CI and a live gate against a real

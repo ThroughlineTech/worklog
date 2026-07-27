@@ -16,7 +16,11 @@ Thumbs.db
 .env
 *.env
 
+# Per-install non-secret config (copy worklog.toml.example to worklog.toml)
+worklog.toml
+
 # Python
+.venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/

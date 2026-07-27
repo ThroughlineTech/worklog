@@ -30,6 +30,10 @@ echo "=== 1. Preconditions ==="
 [ -f "$TARBALL" ] || { echo "ERROR: tarball $TARBALL not found" >&2; exit 1; }
 [ -x "$VENV/bin/python" ] || { echo "ERROR: $VENV/bin/python missing (run hub/provision-hub.sh)" >&2; exit 1; }
 [ -f /etc/worklog/.env ] || { echo "ERROR: /etc/worklog/.env missing (secrets)" >&2; exit 1; }
+[ -f /etc/worklog/worklog.toml ] || {
+  echo "ERROR: /etc/worklog/worklog.toml missing (copy and adapt worklog.toml.example)" >&2
+  exit 1
+}
 
 echo "=== 2. Stage the new tree at $STAGE ==="
 rm -rf "$STAGE"
@@ -45,12 +49,14 @@ echo "=== 3. Python deps into the venv ==="
 echo "=== 4. Migrate + seed (idempotent, additive) ==="
 if [ "${STAGE_ONLY:-0}" = "1" ]; then
   cp "$DB" /tmp/worklog-migrate-check.db
-  ( cd "$STAGE" && "$VENV/bin/python" -m worklog.init_db /tmp/worklog-migrate-check.db )
+  ( cd "$STAGE" && "$VENV/bin/python" -m worklog.init_db \
+      /tmp/worklog-migrate-check.db --toml /etc/worklog/worklog.toml )
   echo "=== STAGE_ONLY: migrated a COPY (/tmp/worklog-migrate-check.db); live db + app + service UNTOUCHED."
   echo "    Staged tree left at $STAGE for inspection. ==="
   exit 0
 fi
-( cd "$STAGE" && "$VENV/bin/python" -m worklog.init_db "$DB" )
+( cd "$STAGE" && "$VENV/bin/python" -m worklog.init_db \
+    "$DB" --toml /etc/worklog/worklog.toml )
 
 echo "=== 5. Atomic swap (backup current -> $APP_DIR.bak.$STAMP) ==="
 if [ -d "$APP_DIR" ]; then mv "$APP_DIR" "$APP_DIR.bak.$STAMP"; fi

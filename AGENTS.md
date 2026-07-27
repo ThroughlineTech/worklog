@@ -29,8 +29,8 @@ The product runs on an always-on **Proxmox LXC** on the cluster, NOT on a dev ma
 | hostname / LAN IP | `hub` / `192.168.1.10` (DHCP, `vmbr0`) |
 | stack | python3 3.13 + sqlite3 + a venv at `/opt/worklog/venv` (uvicorn/FastAPI) |
 | secrets | `/etc/worklog/.env` (0600, root, NEVER committed) |
-| non-secret config | `/etc/worklog/worklog.toml` (versioned copy is `./worklog.toml`) |
-| dev machines it harvests | dev-mac, dev-windows-2, dev-windows (see `worklog.toml [[machines]]`) |
+| non-secret config | `/etc/worklog/worklog.toml` (versioned template is `./worklog.toml.example`) |
+| dev machines it harvests | dev-mac, dev-windows-2, dev-windows (see `worklog.toml.example [[machines]]`) |
 
 The hub reaches every dev machine read-only over SSH with a dedicated key
 (`/root/.ssh/worklog_ed25519`). Dev machines run only `sshd` + `git`; the hub carries
@@ -50,7 +50,7 @@ minimal admin panel to change the password (default `w0rkl0gpassw0rd` until chan
   multiplier. Union by SHA. Repo identity = normalized remote URL; `local:<root_commit>`
   fallback. The Loomwork-forked marketing sites SHARE root commit `e2bd729f696b` - never
   key a repo by root alone; remote URL wins.
-- **Author identity** (Section 4.2 / `worklog.toml [authors]`): credit only Dan's emails;
+- **Author identity** (Section 4.2 / `worklog.toml.example [authors]`): credit only Dan's emails;
   keep Alex Collaborator (collaborator) separate; drop the fork-upstream authors and the
   excluded repos. Do NOT re-derive the identity or repo->project map - it is seed data.
 - **Harvesters are idempotent + incremental:** `INSERT OR IGNORE` by SHA, per-(repo,
@@ -60,8 +60,8 @@ minimal admin panel to change the password (default `w0rkl0gpassw0rd` until chan
 - **One query core** shared by the CLI and the web API - do not implement queries twice.
   Normalize timestamps to UTC and to `America/Los_Angeles` so day-buckets are meaningful.
 - **Never hardcode secrets.** Read the Plane token / GitHub PAT / SSH key path from
-  `/etc/worklog/.env` on the hub, not from source. Non-secret registries/mappings live in
-  `worklog.toml` so they are reviewable and versioned.
+  `/etc/worklog/.env` on the hub, not from source. The versioned
+  `worklog.toml.example` template documents non-secret registries/mappings.
 - **ASCII only** in everything you write (Windows + Git Bash + curl mangle non-ASCII on a
   round-trip, which has broken Plane updates before).
 
@@ -87,7 +87,7 @@ Values the `run-backlog` conductor (`~/src/AGENTS-run-backlog-instructions.md`, 
     container boots + deps on PATH; `ssh <machine> 'git --version'` non-interactive from
     the hub; `/etc/worklog/.env` is 0600 and git-ignored; `worklog.toml` parses (tomllib).
 - **Source roots** (read, do not guess): `docs/WORKFLOW.md` (the spec / source of truth,
-  esp. Sections 4, 5, 8); `worklog.toml` (machines, github, authors, dedup, repo->project
+  esp. Sections 4, 5, 8); `worklog.toml.example` (machines, github, authors, dedup, repo->project
   map); `hub/` (hub provisioning). As code lands it will live under a `worklog/` package
   (harvesters/store/query core) + web assets. Spec-by-example in `~/src/`:
   `PORTFOLIO_AND_TIMELINE_2026-H1.md` (Sections 3,7,8,9,10), `MAC-ADDENDUM.md`,
@@ -103,7 +103,7 @@ Values the `run-backlog` conductor (`~/src/AGENTS-run-backlog-instructions.md`, 
   - **Idempotent/incremental harvest:** `INSERT OR IGNORE` by SHA; offline machines skipped
     via `BatchMode` + `ConnectTimeout`, never hang.
   - **Secrets:** only in `/etc/worklog/.env` (0600, never committed); no token/PAT/key in
-    source; `worklog.toml` stays non-secret.
+    source; `worklog.toml.example` stays non-secret.
   - **One shared query core** (CLI == web); timestamps normalized to UTC + local tz.
 - **Deploy / irreversible (never inside the loop):** the hub is real infrastructure. These
   are manual + explicit, done only on an explicit go: creating/altering the LXC; authorizing

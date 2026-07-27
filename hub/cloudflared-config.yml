@@ -1,7 +1,7 @@
 # cloudflared-config.yml - Worklog Cloudflare Tunnel routing (Phase 4 / ticket 22, 4.3).
 #
 # NON-SECRET template, versioned in this repo (docs/WORKFLOW.md Section 6's "non-secret config
-# is reviewable and versioned" convention, same idea as the root worklog.toml). Deployed to
+# is reviewable and versioned" convention, same idea as worklog.toml.example). Deployed to
 # /etc/worklog/cloudflared/config.yml on hub by hub/setup-cloudflare-tunnel.sh (step 6),
 # which substitutes the real tunnel UUID for the <TUNNEL_ID> placeholder below.
 #

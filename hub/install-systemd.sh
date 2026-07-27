@@ -36,6 +36,10 @@ if [ ! -f /etc/worklog/.env ]; then
   echo "ERROR: /etc/worklog/.env missing (needed for GITHUB_TOKEN / SSH key / Plane token)." >&2
   exit 1
 fi
+if [ ! -f /etc/worklog/worklog.toml ]; then
+  echo "ERROR: /etc/worklog/worklog.toml missing (copy and adapt worklog.toml.example)." >&2
+  exit 1
+fi
 
 echo "=== 2. Python deps into the venv (fastapi+uvicorn; provision only installed uvicorn) ==="
 "$VENV/bin/pip" install --quiet --upgrade pip
@@ -46,7 +50,8 @@ mkdir -p "$MIRRORS"
 echo "mirrors dir: $MIRRORS"
 
 echo "=== 4. Migrate + seed the db (idempotent; web auth needs the schema present) ==="
-( cd "$APP_DIR" && "$VENV/bin/python" -m worklog.init_db "$DB" )
+( cd "$APP_DIR" && "$VENV/bin/python" -m worklog.init_db \
+    "$DB" --toml /etc/worklog/worklog.toml )
 
 echo "=== 5. Install unit files ==="
 for u in worklog-web.service \

@@ -27,7 +27,10 @@ def initialize(db_path: str, toml_path=None) -> tuple[sqlite3.Connection, list[i
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Initialize/upgrade the Worklog db.")
     ap.add_argument("db_path", nargs="?", default="worklog.db")
-    ap.add_argument("--toml", default=None, help="path to worklog.toml (default: repo copy)")
+    ap.add_argument(
+        "--toml", default=None,
+        help="path to worklog.toml (default: WORKLOG_CONFIG, repo-root local copy, or hub copy)",
+    )
     args = ap.parse_args(argv)
 
     conn, applied, counts = initialize(args.db_path, args.toml)

@@ -191,7 +191,7 @@ All three dev machines confirmed to have git + python3 + sqlite3 + bash over SSH
 The hub needs its public key in each machine's `authorized_keys`.
 
 ### 4.2 Identity / dedup rules
-- **Dan (primary author) emails:** `dan@throughlinetech.net`, `dan@throughlinetech.net`, `dev@throughlinetech.net`,
+- **Dan (primary author) emails:** `dan@throughlinetech.net`, `dev@throughlinetech.net`,
   `dan@freepdx.com`. Names: "Daniel Richardson", "Dan Richardson", "Throughline Technical Services".
 - **Collaborator (keep separate, do not credit to Dan):** Alex Collaborator - `collaborator@example.com`, `collaborator-gh`.
 - **Upstream-fork authors to exclude entirely** (their repos have ~0 Dan commits anyway): the `rtk-ai`, `dn00`,
