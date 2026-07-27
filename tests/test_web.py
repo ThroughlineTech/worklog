@@ -156,12 +156,12 @@ def test_api_recent_author_filter(tmp_path, monkeypatch):
     db_path = _fixture_db(tmp_path)
     conn = dbmod.connect(db_path)
     _insert_commit(conn, "e1", "r_a", "collaborator@example.com", "2026-02-02",
-                    subject="pA: collab change", authored_utc="2026-02-02T12:00:00+00:00", ins=1)
+                    subject="pA: collaborator change", authored_utc="2026-02-02T12:00:00+00:00", ins=1)
     conn.commit()
     conn.close()
     client = _authed_client(db_path, monkeypatch)
 
-    resp = client.get("/api/recent", params={"days": 14, "author": "collab"})
+    resp = client.get("/api/recent", params={"days": 14, "author": "collaborator"})
 
     assert resp.status_code == 200
     data = resp.json()

@@ -2,7 +2,7 @@
 
 Two layers:
   - DB metrics (union / active-days / per-machine split / hours / exclusions) computed from a
-    harvested worklog.db. These back the LIVE gate (a real dev-windows+mac harvest on the hub) and
+    harvested worklog.db. These back the LIVE gate (a real two-machine harvest on the hub) and
     are reused by the Phase 3 query core.
   - Pure helpers (active-days-by-month, hours-from-days) used by the HERMETIC gate to
     reproduce the oracle's derived quantities (118 active days; ~982 focused hours) directly
@@ -74,7 +74,10 @@ def project_hours(conn) -> dict:
         "HAVING SUM(hours) IS NOT NULL")}
 
 
-def report(conn, machine_a="dev-windows", machine_b="dev-mac") -> dict:
+def report(conn, machine_a: str, machine_b: str) -> dict:
+    """Full oracle report. `machine_a`/`machine_b` are the two machine names to split
+    provenance between - they are registry names from worklog.toml `[[machines]]`, not
+    fixed values, so this is deliberately not defaulted to any particular install's hosts."""
     mh = monthly_hours(conn)
     return {
         "union_dan_commits": union_dan_commits(conn),
@@ -113,8 +116,10 @@ def hours_from_days(by_month: dict, factors: dict) -> tuple[dict, float]:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Print the Section 8 oracle report for a db.")
     ap.add_argument("db_path")
-    ap.add_argument("--machine-a", default="dev-windows")
-    ap.add_argument("--machine-b", default="dev-mac")
+    ap.add_argument("--machine-a", required=True,
+                    help="machine name (worklog.toml [[machines]].name) for the A side of the split")
+    ap.add_argument("--machine-b", required=True,
+                    help="machine name for the B side of the split")
     args = ap.parse_args(argv)
     from . import db as dbmod
     conn = dbmod.connect(args.db_path)

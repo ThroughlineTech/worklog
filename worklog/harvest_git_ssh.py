@@ -99,8 +99,8 @@ def default_ssh_runner(target, key, remote_cmd, stdin_data,
 def _remote_cmd(machine, *args) -> str:
     """Build the remote command string: '<bash> -s -- "<arg>" ...' (script rides on stdin).
 
-    Uses the machine's remote_bash (dev-windows needs the full Git-Bash path because its default
-    SSH shell is cmd.exe); quotes it when it contains spaces. Used for the scan.sh pass
+    Uses the machine's remote_bash (a Windows machine whose default SSH shell is cmd.exe needs
+    the full Git-Bash path); quotes it when it contains spaces. Used for the scan.sh pass
     (args = src_root, since) and the ticket-43 file-fetch scripts (args = repo path).
     """
     bash = machine.get("remote_bash") or "bash"

@@ -10,7 +10,7 @@
 # pattern as the api-router LXC). Override PVE / VMID for a different host/container.
 #
 # Usage:  hub/deploy.sh [git-ref]          (default git-ref: HEAD)
-#   PVE=root@pve.example.com       pve ssh target (default)
+#   PVE=root@pve.example.com                Proxmox node ssh target (default)
 #   VMID=111                                hub container id (default)
 #   STAGE_ONLY=1                            dry run: ship + stage + migrate-a-copy, no swap/restart
 #   KEEP_BACKUPS=N                          app.bak.* dirs to retain on the hub (default 3)

@@ -92,7 +92,7 @@ def repo_id_for(remote_url: str | None, root_commit: str | None, *,
 
 def classify_author(email: str | None, name: str | None, *, primary_emails=(),
                     collaborator_emails=(), exclude_authors=()) -> str:
-    """Classify a commit author: 'primary' (Dan), 'collaborator' (e.g. Alex), 'excluded'
+    """Classify a commit author: 'primary' (Dan), 'collaborator' (a named non-primary contributor), 'excluded'
     (upstream-fork authors), or 'other'. Enforces Section 4.2: only 'primary' is credited to
     Dan; the DB views additionally credit only authors seeded is_primary=1.
     """

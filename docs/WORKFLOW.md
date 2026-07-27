@@ -182,7 +182,7 @@ re-runs only pull new data. Provide `--full` to force a rescan.
 ### 4.1 Machines
 | name | ssh_target | src_root | os / shell |
 |---|---|---|---|
-| dev-windows | `devuser@<dev-windows-ip>` (OpenSSH server being installed) | `/c/Users/winadmin/src` | Windows / Git Bash |
+| dev-windows | `winadmin@<dev-windows-ip>` (OpenSSH server being installed) | `/c/Users/winadmin/src` | Windows / Git Bash |
 | dev-windows-2 | `devuser@192.168.1.30` | `/c/Users/devuser/src` (`~/src`) | Windows / MinGW64 Git Bash |
 | dev-mac | `devuser@192.168.1.20` | `/Users/devuser/src` (`~/src`) | macOS / bash |
 | hub | localhost | n/a (mirrors) | Linux LXC |

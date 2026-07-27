@@ -25,7 +25,7 @@ def _build_repo(repo_builder):
     # in-window Dan commits, one collaborator commit, a pre-window commit, and a merge.
     repo_builder.commit("a.txt", "one\ntwo\nthree\n", *DAN, "2026-02-10T12:00:00-08:00", "feat one")
     repo_builder.commit("a.txt", "one\ntwo\nTHREE\nfour\n", *DAN, "2026-03-15T12:00:00-08:00", "feat two")
-    repo_builder.commit("b.txt", "collab\n", *COLLAB, "2026-04-01T12:00:00-08:00", "collab change")
+    repo_builder.commit("b.txt", "collab\n", *COLLAB, "2026-04-01T12:00:00-08:00", "collaborator change")
     repo_builder.commit("old.txt", "old\n", *DAN, "2025-12-01T12:00:00-08:00", "pre-window")
     feat_sha, merge_sha = repo_builder.merge_branch("c.txt", *DAN, "2026-04-20T12:00:00-08:00")
     return feat_sha, merge_sha
@@ -77,7 +77,7 @@ def test_dan_views_exclude_collaborator_and_merge(tmp_path, repo_builder):
         gm.harvest_mirror(conn, mirror, "https://github.com/danrichardson/foo.git", since="2026-01-01")
     dan = {r[0] for r in conn.execute(
         "SELECT c.subject FROM v_dan_commits d JOIN commits c ON c.sha = d.sha")}
-    # Dan non-merge in-window: feat one, feat two, feature commit. Not collab, not the merge.
+    # Dan non-merge in-window: feat one, feat two, feature commit. Not the collaborator, not the merge.
     assert dan == {"feat one", "feat two", "feature commit"}
 
 

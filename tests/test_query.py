@@ -172,8 +172,8 @@ def test_recent_empty_db_returns_empty_list(tmp_path):
 
 
 def _fixture_recent_author(tmp_path):
-    """Alex (non-primary, never seeded is_primary=1) alongside Dan in the same project, plus
-    an Alex merge commit and an Alex commit in an excluded repo - proves the generic
+    """A collaborator (non-primary, never seeded is_primary=1) alongside Dan in the same
+    project, plus a collaborator merge commit and one in an excluded repo - proves the generic
     author!='dan' branch of _author_base_sql (v_active_commits, migration 0003) both
     substring-matches email/name AND still applies the SAME is_merge/is_excluded hygiene
     v_dan_commits applies for the primary-author case, closing the zero-coverage gap flagged
@@ -188,13 +188,13 @@ def _fixture_recent_author(tmp_path):
         """
     )
     _insert_commit(conn, "e1", "r_a", "collaborator@example.com", "2026-06-10",
-                    subject="pA: collab feature", authored_utc="2026-06-10T09:00:00+00:00",
+                    subject="pA: collaborator feature", authored_utc="2026-06-10T09:00:00+00:00",
                     ins=4, name="Alex Collaborator")
     _insert_commit(conn, "e2", "r_a", "collaborator@example.com", "2026-06-11",
-                    subject="pA: collab merge", authored_utc="2026-06-11T09:00:00+00:00",
+                    subject="pA: collaborator merge", authored_utc="2026-06-11T09:00:00+00:00",
                     is_merge=1, ins=4, name="Alex Collaborator")  # merge - must be excluded
     _insert_commit(conn, "e3", "r_x", "collaborator@example.com", "2026-06-11",
-                    subject="pX: collab excluded-repo", authored_utc="2026-06-11T10:00:00+00:00",
+                    subject="pX: collaborator excluded-repo", authored_utc="2026-06-11T10:00:00+00:00",
                     ins=4, name="Alex Collaborator")  # excluded repo - must be excluded
     _insert_commit(conn, "d1", "r_a", "dan@freepdx.com", "2026-06-10",
                     subject="pA: dan work", authored_utc="2026-06-10T11:00:00+00:00",
@@ -208,7 +208,7 @@ def test_recent_author_substring_matches_email(tmp_path):
     rows = query.recent(conn, days=14, author="collaborator@example")
     assert [r["project_slug"] for r in rows] == ["pA"]
     assert rows[0]["commits"] == 1  # only e1 - the merge and excluded-repo commits drop out
-    assert rows[0]["top_subjects"] == ["pA: collab feature"]
+    assert rows[0]["top_subjects"] == ["pA: collaborator feature"]
 
 
 def test_recent_author_substring_matches_name_case_insensitive(tmp_path):
@@ -220,7 +220,7 @@ def test_recent_author_substring_matches_name_case_insensitive(tmp_path):
 
 def test_recent_author_does_not_pick_up_other_authors(tmp_path):
     conn = _fixture_recent_author(tmp_path)
-    rows = query.recent(conn, days=14, author="collab")
+    rows = query.recent(conn, days=14, author="collaborator")
     assert rows[0]["commits"] == 1  # dan's d1 not counted despite same project/window
 
 
@@ -274,7 +274,7 @@ def test_project_tickets_and_machines(tmp_path):
     result = query.project(conn, "pA", by="month")
     ticket_ids = {t["id"] for t in result["tickets"]}
     assert ticket_ids == {"T1", "T2"}  # T3 belongs to pB, must not appear
-    assert result["machines"] == ["dev-windows", "dev-mac"]
+    assert result["machines"] == ["dev-mac", "dev-windows"]
 
 
 def test_project_since_until_filters_buckets(tmp_path):

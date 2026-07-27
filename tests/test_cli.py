@@ -154,11 +154,11 @@ def test_recent_author_flag_end_to_end(tmp_path, capsys):
     db_path = _fixture_db(tmp_path)
     conn = dbmod.connect(db_path)
     _insert_commit(conn, "e1", "r_a", "collaborator@example.com", "2026-02-02",
-                    subject="pA: collab change", authored_utc="2026-02-02T12:00:00+00:00",
+                    subject="pA: collaborator change", authored_utc="2026-02-02T12:00:00+00:00",
                     ins=1, dele=0)
     conn.commit()
     conn.close()
-    rc, out = _run(db_path, ["recent", "--days", "14", "--author", "collab", "--json"], capsys)
+    rc, out = _run(db_path, ["recent", "--days", "14", "--author", "collaborator", "--json"], capsys)
     assert rc == 0
     data = json.loads(out)
     assert [r["project_slug"] for r in data] == ["pA"]
@@ -204,7 +204,7 @@ EXPECTED_PROJECT_TABLE = (
     'T1  PA-1        pA ticket one       Todo\n'
     'T2  PA-2        pA ticket two done  Done   2026-02-05T00:00:00+00:00\n'
     '\n'
-    'machines: dev-windows, dev-mac\n'
+    'machines: dev-mac, dev-windows\n'
 )
 
 EXPECTED_PROJECT_JSON = (
@@ -255,8 +255,8 @@ EXPECTED_PROJECT_JSON = (
     '    }\n'
     '  ],\n'
     '  "machines": [\n'
-    '    "dev-windows",\n'
-    '    "dev-mac"\n'
+    '    "dev-mac",\n'
+    '    "dev-windows"\n'
     '  ]\n'
     '}\n'
 )

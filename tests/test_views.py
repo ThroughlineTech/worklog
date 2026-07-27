@@ -10,7 +10,7 @@ def _fixture(tmp_path):
         """
         INSERT INTO authors(email, canonical_name, is_primary) VALUES
           ('dan@freepdx.com','Dan',1),
-          ('collaborator@example.com','Alex',0);
+          ('collaborator@example.com','Alex Collaborator',0);
         INSERT INTO repos(repo_id, project_slug, is_excluded) VALUES
           ('r_a','pA',0),
           ('r_b','pB',0),

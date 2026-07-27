@@ -185,7 +185,7 @@ def test_metadata_machines_languages(tmp_path):
     assert pa["domain"] == "tooling"
     assert pa["status"] == "active"
     assert pa["family"] == "fam1"
-    assert pa["machines"] == ["dev-windows", "dev-mac"]
+    assert pa["machines"] == ["dev-mac", "dev-windows"]
     assert pa["languages"] == ["Python"]  # excluded r_a_ex does not add a language
 
 

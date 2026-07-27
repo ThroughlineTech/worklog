@@ -12,7 +12,7 @@ def _seeded(tmp_path):
     return conn
 
 
-def test_authors_dan_primary_collab_separate(tmp_path):
+def test_authors_dan_primary_collaborator_separate(tmp_path):
     conn = _seeded(tmp_path)
     primary = {r[0] for r in conn.execute(
         "SELECT email FROM authors WHERE is_primary=1")}

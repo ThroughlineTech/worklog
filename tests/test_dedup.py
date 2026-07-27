@@ -1,5 +1,5 @@
 """1.4 - union-by-SHA + repo-identity (remote-first, local:<root> fallback, Loomwork guard)
-and author crediting (only Dan; Alex + upstream-fork authors kept separate)."""
+and author crediting (only Dan; the collaborator + upstream-fork authors kept separate)."""
 
 import subprocess
 from pathlib import Path
@@ -51,7 +51,7 @@ def test_same_local_repo_across_machines_still_collapses():
     full_root = LOOM_ROOT + "abc"
     # same repo, different machine src roots -> same repo_id (basename is machine-independent)
     win = identity.repo_id_for(None, full_root, rel_path="/c/Users/winadmin/src/loomwork",
-                                 shared_roots=(LOOM_ROOT,))
+                               shared_roots=(LOOM_ROOT,))
     mac = identity.repo_id_for(None, full_root, rel_path="/Users/devuser/src/loomwork",
                                shared_roots=(LOOM_ROOT,))
     assert win == mac

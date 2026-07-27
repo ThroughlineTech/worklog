@@ -83,8 +83,8 @@ def _author_base_sql(author: str | None) -> tuple[str, tuple]:
     existing precedent rather than editing the view. Any other `author` value is treated as a
     case-insensitive substring match against author email/name, over v_active_commits
     (migration 0003) - the SAME is_merge/is_excluded-repo hygiene v_dan_commits applies,
-    factored into one shared view rather than duplicated here, so e.g. recent(author='collab')
-    is possible even though Alex is not seeded is_primary=1. This is a judgment call:
+    factored into one shared view rather than duplicated here, so e.g. recent(author='collaborator')
+    is possible even though a collaborator is not seeded is_primary=1. This is a judgment call:
     Section 7 only documents the 'dan' default; nothing else in the spec defines non-Dan
     author queries.
     """
