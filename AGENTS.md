@@ -65,49 +65,8 @@ minimal admin panel to change the password (default `w0rkl0gpassw0rd` until chan
 - **ASCII only** in everything you write (Windows + Git Bash + curl mangle non-ASCII on a
   round-trip, which has broken Plane updates before).
 
-## Conductor inputs
+## SOP Data
 
-Values the `run-backlog` conductor (`~/src/AGENTS-run-backlog-instructions.md`, driven by
-`/run-backlog`) reads for THIS repo.
-
-- **Ticket prefix / grouping:** bare numbers (confirm via `build list`). Backlog is grouped
-  by **Phase epics** (Phase 0-5: tickets 1, 7, 13, 19, 23 are the epics; children are
-  numbered `N.x`). A SCOPE that names a phase/epic means: do its unfinished children in
-  ascending ticket-number order, then STOP. Never pull a ticket out of Backlog/Planning
-  unless it is named in SCOPE.
-- **Branch prefix:** `worklog-<slug>` (never commit to main). The Phase 0 setup used
-  `phase0-hub-access`.
-- **Gates** (run for real, paste verbatim output). The stack is Python and lands over the
-  phases, so gates are stack-appropriate and the `.build/config.toml [review.checks]` is
-  intentionally blank until code exists:
-  - Python source: `python3 -m pytest -q` (unit tests + the Section 8 oracle regression
-    once Phase 1 lands) and a syntax/import check (`python3 -m py_compile <changed>` or
-    `ruff check` if adopted).
-  - INFRA tickets (Phase 0: LXC, SSH, secrets) have no code gate - verify FUNCTIONALLY:
-    container boots + deps on PATH; `ssh <machine> 'git --version'` non-interactive from
-    the hub; `/etc/worklog/.env` is 0600 and git-ignored; `worklog.toml` parses (tomllib).
-- **Source roots** (read, do not guess): `docs/WORKFLOW.md` (the spec / source of truth,
-  esp. Sections 4, 5, 8); `worklog.toml.example` (machines, github, authors, dedup, repo->project
-  map); `hub/` (hub provisioning). As code lands it will live under a `worklog/` package
-  (harvesters/store/query core) + web assets. Spec-by-example in `~/src/`:
-  `PORTFOLIO_AND_TIMELINE_2026-H1.md` (Sections 3,7,8,9,10), `MAC-ADDENDUM.md`,
-  `RECONCILE-MANIFEST-windows.json`, `RECONCILE-MANIFEST-mac.json`.
-- **Review invariants** the reviewer must enforce where relevant:
-  - **Dedup by SHA:** union by SHA; a machine is provenance, not a multiplier. Repo
-    identity is remote-URL-first with `local:<root>` fallback; the Loomwork shared root
-    `e2bd729f696b` is resolved by remote URL, never by root alone.
-  - **Identity:** credit only Dan's emails; Alex/collaborator kept separate; fork-upstream
-    authors + excluded repos dropped. Seed data is not re-derived.
-  - **Acceptance oracle (Section 8):** Phase 1 must reproduce union **6,941** commits /
-    **118** active days / **~982h**; adding dev-windows-2 must NOT increase the totals.
-  - **Idempotent/incremental harvest:** `INSERT OR IGNORE` by SHA; offline machines skipped
-    via `BatchMode` + `ConnectTimeout`, never hang.
-  - **Secrets:** only in `/etc/worklog/.env` (0600, never committed); no token/PAT/key in
-    source; `worklog.toml.example` stays non-secret.
-  - **One shared query core** (CLI == web); timestamps normalized to UTC + local tz.
-- **Deploy / irreversible (never inside the loop):** the hub is real infrastructure. These
-  are manual + explicit, done only on an explicit go: creating/altering the LXC; authorizing
-  the hub SSH key on a dev machine; placing/rotating secrets; joining Tailscale; setting up
-  the Cloudflare Tunnel + `worklog.example.com` DNS; installing systemd timers;
-  deploying/restarting the web service. Building and testing is one thing; shipping to the
-  always-on hub is a separate step you wait for Dan to authorize.
+Binary-hosted SOPs read repository-specific values from `.build/conductor.toml`.
+Keep gate commands in `.build/config.toml` so `build gate` and `build sop doctor`
+share one source of truth.

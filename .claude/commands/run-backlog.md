@@ -1,11 +1,5 @@
----
-description: Drive this repo's Plane backlog one ticket at a time (conductor)
-argument-hint: "[epic e.g. RJLW-30 | \"next 3\" | RJLW-41 RJLW-42 | blank for next ready ticket]"
----
+# run-backlog
 
-Read `~/src/AGENTS-run-backlog-instructions.md` (the agent-agnostic conductor procedure)
-and the `## Conductor inputs` section of this repo's `./AGENTS.md` (the RJLW gates, source
-roots, review invariants, deploy steps, and branch prefix), then act as the backlog
-conductor for this repo as that procedure describes.
+Run `build sop brief run-backlog --json` from the repository you are operating on and follow the returned SOP text exactly.
 
-SCOPE: $ARGUMENTS
+If `build` is missing from PATH, is not executable, exits nonzero, reports an unknown SOP, reports an unsatisfied `conductor.min_build_version`, reports that doctor failed, or omits `data.sopText`, stop and report the failure. Do not use cached prose and do not improvise a fallback.

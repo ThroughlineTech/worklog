@@ -1,0 +1,51 @@
+[conductor]
+min_build_version = "0.1.0"
+branch_prefix = "worklog"
+ticket_prefix = "bare"
+source_roots = ["docs/WORKFLOW.md", "worklog.toml.example", "hub", "worklog"]
+architecture_map = "docs/WORKFLOW.md"
+rework_cap = 3
+
+[[conductor.review.invariants]]
+id = "dedup-by-sha"
+statement = "Union by SHA; a machine is provenance, not a multiplier, and repo identity is remote-URL-first with local root fallback."
+paths = ["docs/WORKFLOW.md", "worklog.toml.example", "hub/**", "worklog/**"]
+blocks_done = true
+
+[[conductor.review.invariants]]
+id = "identity-seed-data"
+statement = "Credit only Dan's emails, keep Alex and collaborators separate, and do not re-derive fork-upstream authors, excluded repos, or repo-to-project seed data."
+paths = ["docs/WORKFLOW.md", "worklog.toml.example"]
+blocks_done = true
+
+[[conductor.review.invariants]]
+id = "acceptance-oracle"
+statement = "Phase 1 must reproduce union 6,941 commits, 118 active days, and about 982h; adding dev-windows-2 must not increase the totals."
+paths = ["docs/WORKFLOW.md", "worklog/**"]
+blocks_done = true
+
+[[conductor.review.invariants]]
+id = "idempotent-incremental-harvest"
+statement = "Harvest is idempotent and incremental with INSERT OR IGNORE by SHA; offline machines are skipped through BatchMode and ConnectTimeout, never allowed to hang."
+paths = ["hub/**", "worklog/**"]
+blocks_done = true
+
+[[conductor.review.invariants]]
+id = "secrets-out-of-source"
+statement = "Secrets live only in /etc/worklog/.env with mode 0600 and are never committed; worklog.toml.example stays non-secret."
+paths = ["hub/**", "worklog.toml.example"]
+blocks_done = true
+
+[[conductor.review.invariants]]
+id = "shared-query-core"
+statement = "CLI and web share one query core, with timestamps normalized to UTC and local timezone buckets."
+paths = ["worklog/**"]
+blocks_done = true
+
+[conductor.review.escalation]
+model_size = "large"
+paths = ["docs/WORKFLOW.md", "worklog.toml.example", "hub/**", "worklog/**"]
+
+[constellation]
+platform = "worklog"
+contract_authority = "docs/WORKFLOW.md"
