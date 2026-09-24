@@ -16,7 +16,7 @@ The CRITICAL split from a naive "ask the model to write the whole thing":
     slice. The model NEVER invents a number.
   - The model writes ONLY narrative + per-project technical/feature prose, grounded ONLY in the
     provided corpus, via a MAP (one dispatch per project) + REDUCE (one assembly dispatch) over
-    the api-router smart tier.
+    the api-router generation tier captured from worklog.toml at startup (balanced by default).
 
 Transport is reused wholesale from worklog.narration (the Anthropic-shaped api-router: POST
 `/v1/chat`, `x-api-key` header, a capability `tier` instead of a raw `model`, NO
@@ -45,13 +45,13 @@ import sqlite3
 import urllib.error
 from datetime import datetime, timezone
 
+from . import config
 from . import narration
 from . import secrets as secretsmod
 from . import store
 
 _log = logging.getLogger(__name__)
 
-DEFAULT_REPORT_TIER = "smart"
 DEFAULT_REPORT_MAX_TOKENS = 4096
 DEFAULT_PROJECT_CHAR_BUDGET = 8000
 DEFAULT_TIMEOUT = 60.0
@@ -150,8 +150,8 @@ _REDUCE_SYSTEM = (
 def _resolve_router(apirouter_url, apirouter_key, tier, env_path):
     """Resolve (url, key, tier) from params, falling back to the hub .env for url/key.
 
-    Mirrors narration's resolution but defaults the tier to DEFAULT_REPORT_TIER ("smart") - the
-    report needs the strong tier regardless of the narration tier in the env. Never raises: a
+    The generation tier comes from the startup config snapshot shared by reports, deep
+    dives, and project profiles. An explicit tier argument overrides that setting. A
     missing/unreadable .env simply leaves url/key unset (dispatch then degrades to deterministic).
     """
     url = apirouter_url
@@ -165,7 +165,7 @@ def _resolve_router(apirouter_url, apirouter_key, tier, env_path):
             url = env.get("APIROUTER_URL")
         if key is None:
             key = env.get("APIROUTER_KEY")
-    return url, key, (tier or DEFAULT_REPORT_TIER)
+    return url, key, (tier if tier is not None else config.ai_settings().generation_tier)
 
 
 def _dispatch(system, user_content, *, url, key, tier, fetch, timeout, max_tokens):
@@ -206,7 +206,7 @@ def _dispatch(system, user_content, *, url, key, tier, fetch, timeout, max_token
 
 
 # ------------------------------------------------------------- response cache (ticket 45)
-# The expensive part of a report run is the api-router map/reduce (one smart-tier dispatch per
+# The expensive part of a report run is the api-router map/reduce (one dispatch per
 # project + one reduce, tens of seconds each). report_cache (migration 0006) memoizes each
 # dispatch's response keyed by a content hash of the ENTIRE model input, so the key doubles as
 # the invalidation mechanism: the MAP content embeds the budget-bounded corpus + project header
@@ -878,7 +878,7 @@ def generate_report(
     honor SQLite thread affinity: use it from the thread that runs generate_report (see
     worklog/web.py's _run_report_job, which passes the worker thread's own connection).
 
-    When narrate is True and an api-router is configured/reachable, runs MAP (one smart-tier
+    When narrate is True and an api-router is configured/reachable, runs MAP (one generation-tier
     dispatch per project, over its budget-bounded corpus) + REDUCE (one dispatch that stitches
     the deterministic figures and per-project prose into the summary/timeline/themes). Every hard
     number comes from render_deterministic, never the model. NEVER raises: any dispatch that

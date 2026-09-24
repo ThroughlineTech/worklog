@@ -10,6 +10,13 @@
 #
 # ASCII only (Windows + Git Bash + curl mangle non-ASCII on round-trip).
 
+[ai]
+# Read at web startup and at the start of each CLI invocation. Restart the web
+# service after changes. Supported tiers: quick, balanced, smart (models are
+# selected by api-router). URL/key remain in /etc/worklog/.env.
+generation_tier = "balanced"  # reports, profiles, deep-dive recon/draft/revise/repair
+narration_tier = "quick"      # short query summaries
+
 [hub]
 # The always-on Proxmox LXC that holds bare git mirrors, secrets, harvesters, web API.
 name = "hub"

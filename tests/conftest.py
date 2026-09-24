@@ -6,6 +6,22 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def example_worklog_config(monkeypatch, request):
+    """Use example startup settings for app tests; preserve the seeded-corpus fixtures."""
+    app_tests = {
+        "test_ai_config.py", "test_cli.py", "test_web.py", "test_narration.py",
+        "test_report_agent.py", "test_deep_dive.py", "test_profile.py",
+    }
+    if request.path.name in app_tests:
+        from worklog import config
+
+        monkeypatch.setattr(config, "_ai_settings", None)
+        monkeypatch.setenv(
+            "WORKLOG_CONFIG", str(Path(__file__).resolve().parents[1] / "worklog.toml.example")
+        )
+
+
 def _git(args, cwd, env=None):
     e = {
         "GIT_CONFIG_NOSYSTEM": "1", "HOME": str(cwd), "GIT_TERMINAL_PROMPT": "0",

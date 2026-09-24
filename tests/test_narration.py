@@ -10,6 +10,7 @@ covered in tests/test_web.py alongside the other route tests.
 import urllib.error
 
 from worklog import cli
+from worklog import config
 from worklog import db as dbmod
 from worklog import narration
 from worklog import query
@@ -68,10 +69,13 @@ def test_narrate_builds_chat_body_with_tier_and_apikey():
     assert not any(k.lower() == "anthropic-version" for k in h)
 
 
-def test_narrate_reads_url_key_tier_from_env(tmp_path):
+def test_narrate_reads_url_key_from_env_and_tier_from_startup_config(tmp_path):
+    settings_file = tmp_path / "worklog.toml"
+    settings_file.write_text('[ai]\nnarration_tier = "balanced"\n', encoding="utf-8")
+    config.configure_ai(settings_file)
     env = _write_env(
         tmp_path,
-        "APIROUTER_URL=http://hub-router/v1/chat\nAPIROUTER_KEY=dash_env\nAPIROUTER_TIER=balanced\n",
+        "APIROUTER_URL=http://hub-router/v1/chat\nAPIROUTER_KEY=dash_env\nAPIROUTER_TIER=smart\n",
     )
     captured = {}
 
@@ -88,7 +92,10 @@ def test_narrate_reads_url_key_tier_from_env(tmp_path):
     assert captured["key"] == "dash_env"
 
 
-def test_narrate_defaults_tier_when_env_lacks_it(tmp_path):
+def test_narrate_defaults_to_quick_without_ai_section(tmp_path):
+    settings_file = tmp_path / "worklog.toml"
+    settings_file.write_text("", encoding="utf-8")
+    config.configure_ai(settings_file)
     env = _write_env(tmp_path, "APIROUTER_URL=http://hub-router/v1/chat\nAPIROUTER_KEY=dash_env\n")
     captured = {}
 
@@ -97,7 +104,21 @@ def test_narrate_defaults_tier_when_env_lacks_it(tmp_path):
         return _messages_reply("ok")
 
     narration.narrate({"x": 1}, env_path=env, fetch=fake_fetch)
-    assert captured["tier"] == narration.DEFAULT_TIER
+    assert captured["tier"] == "quick"
+
+
+def test_narrate_explicit_tier_overrides_startup_config(tmp_path):
+    settings_file = tmp_path / "worklog.toml"
+    settings_file.write_text('[ai]\nnarration_tier = "balanced"\n', encoding="utf-8")
+    config.configure_ai(settings_file)
+    captured = []
+
+    def fake_fetch(url, body, headers, timeout):
+        captured.append(body["tier"])
+        return _messages_reply("ok")
+
+    narration.narrate({"x": 1}, apirouter_url="http://x", tier="quick", fetch=fake_fetch)
+    assert captured == ["quick"]
 
 
 def test_narrate_fetch_error_returns_none():

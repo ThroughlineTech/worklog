@@ -38,6 +38,7 @@ import pathlib
 import sys
 from datetime import date, datetime, timezone
 
+from . import config as configmod
 from . import db as dbmod
 from . import deep_dive
 from . import harvest_git_mirror
@@ -886,6 +887,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
+    try:
+        configmod.configure_ai()
+    except (OSError, ValueError) as exc:
+        ap.error(f"invalid Worklog configuration: {exc}")
     return args.func(args)
 
 

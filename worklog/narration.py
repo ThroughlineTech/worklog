@@ -11,10 +11,11 @@ Design (kept stdlib-first, matching the harvesters rather than adding the `anthr
   (`content: [{type:"text", text}]`), so parsing is the standard content-block join. We POST it
   with urllib - the same transport the four harvesters use. `anthropic-version` is a hard 400 on
   this router, so it is never sent (we do not send it anyway).
-- Secrets/config live in the hub-only /etc/worklog/.env (Section 6): `APIROUTER_URL` (the full
+- Connection settings live in the hub-only /etc/worklog/.env (Section 6): `APIROUTER_URL` (the full
   `.../v1/chat` endpoint - required for narration), `APIROUTER_KEY` (the `dash_...` key, sent as
-  the `x-api-key` header, header-only and never logged), and optional `APIROUTER_TIER` (default
-  `quick` - the free/cheap path, enough for a 2-4 sentence summary). Absent URL -> narration off.
+  the `x-api-key` header, header-only and never logged). The narration tier is captured from
+  `ai.narration_tier` in worklog.toml at startup (default `quick`, enough for a 2-4 sentence
+  summary). Absent URL -> narration off.
 - Graceful degradation is the invariant (ticket AC): a missing/unreachable/malformed/401 router
   returns None, never raises, so a caller that always calls narrate() when its flag is set falls
   back to data-only output instead of erroring.
@@ -30,11 +31,11 @@ import logging
 import urllib.error
 import urllib.request
 
+from . import config
 from . import secrets as secretsmod
 
 _log = logging.getLogger(__name__)
 
-DEFAULT_TIER = "quick"
 DEFAULT_MAX_TOKENS = 1024
 DEFAULT_TIMEOUT = 20.0
 # Cap the serialized result fed to the model so a large timeline/hours dump can't blow up the
@@ -96,15 +97,14 @@ def narrate(
 ) -> str | None:
     """Return a prose summary of a query-core `result`, or None if narration is unavailable.
 
-    `apirouter_url`/`apirouter_key`/`tier` default to `APIROUTER_URL`/`APIROUTER_KEY`/
-    `APIROUTER_TIER` from the hub .env (or the `env_path` a test points at). `fetch` is injectable
-    for testing. Never raises: any failure to reach or parse the api-router returns None
-    (data-first degradation, the ticket's AC).
+    `apirouter_url`/`apirouter_key` default to `APIROUTER_URL`/`APIROUTER_KEY` from the hub
+    .env (or the `env_path` a test points at). `tier` overrides the narration tier captured
+    from worklog.toml at startup. `fetch` is injectable for testing. Any failure to reach
+    or parse the api-router returns None (data-first degradation, the ticket's AC).
     """
     url = apirouter_url
     key = apirouter_key
-    resolved_tier = tier
-    if url is None or key is None or resolved_tier is None:
+    if url is None or key is None:
         try:
             env = secretsmod.load_env(env_path) if env_path is not None else secretsmod.load_env()
         except (OSError, ValueError):
@@ -115,13 +115,12 @@ def narrate(
             url = env.get("APIROUTER_URL")
         if key is None:
             key = env.get("APIROUTER_KEY")
-        if resolved_tier is None:
-            resolved_tier = env.get("APIROUTER_TIER") or DEFAULT_TIER
 
     if not url:
         # No api-router configured -> narration is simply off (not an error).
         return None
 
+    resolved_tier = tier if tier is not None else config.ai_settings().narration_tier
     body = {
         "tier": resolved_tier,
         "max_tokens": max_tokens,

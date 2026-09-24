@@ -1,6 +1,6 @@
 """6.9 - report agent (worklog/report_agent.py generate_report).
 
-Covers the map/reduce dispatch to the api-router smart tier with an injected fake `fetch` (no
+Covers the map/reduce dispatch to the api-router balanced tier with an injected fake `fetch` (no
 network, like tests/test_narration.py): the map+reduce call structure, that every hard number
 comes from the DETERMINISTIC slice and not the model, graceful degradation to the deterministic
 document when the router raises / is unconfigured / narrate is off, and per-project corpus
@@ -12,6 +12,7 @@ cumulative, by_project, rows, total}, timeline, cross_reference, projects[...cor
 
 import urllib.error
 
+from worklog import config
 from worklog import db as dbmod
 from worklog import report_agent
 from worklog import store
@@ -152,12 +153,31 @@ def test_map_reduce_structure_and_prose():
         "## Month-by-Month Timeline", "## Per-Project Deep Dives", "## Cross-Reference Index",
     ):
         assert heading in md
-    # every dispatch used the smart tier (report default), no raw model, x-api-key present
+    # every dispatch used the balanced tier (report default), no raw model, x-api-key present
     for body in calls:
-        assert body["tier"] == report_agent.DEFAULT_REPORT_TIER == "smart"
+        assert body["tier"] == config.ai_settings().generation_tier == "balanced"
         assert "model" not in body
     # deterministic numbers survive alongside the prose
     assert "42.0" in md
+
+
+def test_generation_tier_uses_startup_config_and_explicit_override(tmp_path):
+    settings_file = tmp_path / "worklog.toml"
+    settings_file.write_text('[ai]\ngeneration_tier = "quick"\n', encoding="utf-8")
+    config.configure_ai(settings_file)
+    # Editing the file does not alter the running application's settings.
+    settings_file.write_text('[ai]\ngeneration_tier = "smart"\n', encoding="utf-8")
+    calls = []
+
+    def fetch(url, body, headers, timeout):
+        calls.append(body["tier"])
+        return _messages_reply("Grounded prose.")
+
+    report_agent.generate_report(_slice(), apirouter_url="http://x", fetch=fetch)
+    assert calls == ["quick", "quick", "quick"]
+    calls.clear()
+    report_agent.generate_report(_slice(), apirouter_url="http://x", fetch=fetch, tier="balanced")
+    assert calls == ["balanced", "balanced", "balanced"]
 
 
 # ------------------------------------------ hard numbers come from the slice, not the model

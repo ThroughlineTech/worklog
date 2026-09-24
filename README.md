@@ -52,6 +52,9 @@ once.
 Beyond querying, there is a report layer and a deep-dive generator that turn the corpus into
 prose (via an LLM gateway) for project write-ups.
 
+The api-router owns the tier-to-model mapping. Worklog selects its tiers from the `[ai]`
+section of its TOML configuration, described below.
+
 ## Install
 
 Worklog requires Python 3.13. From a clone:
@@ -70,6 +73,33 @@ Edit the new `worklog.toml` for your machines, GitHub accounts, author identitie
 mapping, timezone, and hours factors. The runtime filename is deliberately ignored by git;
 [`worklog.toml.example`](worklog.toml.example) is the versioned template and should remain
 generic.
+
+### AI tiers
+
+Set these non-secret options in `worklog.toml` (on the hub,
+`/etc/worklog/worklog.toml`):
+
+```toml
+[ai]
+generation_tier = "balanced"
+narration_tier = "quick"
+```
+
+`generation_tier` controls reports, project profiles, and deep-dive recon, draft, revision,
+and repair calls. `narration_tier` controls short query summaries. Each accepts `quick`,
+`balanced`, or `smart`; omitted keys use the values shown above. Invalid values stop startup
+with a configuration error. The API router selects the models behind those tier names.
+
+The web app reads and validates these settings once at startup; each CLI invocation reads
+them before running its command. After editing the hub file, run
+`sudo systemctl restart worklog-web.service`. Scheduled harvests read the settings on their
+next invocation. Existing cached prose is reused without making a new paid request.
+
+Set `WORKLOG_CONFIG` to choose a different TOML path. Without it, Worklog uses the repo's
+local `worklog.toml`, then `/etc/worklog/worklog.toml`. `APIROUTER_URL` and `APIROUTER_KEY`
+stay in `/etc/worklog/.env`; the old `APIROUTER_TIER` variable no longer selects a tier.
+
+### Run locally
 
 Initialize an empty SQLite database, inspect the CLI, and optionally start the local web UI:
 

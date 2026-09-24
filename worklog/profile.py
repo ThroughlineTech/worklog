@@ -9,7 +9,7 @@ downstream report starts from a factual foundation instead of hallucinating one.
      go.mod / pyproject.toml / cargo.toml / *.csproj), a top-level directory-structure sketch, the
      repo list + remotes, first/last commit dates, and ticket/PR counts. Every extractor is
      best-effort: a malformed manifest yields no deps rather than raising.
-  2. ONE api-router smart-tier dispatch distills the README + top-value-ranked docs (the 7.1 doc
+  2. ONE api-router dispatch (balanced by default) distills the README + top-value-ranked docs (the 7.1 doc
      ranking) into SHORT profile prose (what it is, domain, architecture shape, notable subsystems).
      SAME degradation contract as the report agent (6.9): the transport is report_agent._dispatch /
      report_agent._resolve_router, so a router that is unconfigured/unreachable simply yields no
@@ -437,7 +437,7 @@ def _distill_content(facts: dict, docs_text: str) -> str:
 
 
 def _distill_prose(facts: dict, docs_text: str, *, url, key, tier, fetch, timeout) -> str | None:
-    """One api-router smart-tier dispatch distilling the docs into profile prose, or None.
+    """One api-router dispatch distilling the docs into profile prose, or None.
 
     Returns None (deterministic half only) when there is nothing to distill (no doc text), when
     the router is unconfigured/unreachable, or on ANY dispatch failure - never raises.

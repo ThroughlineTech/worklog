@@ -1345,7 +1345,7 @@ def load_recon(conn, slug, *, current_fp=None) -> dict | None:
 # cheap dispatch rather than a full regeneration. Both share the recon() never-raises shape: the
 # router is resolved, one dispatch is fronted by report_cache, and ANY router/cache/parse failure
 # degrades to NO prose (markdown=None, narrated=0) and raises nothing. Both always append one
-# deep_dives row (kind="draft" / "revision"); the dispatch is on report_agent's SMART tier.
+# deep_dives row (kind="draft" / "revision"); dispatch uses the configured generation tier.
 
 # The standalone fallback read-timeout for a direct lint_and_repair() call (draft/revise resolve
 # their own LENGTH-AWARE timeout via timeout_for and pass it down, so this only applies when
@@ -1377,7 +1377,7 @@ def _cached_prose(
     cache). `no_cache` skips only the cache READ. Returns the stripped prose, or None when there is
     no router, an empty/whitespace response, or ANY router/cache/parse failure - the whole body is
     wrapped so it degrades to None and never raises (the router-down acceptance). Tier defaults to
-    report_agent.DEFAULT_REPORT_TIER ("smart") inside _resolve_router.
+    the startup configuration's generation_tier inside _resolve_router.
     """
     try:
         url, key, resolved_tier = report_agent._resolve_router(
@@ -2018,7 +2018,7 @@ def draft(
 
     The USER CONTENT is SEED (the only admissible origin, or a not-on-file instruction) + metadata
     + prior RECON summary (when recon_id is given) + the budget-bounded CORPUS, with the header
-    sized out of the budget. ONE smart-tier dispatch, fronted by report_cache (kind="draft"), in
+    sized out of the budget. ONE dispatch (balanced by default), fronted by report_cache (kind="draft"), in
     the recon() never-raises shape: any router/cache/parse failure degrades to NO prose and raises
     nothing. Always appends one deep_dives row (kind="draft", parent_id=None). Returns at least
     {dive_id, slug, markdown, narrated, kind, dropped, router_configured} (dropped = the corpus-drop
@@ -2175,7 +2175,7 @@ def revise(
     the slug; its params_json is the base params (params_overrides applied on top, then
     params.steer = steer). The USER CONTENT is the PARENT dive's markdown + the new steer and
     NOTHING ELSE - NO build_slice, NO corpus - so a revision is one cheap dispatch, not a full
-    regeneration. ONE smart-tier dispatch, fronted by report_cache (kind="revision"), in the same
+    regeneration. ONE dispatch (balanced by default), fronted by report_cache (kind="revision"), in the same
     never-raises shape as draft. Appends one deep_dives row (kind="revision", parent_id=dive_id).
     Returns the same dict shape as draft (dropped is always None - no corpus; router_configured
     rides along, see no_prose_message). Never calls report.build_slice.

@@ -171,6 +171,7 @@ import os
 import sqlite3
 import threading
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -183,6 +184,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from . import auth
 from . import cli
+from . import config as configmod
 from . import db as dbmod
 from . import deep_dive
 from . import harvest_run
@@ -195,9 +197,18 @@ from . import store
 DEFAULT_DB = "worklog.db"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
+@asynccontextmanager
+async def _lifespan(app: FastAPI):
+    # Validate and snapshot tier settings before accepting requests or starting jobs.
+    settings = configmod.configure_ai()
+    app.state.ai_settings = settings
+    yield
+
+
 app = FastAPI(
     title="Throughline Worklog API",
     description="Query surface over worklog.db (docs/WORKFLOW.md Section 7).",
+    lifespan=_lifespan,
 )
 
 

@@ -298,7 +298,15 @@ Report surface (Phase 6 - report generation from the continuously-harvested corp
 - `hours_window(since, until, projects=None)` -> date-windowed, group-aware hours (per-(month,project) rows + per-month + cumulative). Whole-history call equals `v_hours` row-for-row; whole-month windows reconcile exactly, partial months prorate by active-days-in-window. The canonical `v_hours` / ~982h oracle is untouched (6.7).
 - `groups()` / `resolve_projects(group|projects|family)` / `project_list()` -> the report selection axes: named `[groups]` theme registry (Themes A-F), families, single/ad-hoc project sets; resolve to an ordered slug set (unknown -> ValueError -> 400) (6.6).
 - `report.build_slice(since, until, group|projects|family)` -> ONE structured bundle for a selection: the deterministic numbers (reusing the query core + `hours_window`) PLUS the corpus text (commit bodies, repo_files, ticket descriptions + comments, PR/issue bodies, tags), plus a per-project size estimate; supports a single-project slice (6.8).
-- `report_agent.generate_report(slice, narrate=True)` -> marketing-skewed markdown via the api-router smart tier (map per-project + reduce assembly), budget-bounding each project's corpus. Hard numbers are rendered deterministically from the slice (never the model); an unconfigured/unreachable api-router degrades to a numbers-only document and never raises (6.9). Repeat runs replay cached map/reduce prose from the `report_cache` table when a db connection is passed (content-hash keyed over prompt + corpus, so any corpus or prompt change invalidates and regenerates; ticket 45).
+- `report_agent.generate_report(slice, narrate=True)` -> marketing-skewed markdown via the api-router balanced tier (map per-project + reduce assembly), budget-bounding each project's corpus. Hard numbers are rendered deterministically from the slice (never the model); an unconfigured/unreachable api-router degrades to a numbers-only document and never raises (6.9). Repeat runs replay cached map/reduce prose from the `report_cache` table when a db connection is passed (content-hash keyed over prompt + corpus, so any corpus or prompt change invalidates and regenerates; ticket 45).
+
+The api-router owns the tier-to-model mapping. Worklog reads `[ai]` from `worklog.toml`
+at web startup and at the start of each CLI invocation: `generation_tier = "balanced"`
+for reports, deep-dive recons/drafts/revisions/repairs, and project profiles;
+`narration_tier = "quick"` for query narration (5.2). Both accept `quick`, `balanced`,
+or `smart`; invalid values reject startup. Restart the web service after config edits.
+`WORKLOG_CONFIG` selects a file explicitly; otherwise the local repo config precedes
+`/etc/worklog/worklog.toml`. URL/key remain in `.env`; `APIROUTER_TIER` is no longer used.
 
 CLI: `worklog recent --days 14`, `worklog project rejog-ios --by week`, `worklog simultaneous --by month`,
 `worklog hours --by month`, `worklog harvest [--full] [--sources git,plane,github] [--machines ...]`.
@@ -554,7 +562,7 @@ Landed on branch `worklog-phase3-query-cli` (tickets 3.1-3.2), `python3 -m pytes
       wired to the real router contract in ticket 29). DONE: `worklog/narration.py` -
       `narrate(result)` POSTs (stdlib urllib, no `anthropic` SDK; matches the harvesters) to the
       api-router's `/v1/chat` (`APIROUTER_URL` from /etc/worklog/.env) with an `x-api-key` header
-      (`APIROUTER_KEY`) and a capability `tier` (`APIROUTER_TIER`, default `quick`) - Anthropic
+      (`APIROUTER_KEY`) and a capability `tier` (`[ai].narration_tier`, default `quick`) - Anthropic
       Messages body shape, no `anthropic-version` (a hard 400 there) - and returns the joined
       text, or None if the api-router is unconfigured/unreachable (never raises).
       `query.narrate()` is the Section 7 entry point delegating to it. Exposed as CLI `--narrate`
@@ -598,7 +606,7 @@ report time is DB reads + one agent dispatch with no live SSH/GitHub/Plane calls
       months prorate; the canonical `v_hours` / ~982h oracle path is untouched (ticket 37).
 - [x] 6.8 Report slice assembler (`report.build_slice`): one bundle of the deterministic numbers (reusing the query
       core + `hours_window`) + the corpus text for a selection; single-project slice + size estimate (ticket 38).
-- [x] 6.9 Report agent (`report_agent.generate_report`): api-router smart-tier map(per-project)+reduce(assembly);
+- [x] 6.9 Report agent (`report_agent.generate_report`): api-router balanced-tier map(per-project)+reduce(assembly);
       hard numbers deterministic, corpus budget-bounded (dropped logged), degrades to a numbers-only document,
       never raises (ticket 39).
 - [x] 6.10 Web API `POST /api/report` (job+poll + progress) returning markdown + deterministic data; `narrate` toggle;
@@ -657,7 +665,7 @@ reflects what a project IS and how it changed over time.
       sources_json, coverage_json)`. `worklog/profile.py` builds each profile in two halves - DETERMINISTIC
       extraction (language mix, parsed manifest deps from package.json/requirements.txt/go.mod/pyproject.toml/
       cargo.toml/*.csproj, a top-level directory sketch, repos+remotes, first/last commit dates, ticket/PR
-      counts) plus ONE smart-tier `report_agent._dispatch` that distills the README + top-value-ranked docs
+      counts) plus ONE balanced-tier `report_agent._dispatch` that distills the README + top-value-ranked docs
       (7.1 `_doc_subrank`) into short profile prose (SAME degradation contract as 6.9 - router down -> deterministic
       half, never raises). `corpus_fingerprint` is a sha256 over the project's non-excluded `repo_files`
       blob_shas + commit high-water, so `refresh_profile` is idempotent: an unchanged project regenerates NOTHING
