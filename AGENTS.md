@@ -25,8 +25,9 @@ The product runs on an always-on **Proxmox LXC** on the cluster, NOT on a dev ma
 
 | thing | value |
 | --- | --- |
-| Proxmox node / CT | `pve`, VMID `100`, unprivileged Debian 13 (`hub/provision-hub.sh`) |
-| hostname / LAN IP | `hub` / `192.168.1.10` (DHCP, `vmbr0`) |
+| Proxmox SSH target / CT | `root@pve2.throughlinetech.net`, VMID `111`, unprivileged Debian 13 |
+| container hostname | `worklog-hub` |
+| application directory | `/opt/worklog/app` |
 | stack | python3 3.13 + sqlite3 + a venv at `/opt/worklog/venv` (uvicorn/FastAPI) |
 | secrets | `/etc/worklog/.env` (0600, root, NEVER committed) |
 | non-secret config | `/etc/worklog/worklog.toml` (versioned template is `./worklog.toml.example`) |
@@ -36,8 +37,34 @@ The hub reaches every dev machine read-only over SSH with a dedicated key
 (`/root/.ssh/worklog_ed25519`). Dev machines run only `sshd` + `git`; the hub carries
 all deps and secrets. **Machine identity is moving to Tailscale** (stable across DHCP /
 Wi-Fi); the web UI is published over a **Cloudflare Tunnel at
-`worklog.example.com`** (decided 2026-07-08), which requires a login + a
+`worklog.throughlinetech.net`** (decided 2026-07-08), which requires a login + a
 minimal admin panel to change the password (default `w0rkl0gpassw0rd` until changed).
+
+### Deploying app changes
+
+Use the existing [`hub/deploy.sh`](hub/deploy.sh) from the dev machine; it invokes
+[`hub/deploy-remote.sh`](hub/deploy-remote.sh) inside CT 111. Read
+[`docs/DEPLOY-APP.md`](docs/DEPLOY-APP.md) for staging, verification, and rollback.
+Start with these versioned scripts and update them when the deployment workflow needs
+to change. The SSH host, container ID, public URL, and deployment paths above are approved
+non-secret operational information and belong in tracked deployment documentation.
+
+```sh
+# Confirm the target (expected hostname: worklog-hub).
+ssh -l root pve2.throughlinetech.net 'pct exec 111 -- hostname'
+
+# Deploy a committed ref; the default target is the host/CT listed above.
+STAGE_ONLY=1 hub/deploy.sh HEAD
+hub/deploy.sh HEAD
+```
+
+The scripts archive committed files only. Stage mode updates the shared Python venv,
+but leaves the live app, database, and service untouched. An explicit user request to
+deploy authorizes staging, verification, and the live swap; implementation alone does not.
+Inspect and reconcile live source differences before a full-tree deployment: the AI-tier
+rollout preserved installation-specific server files that differ from this checkout.
+Preserve the active non-secret configuration at `/etc/worklog/worklog.toml`; AI tiers
+are read from its `[ai]` table on startup. Credentials remain in `/etc/worklog/.env`.
 
 ## Project specifics
 

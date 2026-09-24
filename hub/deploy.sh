@@ -5,12 +5,13 @@
 # working-tree cruft), ships it into the hub LXC, and runs
 # hub/deploy-remote.sh there (atomic app-dir swap + pip + migrate + restart + rollback).
 #
-# Transport: the hub is a Proxmox LXC (VMID 100) on pve, driven via `ssh $PVE pct exec`
-# (the container's own sshd need not be reachable; the dev key is root on pve - same
+# Transport: worklog-hub is a Proxmox LXC (VMID 111) on pve2.throughlinetech.net,
+# driven via `ssh $PVE pct exec` (the container's own sshd need not be reachable;
+# the dev key is root on the Proxmox host - same
 # pattern as the api-router LXC). Override PVE / VMID for a different host/container.
 #
 # Usage:  hub/deploy.sh [git-ref]          (default git-ref: HEAD)
-#   PVE=root@pve.example.com                Proxmox node ssh target (default)
+#   PVE=root@pve2.throughlinetech.net        Proxmox node ssh target (default)
 #   VMID=111                                hub container id (default)
 #   STAGE_ONLY=1                            dry run: ship + stage + migrate-a-copy, no swap/restart
 #   KEEP_BACKUPS=N                          app.bak.* dirs to retain on the hub (default 3)
@@ -19,7 +20,7 @@
 set -euo pipefail
 
 REF="${1:-HEAD}"
-PVE="${PVE:-root@pve.example.com}"
+PVE="${PVE:-root@pve2.throughlinetech.net}"
 VMID="${VMID:-111}"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REMOTE_SH="$REPO_ROOT/hub/deploy-remote.sh"

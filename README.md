@@ -141,6 +141,11 @@ scripts are in [`hub/`](hub/), and each has a runbook: [DEPLOY-APP.md](docs/DEPL
 [DEPLOY-SYSTEMD.md](docs/DEPLOY-SYSTEMD.md), [DEPLOY-BACKUPS.md](docs/DEPLOY-BACKUPS.md),
 [DEPLOY-TUNNEL.md](docs/DEPLOY-TUNNEL.md).
 
+Use [`hub/deploy.sh`](hub/deploy.sh) to deploy a committed ref. Its default target is
+`root@pve2.throughlinetech.net`, container `111` (`worklog-hub`); the public app is
+`https://worklog.throughlinetech.net`. See [AGENTS.md](AGENTS.md#deploying-app-changes)
+and the app deployment runbook for the staging and verification commands.
+
 ## Testing
 
 ```sh
